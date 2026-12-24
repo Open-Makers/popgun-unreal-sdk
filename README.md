@@ -4,7 +4,7 @@ Official **Unreal Engine 5.3–5.9** plugin (`PopgunSDK`), Rust FFI core (`crate
 
 ## Quick Install (Prebuilt Release)
 
-1. Download `popgun-unreal-sdk-v0.21.0.zip` and `SHA256SUMS.txt` from [Releases](https://github.com/Open-Makers/popgun-unreal-sdk/releases/latest) and verify checksums below.
+1. Download `popgun-unreal-sdk-v0.22.0.zip` and `SHA256SUMS.txt` from [Releases](https://github.com/Open-Makers/popgun-unreal-sdk/releases/latest) and verify checksums below.
 2. Extract `PopgunSDK/` into `<YourProject>/Plugins/PopgunSDK`. On macOS, clear Gatekeeper quarantine if needed:
    ```bash
    xattr -dr com.apple.quarantine Plugins/PopgunSDK
