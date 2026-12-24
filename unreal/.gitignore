@@ -1,0 +1,9 @@
+**/Binaries/
+**/Intermediate/
+**/Saved/
+**/DerivedDataCache/
+**/.vs/
+**/*.sln
+**/*.xcworkspace/
+Plugins/PopgunSDK/Source/ThirdParty/popgun_ffi/lib/
+tests/build/

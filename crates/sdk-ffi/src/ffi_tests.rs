@@ -1,0 +1,214 @@
+use std::ffi::CString;
+use std::ptr;
+
+use crate::*;
+
+#[test]
+fn ffi_struct_layouts_are_fixed_and_aligned() {
+    assert_eq!(size_of::<PopgunEntity>(), 48);
+    assert_eq!(align_of::<PopgunEntity>(), 8);
+    assert_eq!(size_of::<PopgunNetStats>(), 64);
+    assert_eq!(align_of::<PopgunNetStats>(), 8);
+    assert_eq!(size_of::<PopgunObstacle>(), 20);
+    assert_eq!(align_of::<PopgunObstacle>(), 4);
+    assert_eq!(popgun_abi_version(), POPGUN_ABI_VERSION);
+    assert_eq!(popgun_entity_size(), 48);
+    assert_eq!(popgun_net_stats_size(), 64);
+    assert_eq!(popgun_obstacle_size(), 20);
+}
+
+#[test]
+fn null_handles_and_invalid_utf8_are_safe() {
+    unsafe {
+        popgun_client_destroy(ptr::null_mut());
+        popgun_client_disconnect(ptr::null_mut());
+        popgun_client_poll(ptr::null_mut(), 0.016);
+        popgun_client_set_missile_input(ptr::null_mut(), 1);
+        assert_eq!(popgun_client_is_connected(ptr::null()), 0);
+        assert_eq!(popgun_client_get_player_id(ptr::null()), 0);
+
+        let client = popgun_client_create();
+        assert!(!client.is_null());
+
+        popgun_client_poll(client, f64::NAN);
+        popgun_client_poll(client, -1.0);
+        popgun_client_poll(client, f64::INFINITY);
+
+        let bad_utf8: [u8; 3] = [0xFF, 0xFE, 0x00];
+        assert_eq!(
+            popgun_client_set_rules_name(client, bad_utf8.as_ptr().cast()),
+            0
+        );
+        assert_eq!(popgun_client_connect(client, bad_utf8.as_ptr().cast()), 0);
+
+        let mut buf = [0u8; 128];
+        let written = popgun_client_get_status_text(client, buf.as_mut_ptr(), buf.len() as u32);
+        assert!(written > 0);
+        let status = std::str::from_utf8(&buf[..written as usize]).expect("utf8");
+        assert_eq!(status, "disconnected");
+
+        let bad_port = CString::new("127.0.0.1:99999").expect("cstring");
+        assert_eq!(popgun_client_connect(client, bad_port.as_ptr()), 0);
+        let err_len = popgun_client_get_status_text(client, buf.as_mut_ptr(), buf.len() as u32);
+        let err_status = std::str::from_utf8(&buf[..err_len as usize]).expect("utf8");
+        assert!(
+            err_status.starts_with("error:"),
+            "expected error status, got: {err_status}"
+        );
+
+        let ipv6_addr = CString::new("[::1]:7777").expect("cstring");
+        assert_eq!(popgun_client_connect(client, ipv6_addr.as_ptr()), 0);
+
+        let mut stats = PopgunNetStats::default();
+        assert_eq!(popgun_client_get_net_stats(client, &raw mut stats), 1);
+        assert_eq!(stats.connected, 0);
+
+        popgun_client_destroy(client);
+    }
+}
+
+#[test]
+fn missile_latch_survives_until_outbound_send_tick() {
+    let mut c = PopgunClient::new();
+    c.set_missile_input(true);
+    c.set_missile_input(false);
+    c.poll(0.004);
+    c.poll(0.004);
+    assert_ne!(c.drain_outbound_buttons() & genre::BTN_FIRE_MISSILE, 0);
+    assert_eq!(c.drain_outbound_buttons() & genre::BTN_FIRE_MISSILE, 0);
+
+    c.set_missile_input(true);
+    c.disconnect();
+    assert_eq!(c.drain_outbound_buttons() & genre::BTN_FIRE_MISSILE, 0);
+}
+
+#[cfg(feature = "genre-space")]
+#[test]
+fn space_obstacles_export_matches_rules_space() {
+    let expected = rules_space::default_arena_obstacles();
+    let total = unsafe { popgun_space_obstacles(ptr::null_mut(), 0) };
+    assert_eq!(total as usize, expected.len());
+    assert!(total > 0);
+
+    let mut buf = vec![PopgunObstacle::default(); expected.len()];
+    let written = unsafe { popgun_space_obstacles(buf.as_mut_ptr(), buf.len() as u32) };
+    assert_eq!(written as usize, expected.len());
+    assert!((buf[0].x - expected[0].center[0]).abs() < f32::EPSILON);
+    assert!((buf[0].radius - expected[0].radius).abs() < f32::EPSILON);
+}
+
+#[cfg(feature = "genre-space")]
+#[test]
+fn loopback_handshake_and_snapshot_decode() {
+    use net::{NetServer, ServerNetEvent};
+    use protocol::{Control, EntityState, FullSnapshot, Welcome};
+    use sim::FieldWriter;
+
+    let mut server = NetServer::bind(
+        "127.0.0.1:0".parse().expect("addr"),
+        vec![],
+        net::DEV_PROTOCOL_ID,
+        net::DEV_PRIVATE_KEY,
+    )
+    .expect("bind");
+    let addr = server.local_addr().expect("local_addr");
+
+    let client = popgun_client_create();
+    let addr_c = CString::new(addr.to_string()).expect("cstring");
+    let rules_c = CString::new("space").expect("cstring");
+    let name_c = CString::new("PopgunAce").expect("cstring");
+
+    unsafe {
+        assert_eq!(popgun_client_set_rules_name(client, rules_c.as_ptr()), 1);
+        assert_eq!(popgun_client_set_player_name(client, name_c.as_ptr()), 1);
+        assert_eq!(popgun_client_connect(client, addr_c.as_ptr()), 1);
+    }
+
+    let mut welcomed = false;
+    let mut connected_cid = None;
+    for _ in 0..200 {
+        unsafe { popgun_client_poll(client, 0.016) };
+        for ev in server
+            .update(std::time::Duration::from_millis(16))
+            .expect("update")
+        {
+            if let ServerNetEvent::Connected(cid) = ev {
+                connected_cid = Some(cid);
+            }
+        }
+        if let Some(cid) = connected_cid {
+            while let Some(bytes) = server.receive(cid, net::Channel::ReliableOrdered) {
+                if let Ok(Control::Hello(_)) = protocol::decode::<Control>(&bytes) {
+                    server.send(
+                        cid,
+                        net::Channel::ReliableOrdered,
+                        protocol::encode(&Control::Welcome(Welcome {
+                            player_id: 7,
+                            server_tick: 100,
+                            tick_hz: 30,
+                            map_name: "orbital-arena".to_owned(),
+                            map_hash: 0xABCD,
+                            map_epoch: 1,
+                        })),
+                    );
+                    let mut fw = FieldWriter::default();
+                    fw.write_f32(12.5);
+                    fw.write_f32(3.0);
+                    fw.write_f32(-45.0);
+                    fw.write_u32(7);
+                    fw.write_f32(88.0);
+                    fw.write_f32(42.0);
+                    fw.write_u8(1);
+                    let snap = FullSnapshot {
+                        tick: 101,
+                        map_epoch: 1,
+                        entities: vec![EntityState {
+                            id: 99,
+                            data: fw.as_bytes().to_vec(),
+                        }],
+                    };
+                    server.send(cid, net::Channel::Unreliable, protocol::encode(&snap));
+                    welcomed = true;
+                }
+            }
+        }
+        server.flush();
+        if welcomed && unsafe { popgun_client_get_snapshot_tick(client) } == 101 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let mut status_buf = [0u8; 128];
+    let status_len = unsafe {
+        popgun_client_get_status_text(client, status_buf.as_mut_ptr(), status_buf.len() as u32)
+    };
+    let status_str = std::str::from_utf8(&status_buf[..status_len as usize]).unwrap_or("");
+
+    unsafe {
+        assert_eq!(
+            popgun_client_is_connected(client),
+            1,
+            "status={status_str} connected_cid={connected_cid:?} welcomed={welcomed}"
+        );
+        assert_eq!(popgun_client_get_player_id(client), 7);
+        assert_eq!(popgun_client_get_snapshot_tick(client), 101);
+        assert_eq!(popgun_client_get_map_hash(client), 0xABCD);
+        assert_eq!(popgun_client_get_map_epoch(client), 1);
+
+        let mut entities = [PopgunEntity::default(); 4];
+        let n = popgun_client_get_entities(client, entities.as_mut_ptr(), 4);
+        assert_eq!(n, 1);
+        assert_eq!(entities[0].id, 99);
+        assert_eq!(entities[0].owner, 7);
+        assert_eq!(entities[0].is_own, 1);
+        assert_eq!(entities[0].alive, 1);
+        assert!((entities[0].x - 12.5).abs() < 1e-4);
+        assert!((entities[0].y - 3.0).abs() < 1e-4);
+        assert!((entities[0].z - (-45.0)).abs() < 1e-4);
+        assert!((entities[0].hp - 88.0).abs() < 1e-4);
+        assert!((entities[0].shield - 42.0).abs() < 1e-4);
+
+        popgun_client_destroy(client);
+    }
+}

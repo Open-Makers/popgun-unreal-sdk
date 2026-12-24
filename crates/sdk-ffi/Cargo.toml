@@ -1,0 +1,31 @@
+[package]
+name = "sdk-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "popgun_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+net = { path = "../net" }
+protocol = { path = "../protocol" }
+sim = { path = "../sim" }
+rules-fps = { path = "../rules-fps", optional = true }
+rules-moba = { path = "../rules-moba", optional = true }
+rules-space = { path = "../rules-space", optional = true }
+rules-survival = { path = "../rules-survival", optional = true }
+rules-test = { path = "../rules-test", optional = true }
+
+[features]
+default = ["genre-space", "genre-fps", "genre-moba", "genre-survival", "genre-test"]
+genre-space = ["dep:rules-space"]
+genre-fps = ["dep:rules-fps"]
+genre-moba = ["dep:rules-moba"]
+genre-survival = ["dep:rules-survival"]
+genre-test = ["dep:rules-test"]

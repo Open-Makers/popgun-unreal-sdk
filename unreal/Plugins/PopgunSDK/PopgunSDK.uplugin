@@ -1,0 +1,24 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.21.0",
+	"FriendlyName": "PopGun Multiplayer SDK",
+	"Description": "Rust-powered multiplayer networking, client prediction, and bot SDK for PopGun Engine servers.",
+	"Category": "Networking",
+	"CreatedBy": "Open-Makers",
+	"CreatedByURL": "https://github.com/Open-Makers/popgun-unreal-sdk",
+	"CanContainContent": false,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "PopgunSDK",
+			"Type": "Runtime",
+			"LoadingPhase": "PreDefault",
+			"PlatformAllowList": [
+				"Win64",
+				"Mac",
+				"Linux"
+			]
+		}
+	]
+}

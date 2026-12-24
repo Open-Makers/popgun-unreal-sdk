@@ -1,0 +1,20 @@
+[package]
+name = "rules-space"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sim = { path = "../sim" }
+spatial = { path = "../spatial" }
+glam.workspace = true
+bitcode.workspace = true
+serde.workspace = true
+rand_core.workspace = true
+
+[dev-dependencies]
+hdrhistogram.workspace = true

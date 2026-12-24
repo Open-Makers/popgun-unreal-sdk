@@ -1,0 +1,189 @@
+#ifndef POPGUN_FFI_H
+#define POPGUN_FFI_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define POPGUN_ABI_VERSION 2u
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct PopgunClient PopgunClient;
+
+typedef struct PopgunEntity {
+    uint64_t id;
+    float x;
+    float y;
+    float z;
+    float yaw;
+    float pitch;
+    float hp;
+    float shield;
+    uint32_t owner;
+    uint8_t team;
+    uint8_t alive;
+    uint8_t is_own;
+    uint8_t is_bot;
+    uint8_t shot_seq;
+    uint8_t weapon;
+    uint8_t character;
+    uint8_t pad;
+} PopgunEntity;
+
+typedef struct PopgunNetStats {
+    double rtt_ms;
+    double packet_loss;
+    double rx_kbps;
+    double tx_kbps;
+    double snapshot_hz;
+    double input_hz;
+    uint32_t snapshot_tick;
+    uint16_t server_tick_hz;
+    uint8_t connected;
+    uint8_t connecting;
+    uint8_t pad[8];
+} PopgunNetStats;
+
+typedef struct PopgunObstacle {
+    float x;
+    float y;
+    float z;
+    float radius;
+    uint32_t kind;
+} PopgunObstacle;
+
+#ifdef __cplusplus
+static_assert(sizeof(PopgunEntity) == 48, "PopgunEntity size mismatch");
+static_assert(alignof(PopgunEntity) == 8, "PopgunEntity align mismatch");
+static_assert(offsetof(PopgunEntity, x) == 8, "PopgunEntity.x offset mismatch");
+static_assert(offsetof(PopgunEntity, owner) == 36, "PopgunEntity.owner offset mismatch");
+static_assert(offsetof(PopgunEntity, team) == 40, "PopgunEntity.team offset mismatch");
+static_assert(offsetof(PopgunEntity, pad) == 47, "PopgunEntity.pad offset mismatch");
+
+static_assert(sizeof(PopgunNetStats) == 64, "PopgunNetStats size mismatch");
+static_assert(alignof(PopgunNetStats) == 8, "PopgunNetStats align mismatch");
+static_assert(offsetof(PopgunNetStats, snapshot_tick) == 48, "PopgunNetStats.snapshot_tick offset mismatch");
+static_assert(offsetof(PopgunNetStats, server_tick_hz) == 52, "PopgunNetStats.server_tick_hz offset mismatch");
+static_assert(offsetof(PopgunNetStats, connected) == 54, "PopgunNetStats.connected offset mismatch");
+static_assert(offsetof(PopgunNetStats, pad) == 56, "PopgunNetStats.pad offset mismatch");
+
+static_assert(sizeof(PopgunObstacle) == 20, "PopgunObstacle size mismatch");
+static_assert(alignof(PopgunObstacle) == 4, "PopgunObstacle align mismatch");
+static_assert(offsetof(PopgunObstacle, radius) == 12, "PopgunObstacle.radius offset mismatch");
+static_assert(offsetof(PopgunObstacle, kind) == 16, "PopgunObstacle.kind offset mismatch");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(PopgunEntity) == 48, "PopgunEntity size mismatch");
+_Static_assert(_Alignof(PopgunEntity) == 8, "PopgunEntity align mismatch");
+_Static_assert(offsetof(PopgunEntity, x) == 8, "PopgunEntity.x offset mismatch");
+_Static_assert(offsetof(PopgunEntity, owner) == 36, "PopgunEntity.owner offset mismatch");
+_Static_assert(offsetof(PopgunEntity, team) == 40, "PopgunEntity.team offset mismatch");
+_Static_assert(offsetof(PopgunEntity, pad) == 47, "PopgunEntity.pad offset mismatch");
+
+_Static_assert(sizeof(PopgunNetStats) == 64, "PopgunNetStats size mismatch");
+_Static_assert(_Alignof(PopgunNetStats) == 8, "PopgunNetStats align mismatch");
+_Static_assert(offsetof(PopgunNetStats, snapshot_tick) == 48, "PopgunNetStats.snapshot_tick offset mismatch");
+_Static_assert(offsetof(PopgunNetStats, server_tick_hz) == 52, "PopgunNetStats.server_tick_hz offset mismatch");
+_Static_assert(offsetof(PopgunNetStats, connected) == 54, "PopgunNetStats.connected offset mismatch");
+_Static_assert(offsetof(PopgunNetStats, pad) == 56, "PopgunNetStats.pad offset mismatch");
+
+_Static_assert(sizeof(PopgunObstacle) == 20, "PopgunObstacle size mismatch");
+_Static_assert(_Alignof(PopgunObstacle) == 4, "PopgunObstacle align mismatch");
+_Static_assert(offsetof(PopgunObstacle, radius) == 12, "PopgunObstacle.radius offset mismatch");
+_Static_assert(offsetof(PopgunObstacle, kind) == 16, "PopgunObstacle.kind offset mismatch");
+#endif
+
+typedef uint32_t (*popgun_abi_version_fn)(void);
+typedef uint32_t (*popgun_entity_size_fn)(void);
+typedef uint32_t (*popgun_net_stats_size_fn)(void);
+typedef uint32_t (*popgun_obstacle_size_fn)(void);
+typedef PopgunClient *(*popgun_client_create_fn)(void);
+typedef void (*popgun_client_destroy_fn)(PopgunClient *client);
+typedef uint8_t (*popgun_client_set_rules_name_fn)(PopgunClient *client, const char *rules_name);
+typedef uint8_t (*popgun_client_set_player_name_fn)(PopgunClient *client, const char *player_name);
+typedef uint8_t (*popgun_client_connect_fn)(PopgunClient *client, const char *addr);
+typedef void (*popgun_client_disconnect_fn)(PopgunClient *client);
+typedef void (*popgun_client_poll_fn)(PopgunClient *client, double dt);
+typedef void (*popgun_client_set_move_override_3d_fn)(PopgunClient *client, float x, float y, float z);
+typedef void (*popgun_client_clear_move_override_fn)(PopgunClient *client);
+typedef void (*popgun_client_set_aim_override_fn)(PopgunClient *client, float x, float y);
+typedef void (*popgun_client_clear_aim_override_fn)(PopgunClient *client);
+typedef void (*popgun_client_set_fire_input_fn)(PopgunClient *client, uint8_t pressed);
+typedef void (*popgun_client_set_boost_input_fn)(PopgunClient *client, uint8_t pressed);
+typedef void (*popgun_client_set_drift_input_fn)(PopgunClient *client, uint8_t pressed);
+typedef void (*popgun_client_set_missile_input_fn)(PopgunClient *client, uint8_t pressed);
+typedef void (*popgun_client_set_fps_input_fn)(
+    PopgunClient *client,
+    int8_t move_forward,
+    int8_t move_right,
+    int16_t yaw_mrad,
+    int16_t pitch_mrad,
+    uint8_t buttons,
+    uint8_t weapon,
+    uint8_t character
+);
+typedef void (*popgun_client_clear_fps_input_fn)(PopgunClient *client);
+typedef void (*popgun_client_configure_bots_fn)(PopgunClient *client, uint32_t count, uint8_t difficulty);
+typedef uint32_t (*popgun_client_get_bot_count_fn)(const PopgunClient *client);
+typedef uint8_t (*popgun_client_is_connected_fn)(const PopgunClient *client);
+typedef uint8_t (*popgun_client_is_connecting_fn)(const PopgunClient *client);
+typedef uint32_t (*popgun_client_get_player_id_fn)(const PopgunClient *client);
+typedef uint32_t (*popgun_client_get_snapshot_tick_fn)(const PopgunClient *client);
+typedef uint32_t (*popgun_client_get_status_text_fn)(const PopgunClient *client, uint8_t *buf, uint32_t cap);
+typedef uint32_t (*popgun_client_get_map_name_fn)(const PopgunClient *client, uint8_t *buf, uint32_t cap);
+typedef uint64_t (*popgun_client_get_map_hash_fn)(const PopgunClient *client);
+typedef uint16_t (*popgun_client_get_map_epoch_fn)(const PopgunClient *client);
+typedef uint32_t (*popgun_client_get_entities_fn)(const PopgunClient *client, PopgunEntity *out_buf, uint32_t max_count);
+typedef uint8_t (*popgun_client_get_net_stats_fn)(const PopgunClient *client, PopgunNetStats *out_stats);
+typedef uint32_t (*popgun_space_obstacles_fn)(PopgunObstacle *out_buf, uint32_t max_count);
+
+uint32_t popgun_abi_version(void);
+uint32_t popgun_entity_size(void);
+uint32_t popgun_net_stats_size(void);
+uint32_t popgun_obstacle_size(void);
+PopgunClient *popgun_client_create(void);
+void popgun_client_destroy(PopgunClient *client);
+uint8_t popgun_client_set_rules_name(PopgunClient *client, const char *rules_name);
+uint8_t popgun_client_set_player_name(PopgunClient *client, const char *player_name);
+uint8_t popgun_client_connect(PopgunClient *client, const char *addr);
+void popgun_client_disconnect(PopgunClient *client);
+void popgun_client_poll(PopgunClient *client, double dt);
+void popgun_client_set_move_override_3d(PopgunClient *client, float x, float y, float z);
+void popgun_client_clear_move_override(PopgunClient *client);
+void popgun_client_set_aim_override(PopgunClient *client, float x, float y);
+void popgun_client_clear_aim_override(PopgunClient *client);
+void popgun_client_set_fire_input(PopgunClient *client, uint8_t pressed);
+void popgun_client_set_boost_input(PopgunClient *client, uint8_t pressed);
+void popgun_client_set_drift_input(PopgunClient *client, uint8_t pressed);
+void popgun_client_set_missile_input(PopgunClient *client, uint8_t pressed);
+void popgun_client_set_fps_input(
+    PopgunClient *client,
+    int8_t move_forward,
+    int8_t move_right,
+    int16_t yaw_mrad,
+    int16_t pitch_mrad,
+    uint8_t buttons,
+    uint8_t weapon,
+    uint8_t character
+);
+void popgun_client_clear_fps_input(PopgunClient *client);
+void popgun_client_configure_bots(PopgunClient *client, uint32_t count, uint8_t difficulty);
+uint32_t popgun_client_get_bot_count(const PopgunClient *client);
+uint8_t popgun_client_is_connected(const PopgunClient *client);
+uint8_t popgun_client_is_connecting(const PopgunClient *client);
+uint32_t popgun_client_get_player_id(const PopgunClient *client);
+uint32_t popgun_client_get_snapshot_tick(const PopgunClient *client);
+uint32_t popgun_client_get_status_text(const PopgunClient *client, uint8_t *buf, uint32_t cap);
+uint32_t popgun_client_get_map_name(const PopgunClient *client, uint8_t *buf, uint32_t cap);
+uint64_t popgun_client_get_map_hash(const PopgunClient *client);
+uint16_t popgun_client_get_map_epoch(const PopgunClient *client);
+uint32_t popgun_client_get_entities(const PopgunClient *client, PopgunEntity *out_buf, uint32_t max_count);
+uint8_t popgun_client_get_net_stats(const PopgunClient *client, PopgunNetStats *out_stats);
+uint32_t popgun_space_obstacles(PopgunObstacle *out_buf, uint32_t max_count);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

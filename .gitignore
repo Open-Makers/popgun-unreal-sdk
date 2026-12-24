@@ -1,0 +1,9 @@
+/target/
+**/*.rs.bk
+.DS_Store
+unreal/**/Binaries/
+unreal/**/Intermediate/
+unreal/**/Saved/
+unreal/**/DerivedDataCache/
+unreal/Plugins/PopgunSDK/Source/ThirdParty/popgun_ffi/lib/
+unreal/tests/build/

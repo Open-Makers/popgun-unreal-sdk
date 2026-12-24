@@ -1,0 +1,17 @@
+[package]
+name = "net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+protocol = { path = "../protocol" }
+rand_core.workspace = true
+rand_pcg.workspace = true
+renet.workspace = true
+renet_netcode.workspace = true
+thiserror.workspace = true
