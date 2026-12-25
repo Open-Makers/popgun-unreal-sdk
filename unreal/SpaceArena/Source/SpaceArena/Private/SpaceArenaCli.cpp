@@ -3,6 +3,46 @@
 
 namespace
 {
+	FString DecodeUriComponent(const FString& Encoded)
+	{
+		TArray<uint8> Bytes;
+		Bytes.Reserve(Encoded.Len());
+		for (int32 i = 0; i < Encoded.Len(); ++i)
+		{
+			const TCHAR Ch = Encoded[i];
+			if (Ch == TEXT('+'))
+			{
+				Bytes.Add(static_cast<uint8>(' '));
+			}
+			else if (Ch == TEXT('%') && i + 2 < Encoded.Len()
+				&& FChar::IsHexDigit(Encoded[i + 1]) && FChar::IsHexDigit(Encoded[i + 2]))
+			{
+				const uint8 Hi = static_cast<uint8>(FParse::HexDigit(Encoded[i + 1]));
+				const uint8 Lo = static_cast<uint8>(FParse::HexDigit(Encoded[i + 2]));
+				Bytes.Add(static_cast<uint8>((Hi << 4) | Lo));
+				i += 2;
+			}
+			else
+			{
+				FTCHARToUTF8 Conv(&Ch, 1);
+				Bytes.Append(reinterpret_cast<const uint8*>(Conv.Get()), Conv.Length());
+			}
+		}
+		Bytes.Add(0);
+		return FString(UTF8_TO_TCHAR(reinterpret_cast<const ANSICHAR*>(Bytes.GetData())));
+	}
+	FString StripSurroundingQuotes(const FString& InValue)
+	{
+		FString Trimmed = InValue.TrimStartAndEnd();
+		if (Trimmed.Len() >= 2
+			&& ((Trimmed.StartsWith(TEXT("\"")) && Trimmed.EndsWith(TEXT("\"")))
+				|| (Trimmed.StartsWith(TEXT("'")) && Trimmed.EndsWith(TEXT("'")))))
+		{
+			return Trimmed.Mid(1, Trimmed.Len() - 2).TrimStartAndEnd();
+		}
+		return Trimmed;
+	}
+
 	bool IsValidHostPort(const FString& Candidate)
 	{
 		int32 ColonIndex = INDEX_NONE;
@@ -31,8 +71,45 @@ namespace
 		return Port >= 1 && Port <= 65535;
 	}
 
-	bool TryExtractUriServer(const FString& Token, FString& OutAddress)
+	void ParseUriQueryParams(const FString& QueryString, FSpaceArenaLaunchConfig& OutConfig)
 	{
+		TArray<FString> Pairs;
+		QueryString.ParseIntoArray(Pairs, TEXT("&"), true);
+		for (const FString& Pair : Pairs)
+		{
+			FString Key;
+			FString Val;
+			if (!Pair.Split(TEXT("="), &Key, &Val))
+			{
+				continue;
+			}
+			Key = Key.TrimStartAndEnd();
+			Val = DecodeUriComponent(Val.TrimStartAndEnd());
+
+			if ((Key.Equals(TEXT("server"), ESearchCase::IgnoreCase) || Key.Equals(TEXT("addr"), ESearchCase::IgnoreCase))
+				&& IsValidHostPort(Val))
+			{
+				OutConfig.ServerAddress = Val;
+				OutConfig.bHasServerAddressArg = true;
+				OutConfig.bAutoConnect = true;
+			}
+			else if (Key.Equals(TEXT("bots"), ESearchCase::IgnoreCase) && Val.IsNumeric())
+			{
+				OutConfig.InitialBots = FMath::Clamp(FCString::Atoi(*Val), 0, 24);
+				OutConfig.bHasBotsArg = true;
+			}
+			else if ((Key.Equals(TEXT("name"), ESearchCase::IgnoreCase) || Key.Equals(TEXT("pilot"), ESearchCase::IgnoreCase))
+				&& !Val.IsEmpty())
+			{
+				OutConfig.PlayerName = Val;
+				OutConfig.bHasPlayerNameArg = true;
+			}
+		}
+	}
+
+	bool TryApplyUri(const FString& RawToken, FSpaceArenaLaunchConfig& OutConfig)
+	{
+		const FString Token = StripSurroundingQuotes(RawToken);
 		FString Remainder;
 		if (Token.StartsWith(TEXT("popgun-unreal://"), ESearchCase::IgnoreCase))
 		{
@@ -47,24 +124,49 @@ namespace
 			return false;
 		}
 
+		if (Remainder.StartsWith(TEXT("connect/"), ESearchCase::IgnoreCase))
+		{
+			Remainder = Remainder.Mid(8);
+		}
+
+		FString QueryPart;
 		int32 QueryIndex = INDEX_NONE;
 		if (Remainder.FindChar(TEXT('?'), QueryIndex))
 		{
+			QueryPart = Remainder.Mid(QueryIndex + 1);
 			Remainder = Remainder.Left(QueryIndex);
 		}
 
-		while (Remainder.EndsWith(TEXT("/")))
+		int32 SlashIndex = INDEX_NONE;
+		if (Remainder.FindChar(TEXT('/'), SlashIndex))
 		{
-			Remainder.LeftChopInline(1);
+			Remainder = Remainder.Left(SlashIndex);
 		}
 
-		if (!IsValidHostPort(Remainder))
+		if (IsValidHostPort(Remainder))
 		{
-			return false;
+			OutConfig.ServerAddress = Remainder;
+			OutConfig.bHasServerAddressArg = true;
+			OutConfig.bAutoConnect = true;
 		}
 
-		OutAddress = Remainder;
-		return true;
+		if (!QueryPart.IsEmpty())
+		{
+			ParseUriQueryParams(QueryPart, OutConfig);
+		}
+
+		return OutConfig.bHasServerAddressArg;
+	}
+
+	bool TryConsumeKeyValuePrefix(const FString& Token, const TCHAR* Prefix, FString& OutValue)
+	{
+		const int32 PrefixLen = FCString::Strlen(Prefix);
+		if (Token.StartsWith(Prefix, ESearchCase::IgnoreCase))
+		{
+			OutValue = StripSurroundingQuotes(Token.Mid(PrefixLen));
+			return true;
+		}
+		return false;
 	}
 }
 
@@ -87,63 +189,107 @@ FSpaceArenaLaunchConfig ParseSpaceArenaCommandLine(const TCHAR* CommandLine)
 	for (int32 Index = 0; Index < Tokens.Num(); ++Index)
 	{
 		const FString& Current = Tokens[Index];
+		FString Extracted;
 
-		FString UriAddress;
-		if (TryExtractUriServer(Current, UriAddress))
+		if (TryConsumeKeyValuePrefix(Current, TEXT("-popgun-url="), Extracted)
+			|| TryConsumeKeyValuePrefix(Current, TEXT("--popgun-url="), Extracted))
 		{
-			Config.ServerAddress = UriAddress;
+			TryApplyUri(Extracted, Config);
 			continue;
 		}
 
-		if (Current.StartsWith(TEXT("--server="), ESearchCase::IgnoreCase))
+		if (TryApplyUri(Current, Config))
 		{
-			const FString Value = Current.Mid(9).TrimStartAndEnd();
+			continue;
+		}
+
+		if (Current.Equals(TEXT("--autoconnect"), ESearchCase::IgnoreCase)
+			|| Current.Equals(TEXT("-autoconnect"), ESearchCase::IgnoreCase))
+		{
+			Config.bAutoConnect = true;
+			continue;
+		}
+
+		if (Current.Equals(TEXT("--popgun-cockpit"), ESearchCase::IgnoreCase)
+			|| Current.Equals(TEXT("-popgun-cockpit"), ESearchCase::IgnoreCase))
+		{
+			Config.bStartInCockpit = true;
+			continue;
+		}
+
+		if (TryConsumeKeyValuePrefix(Current, TEXT("-popgun-screenshot="), Extracted)
+			|| TryConsumeKeyValuePrefix(Current, TEXT("--popgun-screenshot="), Extracted))
+		{
+			Config.ScreenshotPath = Extracted;
+			continue;
+		}
+
+		if (TryConsumeKeyValuePrefix(Current, TEXT("-popgun-shot-delay="), Extracted)
+			|| TryConsumeKeyValuePrefix(Current, TEXT("--popgun-shot-delay="), Extracted))
+		{
+			Config.ScreenshotDelaySec = FMath::Clamp(FCString::Atof(*Extracted), 0.2f, 60.0f);
+			continue;
+		}
+
+		if (TryConsumeKeyValuePrefix(Current, TEXT("--server="), Extracted)
+			|| TryConsumeKeyValuePrefix(Current, TEXT("-server="), Extracted))
+		{
+			if (IsValidHostPort(Extracted))
+			{
+				Config.ServerAddress = Extracted;
+				Config.bHasServerAddressArg = true;
+			}
+			continue;
+		}
+
+		if ((Current.Equals(TEXT("--server"), ESearchCase::IgnoreCase)
+			|| Current.Equals(TEXT("-server"), ESearchCase::IgnoreCase)) && Index + 1 < Tokens.Num())
+		{
+			const FString Value = StripSurroundingQuotes(Tokens[++Index]);
 			if (IsValidHostPort(Value))
 			{
 				Config.ServerAddress = Value;
+				Config.bHasServerAddressArg = true;
 			}
 			continue;
 		}
 
-		if (Current.Equals(TEXT("--server"), ESearchCase::IgnoreCase) && Index + 1 < Tokens.Num())
+		if (TryConsumeKeyValuePrefix(Current, TEXT("--bots="), Extracted)
+			|| TryConsumeKeyValuePrefix(Current, TEXT("-bots="), Extracted))
 		{
-			const FString Value = Tokens[++Index].TrimStartAndEnd();
-			if (IsValidHostPort(Value))
+			if (Extracted.IsNumeric())
 			{
-				Config.ServerAddress = Value;
+				Config.InitialBots = FMath::Clamp(FCString::Atoi(*Extracted), 0, 24);
+				Config.bHasBotsArg = true;
 			}
 			continue;
 		}
 
-		if (Current.StartsWith(TEXT("--bots="), ESearchCase::IgnoreCase))
+		if ((Current.Equals(TEXT("--bots"), ESearchCase::IgnoreCase)
+			|| Current.Equals(TEXT("-bots"), ESearchCase::IgnoreCase)) && Index + 1 < Tokens.Num())
 		{
-			const FString Value = Current.Mid(7).TrimStartAndEnd();
+			const FString Value = StripSurroundingQuotes(Tokens[++Index]);
 			if (Value.IsNumeric())
 			{
 				Config.InitialBots = FMath::Clamp(FCString::Atoi(*Value), 0, 24);
+				Config.bHasBotsArg = true;
 			}
 			continue;
 		}
 
-		if (Current.Equals(TEXT("--bots"), ESearchCase::IgnoreCase) && Index + 1 < Tokens.Num())
+		if (TryConsumeKeyValuePrefix(Current, TEXT("--name="), Extracted)
+			|| TryConsumeKeyValuePrefix(Current, TEXT("-name="), Extracted))
 		{
-			const FString Value = Tokens[++Index].TrimStartAndEnd();
-			if (Value.IsNumeric())
-			{
-				Config.InitialBots = FMath::Clamp(FCString::Atoi(*Value), 0, 24);
-			}
+			Config.PlayerName = Extracted;
+			Config.bHasPlayerNameArg = !Config.PlayerName.IsEmpty();
 			continue;
 		}
 
-		if (Current.StartsWith(TEXT("--name="), ESearchCase::IgnoreCase))
+		if ((Current.Equals(TEXT("--name"), ESearchCase::IgnoreCase)
+			|| Current.Equals(TEXT("-name"), ESearchCase::IgnoreCase)) && Index + 1 < Tokens.Num())
 		{
-			Config.PlayerName = Current.Mid(7).TrimStartAndEnd();
-			continue;
-		}
-
-		if (Current.Equals(TEXT("--name"), ESearchCase::IgnoreCase) && Index + 1 < Tokens.Num())
-		{
-			Config.PlayerName = Tokens[++Index].TrimStartAndEnd();
+			Config.PlayerName = StripSurroundingQuotes(Tokens[++Index]);
+			Config.bHasPlayerNameArg = !Config.PlayerName.IsEmpty();
 			continue;
 		}
 	}

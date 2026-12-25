@@ -15,5 +15,11 @@ public class SpaceArena : ModuleRules
 			"InputCore",
 			"PopgunSDK"
 		});
+
+		PrivateDependencyModuleNames.AddRange(new string[]
+		{
+			"Slate",
+			"SlateCore"
+		});
 	}
 }

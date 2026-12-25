@@ -1,0 +1,17 @@
+PopGun Space Arena Demo (Unreal Engine) — Asset Credits
+=======================================================
+
+3D Models (Ships & Space Arena Structures):
+- Kenney Space Kit (CC0 1.0 Public Domain) — https://kenney.nl/assets/space-kit (arena structures in Content/Models/Arena/)
+- Vanguard Player Fleet (Viper Mk III / Nova / Wraith / Bastion / Ally) & Crimson Syndicate Bot Fleet (Wasp / Crimson Raider / Shredder / Juggernaut) — PopGun procedural CC0 1.0 Public Domain ship models (`scripts/generate_ship_models.py`, imported into Content/Models/Ships/)
+
+Sound Effects & Engine Layers:
+- Kenney Sci-Fi Sounds (CC0 1.0 Public Domain) — https://kenney.nl/assets/sci-fi-sounds (imported into Content/Audio/SFX/)
+- Procedural lock-on and missile launch synthesizer cues (`scripts/prepare_space_arena_assets.py`, CC0 1.0 Public Domain)
+
+Music (Synthaurion — https://soundcloud.com/synthaurion | https://www.jamendo.com/artist/363117/synthaurion):
+- Gameplay #1 (`SW_music_01`): "Rebelion" (album: Rebellion, 2013) — CC BY 3.0 (https://creativecommons.org/licenses/by/3.0/ | https://www.jamendo.com/track/1087500/rebelion)
+- Menu (`SW_music_02`): "In The Well Of Fate" (album: Distant Frontier, 2010) — CC BY-SA 3.0 (https://creativecommons.org/licenses/by-sa/3.0/ | https://www.jamendo.com/track/649992/in-the-well-of-fate)
+- Gameplay #2 (`SW_music_03`): "The Rise Of The New Sun" (album: Distant Frontier, 2010) — CC BY-SA 3.0 (https://creativecommons.org/licenses/by-sa/3.0/ | https://www.jamendo.com/track/649982/the-rise-of-the-new-sun)
+- Gameplay #3 (`SW_music_04`): "New Life" (album: Distant Frontier, 2010) — CC BY-SA 3.0 (https://creativecommons.org/licenses/by-sa/3.0/ | https://www.jamendo.com/track/649989/new-life)
+- Gameplay #4 (`SW_music_05`): "Towards The Star Of Hope" (album: Distant Frontier, 2010) — CC BY-SA 3.0 (https://creativecommons.org/licenses/by-sa/3.0/ | https://www.jamendo.com/track/649987/towards-the-star-of-hope)

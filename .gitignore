@@ -6,4 +6,6 @@ unreal/**/Intermediate/
 unreal/**/Saved/
 unreal/**/DerivedDataCache/
 unreal/Plugins/PopgunSDK/Source/ThirdParty/popgun_ffi/lib/
+unreal/SpaceArena/Build/
+unreal/SpaceArena/Content/
 unreal/tests/build/

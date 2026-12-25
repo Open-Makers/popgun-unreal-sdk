@@ -196,11 +196,21 @@ pub(crate) fn compute_desired_velocity(
                 );
                 (vel, boost)
             } else {
+                let weave = if t_spd < 15.0 {
+                    let phase = ctx.clock_secs * 1.15 * ctx.orbit_sign;
+                    (
+                        phase.sin() * 26.0,
+                        (phase * 1.35).cos() * 14.0,
+                        (phase * 0.80).sin() * 12.0,
+                    )
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
                 let six_point = v_add(
-                    v_sub(t_pos, v_scale(t_heading, stern_dist)),
+                    v_sub(t_pos, v_scale(t_heading, stern_dist + weave.2)),
                     v_add(
-                        v_scale(side, 22.0 * ctx.orbit_sign),
-                        [0.0, 14.0 * ctx.alt_bias, 0.0],
+                        v_scale(side, 22.0 * ctx.orbit_sign + weave.0),
+                        [0.0, 14.0 * ctx.alt_bias + weave.1, 0.0],
                     ),
                 );
                 let to_six = v_sub(six_point, me_pos);
@@ -216,7 +226,7 @@ pub(crate) fn compute_desired_velocity(
                     let vel = v_add(ctx.target_vel, v_scale(slot_dir, close_spd));
                     (vel, boost)
                 } else {
-                    let range_err = (dist - stern_dist).clamp(-24.0, 55.0);
+                    let range_err = (dist - (stern_dist + weave.2)).clamp(-24.0, 55.0);
                     let raw_pursuit = t_spd + range_err * 1.45;
                     let boost = raw_pursuit > RULE_MAX_SPEED * 0.92;
                     let max_pursuit = if boost {
@@ -225,7 +235,7 @@ pub(crate) fn compute_desired_velocity(
                         RULE_MAX_SPEED
                     };
                     let pursuit_spd = raw_pursuit.clamp(0.0, max_pursuit);
-                    let trim = v_scale(to_six, 0.55);
+                    let trim = v_scale(to_six, if t_spd < 15.0 { 1.35 } else { 0.55 });
                     (v_add(v_scale(aim_dir, pursuit_spd), trim), boost)
                 }
             }

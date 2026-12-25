@@ -1,6 +1,6 @@
 cask "popgun-arena-unreal" do
-  version "0.23.0"
-  sha256 "e514f8434945bb28acecd2284a9417d9624fb8048b559988a1cebe7206654e9d"
+  version "0.23.1"
+  sha256 "e4d1930426225e0f22f2032ef11db755bfda122d98516798613e80f8363bb2ad"
 
   url "https://github.com/Open-Makers/popgun-unreal-sdk/releases/download/v#{version}/popgun-arena-unreal-v#{version}-macos.zip"
   name "PopGun Arena Unreal"
@@ -17,7 +17,7 @@ cask "popgun-arena-unreal" do
         must_succeed: false
   end
 
-  zap trash: "~/Library/Application Support/Godot/app_userdata/PopGun Arena Unreal"
+  zap trash: "~/Library/Application Support/Epic/SpaceArena"
 
   caveats <<~EOS
     PopGun Arena Unreal is currently ad-hoc signed. If macOS Gatekeeper blocks launch:

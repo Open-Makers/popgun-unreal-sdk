@@ -211,6 +211,12 @@ fn bot_holds_stationary_players_six_without_ramming_break_off() {
         "bot should hold range without ramming (<34m), got {dist:.1}m"
     );
     assert_eq!(ai.maneuver(), BotManeuver::TailChase);
+
+    let speed_after_settle = v_len(bot_vel);
+    assert!(
+        speed_after_settle > 8.0,
+        "bot should keep weaving behind stationary player instead of parking at 0 m/s, got {speed_after_settle:.1} m/s"
+    );
 }
 
 #[test]

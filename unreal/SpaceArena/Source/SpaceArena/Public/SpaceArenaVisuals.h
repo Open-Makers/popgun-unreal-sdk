@@ -5,10 +5,38 @@
 #include "SpaceArenaVisuals.generated.h"
 
 class AActor;
+class UMaterialInstanceDynamic;
 class UMaterialInterface;
 class USceneComponent;
 class UStaticMesh;
 class UStaticMeshComponent;
+
+USTRUCT(BlueprintType)
+struct SPACEARENA_API FSpaceShipArchetype
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "SpaceArena")
+	FString DisplayName;
+
+	UPROPERTY(BlueprintReadOnly, Category = "SpaceArena")
+	FString RoleLabel;
+
+	UPROPERTY(BlueprintReadOnly, Category = "SpaceArena")
+	FString ModelKey;
+
+	UPROPERTY(BlueprintReadOnly, Category = "SpaceArena")
+	FLinearColor PrimaryColor = FLinearColor::White;
+
+	UPROPERTY(BlueprintReadOnly, Category = "SpaceArena")
+	FLinearColor AccentColor = FLinearColor::White;
+
+	UPROPERTY(BlueprintReadOnly, Category = "SpaceArena")
+	FLinearColor EngineColor = FLinearColor(0.20f, 0.94f, 1.0f);
+
+	UPROPERTY(BlueprintReadOnly, Category = "SpaceArena")
+	TArray<FVector> ExhaustOffsetsUeCm;
+};
 
 UCLASS()
 class SPACEARENA_API USpaceArenaVisualAssets : public UObject
@@ -31,7 +59,60 @@ public:
 	TObjectPtr<UStaticMesh> CylinderMesh;
 
 	UPROPERTY()
+	TObjectPtr<UStaticMesh> PlaneMesh;
+
+	UPROPERTY()
 	TObjectPtr<UMaterialInterface> BasicMaterial;
+
+	// Exact Server/Godot (right-handed, meters, -Z forward, +Y up) -> UE (left-handed, cm, +X forward, +Z up) conversions
+	static FVector ServerPosToUe(double Sx, double Sy, double Sz);
+	static FVector ServerPosToUe(const FVector& GodotMeters);
+	static FVector ServerDirToUe(double Dx, double Dy, double Dz);
+	static FVector ServerDirToUe(const FVector& GodotDir);
+	static FRotator ServerBasisToUeRotator(const FVector& GodotFwd, const FVector& GodotUp);
+	static FRotator ServerEulerDegToUeRotator(double PitchDeg, double YawDeg, double RollDeg);
+
+	// Ship archetypes matching godot/addons/popgun/demo/demo.gd
+	static FSpaceShipArchetype GetShipArchetype(uint8 ShipId);
+	static TArray<FVector> GetExhaustOffsetsUeCm(const FString& ModelKey);
+
+	// Lazy /Game/... asset loaders (safe in fresh source checkouts without imported assets)
+	static UStaticMesh* LoadShipStaticMesh(uint8 ShipId, bool bIsBot, bool bFriendlyBot, int64 EntityId = 0);
+	static UStaticMesh* LoadArenaStaticMesh(const FString& AssetBaseName);
+
+	// Material instance factories for /Game/Materials/M_* with safe fallback to BasicShapeMaterial
+	static UMaterialInstanceDynamic* CreateUnlitEmissiveMaterial(
+		UObject* Outer,
+		const FLinearColor& Color,
+		float Glow = 4.0f
+	);
+	static UMaterialInstanceDynamic* CreateAdditiveGlowMaterial(
+		UObject* Outer,
+		const FLinearColor& Color,
+		float Intensity = 2.0f
+	);
+	static UMaterialInstanceDynamic* CreateHollowRingMaterial(
+		UObject* Outer,
+		const FLinearColor& Color,
+		float Glow = 3.5f,
+		float Opacity = 0.85f,
+		float InnerRadius = 0.52f,
+		float OuterRadius = 0.98f,
+		float GapCenter = 0.76f,
+		float GapHalfWidth = 0.0f,
+		float EdgeSoftness = 0.035f
+	);
+	static UMaterialInstanceDynamic* CreateGasGiantMaterial(
+		UObject* Outer,
+		const FVector& UeSunDir,
+		const FLinearColor& ColorA = FLinearColor(0.87f, 0.76f, 0.64f),
+		const FLinearColor& ColorB = FLinearColor(0.31f, 0.27f, 0.43f),
+		const FLinearColor& RimColor = FLinearColor(0.45f, 0.68f, 0.95f)
+	);
+	static UMaterialInstanceDynamic* CreateSpaceSkyMaterial(
+		UObject* Outer,
+		const FVector& GodotSunDir = FVector(0.433, 0.156, -0.888)
+	);
 
 	static void ApplyColorMaterial(UStaticMeshComponent* MeshComponent, const FLinearColor& Color);
 
@@ -44,4 +125,8 @@ public:
 		const FRotator& RelativeRotation = FRotator::ZeroRotator,
 		const FVector& RelativeLocation = FVector::ZeroVector
 	);
+
+private:
+	static UStaticMesh* LoadStaticMeshLazy(const FString& PackagePath, const FString& ObjectPath, UStaticMesh* Fallback);
+	static UMaterialInterface* LoadMaterialLazy(const FString& PackagePath, const FString& ObjectPath);
 };

@@ -6,4 +6,6 @@
 **/*.sln
 **/*.xcworkspace/
 Plugins/PopgunSDK/Source/ThirdParty/popgun_ffi/lib/
+SpaceArena/Build/
+SpaceArena/Content/
 tests/build/

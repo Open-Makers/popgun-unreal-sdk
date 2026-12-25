@@ -15,6 +15,8 @@ use protocol::Control;
 
 const MAX_LOCAL_BOTS: usize = 24;
 const MAX_DT_SECS: f64 = 0.25;
+#[cfg(feature = "genre-space")]
+const BOT_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
 
 #[cfg(feature = "genre-space")]
 struct LocalBot {
@@ -43,6 +45,10 @@ pub struct PopgunClient {
     bot_difficulty: BotDifficulty,
     #[cfg(feature = "genre-space")]
     desired_bot_count: usize,
+    #[cfg(feature = "genre-space")]
+    bot_retry_at: Option<Instant>,
+    #[cfg(feature = "genre-space")]
+    next_bot_serial: u32,
 }
 
 impl Default for PopgunClient {
@@ -74,6 +80,10 @@ impl PopgunClient {
             bot_difficulty: BotDifficulty::Normal,
             #[cfg(feature = "genre-space")]
             desired_bot_count: 0,
+            #[cfg(feature = "genre-space")]
+            bot_retry_at: None,
+            #[cfg(feature = "genre-space")]
+            next_bot_serial: 0,
         }
     }
 
@@ -127,6 +137,7 @@ impl PopgunClient {
             for mut bot in self.bots.drain(..) {
                 bot.session.disconnect();
             }
+            self.bot_retry_at = None;
         }
         if let Some(mut session) = self.session.take() {
             session.disconnect();
@@ -252,15 +263,26 @@ impl PopgunClient {
                 bot.session.disconnect();
             }
         }
+        if let Some(retry_at) = self.bot_retry_at {
+            if Instant::now() < retry_at {
+                return;
+            }
+            self.bot_retry_at = None;
+        }
         while self.bots.len() < self.desired_bot_count {
-            let idx = self.bots.len() as u32 + 1;
-            let name = format!("BOT-{idx:02}");
+            self.next_bot_serial = self.next_bot_serial.wrapping_add(1).max(1);
+            let serial = self.next_bot_serial;
+            let slot = self.bots.len() as u32 + 1;
+            let name = format!("BOT-{slot:02}-{serial}");
             match Session::connect(addr, &self.rules_name, &name) {
                 Ok(session) => self.bots.push(LocalBot {
                     session,
-                    ai: SpaceBotAi::new(idx),
+                    ai: SpaceBotAi::new(serial),
                 }),
-                Err(_) => break,
+                Err(_) => {
+                    self.bot_retry_at = Some(Instant::now() + BOT_RETRY_COOLDOWN);
+                    break;
+                }
             }
         }
     }
@@ -350,6 +372,28 @@ impl PopgunClient {
         } else {
             #[cfg(feature = "genre-space")]
             {
+                let mut pruned_any = false;
+                self.bots.retain_mut(|bot| {
+                    if bot.session.net.update(dt).is_err() || bot.session.net.is_disconnected() {
+                        bot.session.disconnect();
+                        pruned_any = true;
+                        return false;
+                    }
+                    if bot.session.net.is_connected() && !bot.session.hello_sent {
+                        bot.session.send_hello();
+                        bot.session.hello_sent = true;
+                    }
+                    bot.session.handle_controls();
+                    if bot.session.rejected.is_some() {
+                        bot.session.disconnect();
+                        pruned_any = true;
+                        return false;
+                    }
+                    true
+                });
+                if pruned_any {
+                    self.bot_retry_at = Some(Instant::now() + BOT_RETRY_COOLDOWN);
+                }
                 if self.is_connected() && self.bots.len() != self.desired_bot_count {
                     self.reconcile_bots();
                 }
@@ -358,14 +402,6 @@ impl PopgunClient {
                 let snapshot_tick = self.session.as_ref().map_or(0, |s| s.last_snapshot_tick);
                 let world_snapshot = &self.entities;
                 for bot in &mut self.bots {
-                    if bot.session.net.update(dt).is_err() || bot.session.net.is_disconnected() {
-                        continue;
-                    }
-                    if bot.session.net.is_connected() && !bot.session.hello_sent {
-                        bot.session.send_hello();
-                        bot.session.hello_sent = true;
-                    }
-                    bot.session.handle_controls();
                     let _ = bot.session.drain_latest_snapshot();
                     if bot.session.welcomed {
                         let step_dt = 1.0 / f64::from(bot.session.tick_hz.max(1));

@@ -17,8 +17,18 @@ public:
 	virtual void DrawHUD() override;
 
 private:
-	void DrawTopLeftPanel(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font);
-	void DrawCrosshair();
-	void DrawVitals(const UPopgunClientComponent* Client, UFont* Font);
-	void DrawTelemetry(const UPopgunClientComponent* Client, UFont* Font);
+	void DrawScreenVignettes(const ASpaceArenaPawn* Pawn, float S);
+	void DrawTargetBracketsAndLeadPip(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float S);
+	void DrawCockpitOverlay(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float S);
+	void DrawVJoyAndPitchLadder(const ASpaceArenaPawn* Pawn, UFont* Font, float S);
+	void DrawChaseGauges(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float S);
+	void DrawTopBar(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float S);
+	void DrawGravidar(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float CenterX, float CenterY, float S);
+	void DrawStatusBanners(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float S);
+	void DrawTelemetry(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float S);
+
+	void DrawDiamond(float Cx, float Cy, float Radius, const FLinearColor& Color, float Thickness);
+	void DrawBoxOutline(float X, float Y, float W, float H, const FLinearColor& Color, float Thickness);
+	void DrawProgressBar(float X, float Y, float W, float H, float Ratio, const FLinearColor& Fill, const FLinearColor& Bg, const FLinearColor& Border, float S);
+	void DrawEllipseOutline(float Cx, float Cy, float Rx, float Ry, int32 Segments, const FLinearColor& Color, float Thickness);
 };
