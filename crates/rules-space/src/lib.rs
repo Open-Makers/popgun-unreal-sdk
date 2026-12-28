@@ -172,7 +172,7 @@ impl Default for SpaceConfig {
             laser_damage: 25.0,
             laser_range: 400.0,
             laser_cooldown: 0.25,
-            laser_heat: 18.0,
+            laser_heat: 0.0,
             ballistic_damage: 35.0,
             ballistic_speed: 600.0,
             ballistic_cooldown: 0.35,
@@ -1554,5 +1554,61 @@ mod tests {
             sim.tick(BTreeMap::new());
         }
         assert_eq!(sim.state.ship_of(BOB).unwrap().shield, 100.0);
+    }
+
+    #[test]
+    fn default_laser_never_overheats_and_custom_heat_still_caps() {
+        let mut sim = Sim::<SpaceRules>::new(&MapData::default(), SpaceConfig::default(), 7, 20);
+        sim.join(ALICE, &JoinData::default());
+        let fire = SpaceInput {
+            buttons: BTN_FIRE_LASER,
+            ..SpaceInput::default()
+        };
+        let mut fired = 0_u32;
+        for _ in 0..200 {
+            for ev in sim.tick(BTreeMap::from([(ALICE, fire)])) {
+                if matches!(
+                    ev,
+                    SpaceEvent::WeaponFired {
+                        shooter,
+                        weapon: WeaponKind::Laser
+                    } if shooter == ALICE
+                ) {
+                    fired += 1;
+                }
+            }
+        }
+        assert_eq!(sim.state.ship_of(ALICE).unwrap().heat, 0.0);
+        assert!(
+            fired >= 30,
+            "default laser should sustain continuous fire without overheating, got {fired} shots"
+        );
+
+        let custom_cfg = SpaceConfig {
+            laser_heat: 60.0,
+            laser_cooldown: 0.05,
+            heat_cool_rate: 0.0,
+            ..SpaceConfig::default()
+        };
+        let mut custom_sim = Sim::<SpaceRules>::new(&MapData::default(), custom_cfg, 7, 20);
+        custom_sim.join(ALICE, &JoinData::default());
+        let mut custom_fired = 0_u32;
+        for _ in 0..20 {
+            for ev in custom_sim.tick(BTreeMap::from([(ALICE, fire)])) {
+                if matches!(
+                    ev,
+                    SpaceEvent::WeaponFired {
+                        shooter,
+                        weapon: WeaponKind::Laser
+                    } if shooter == ALICE
+                ) {
+                    custom_fired += 1;
+                }
+            }
+        }
+        assert_eq!(
+            custom_fired, 1,
+            "custom laser_heat > 0 must still cap at max_heat"
+        );
     }
 }

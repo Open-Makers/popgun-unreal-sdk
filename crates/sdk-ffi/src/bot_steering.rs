@@ -4,9 +4,9 @@ use crate::session::axis_to_i8;
 pub(crate) const MAX_EST_SPEED: f32 = 400.0;
 pub(crate) const TELEPORT_SPEED_FACTOR: f32 = 1.6;
 pub(crate) const RULE_MAX_SPEED: f32 = 250.0;
+pub(crate) const MIN_CMD_SPEED: f32 = 40.0;
 const SEPARATION_RADIUS: f32 = 30.0;
-const ARENA_SOFT_RADIUS: f32 = 420.0;
-const ARENA_SOFT_ALTITUDE: f32 = 150.0;
+const ARENA_SOFT_ALTITUDE: f32 = 90.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BotDifficulty {
@@ -28,72 +28,129 @@ impl BotDifficulty {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BotManeuver {
     Patrol,
-    Intercept,
-    TailChase,
-    BreakOff,
+    Attack,
+    GetBehind,
+    GetAway,
     Evade,
+    ContinuousTurn,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DifficultyProfile {
-    pub(crate) cruise_speed: f32,
+    pub(crate) patrol_speed: f32,
     pub(crate) attack_speed: f32,
     pub(crate) evade_speed: f32,
-    pub(crate) desired_range: f32,
-    pub(crate) lead_factor: f32,
-    pub(crate) use_boost: bool,
+    pub(crate) max_turn_rate_rad: f32,
+    pub(crate) turn_smoothing_rate: f32,
+    pub(crate) speed_accel: f32,
+    pub(crate) tail_patience_secs: f32,
+    pub(crate) stalemate_secs: f32,
+    pub(crate) evade_damage_threshold: f32,
     pub(crate) evade_cooldown: f32,
-    pub(crate) fire_cadence: u64,
+    pub(crate) evade_weave_amp: f32,
+    pub(crate) evade_side_weight: f32,
+    pub(crate) close_pass_dist: f32,
+    pub(crate) close_pass_climb: f32,
+    pub(crate) head_on_min_speed: f32,
+    pub(crate) lateral_joust_offset: f32,
+    pub(crate) arena_soft_radius: f32,
+    pub(crate) brake_trap: bool,
+    pub(crate) allow_boost: bool,
+    pub(crate) predict_lag_factor: f32,
+    pub(crate) aim_error_m: f32,
     pub(crate) fire_range: f32,
     pub(crate) fire_min_cos: f32,
+    pub(crate) fire_cadence: u64,
     pub(crate) burst_shots: u8,
-    pub(crate) burst_cooldown: f32,
+    pub(crate) burst_pause_secs: f32,
 }
 
 impl DifficultyProfile {
     pub(crate) fn for_difficulty(d: BotDifficulty) -> Self {
         match d {
             BotDifficulty::Easy => Self {
-                cruise_speed: 112.0,
-                attack_speed: 165.0,
-                evade_speed: 195.0,
-                desired_range: 96.0,
-                lead_factor: 0.45,
-                use_boost: false,
-                evade_cooldown: 5.0,
-                fire_cadence: 24,
-                fire_range: 210.0,
-                fire_min_cos: 0.68,
+                patrol_speed: 80.0,
+                attack_speed: 95.0,
+                evade_speed: 85.0,
+                max_turn_rate_rad: 0.55,
+                turn_smoothing_rate: 2.6,
+                speed_accel: 48.0,
+                tail_patience_secs: 5.5,
+                stalemate_secs: 6.0,
+                evade_damage_threshold: 85.0,
+                evade_cooldown: 8.5,
+                evade_weave_amp: 0.04,
+                evade_side_weight: 0.40,
+                close_pass_dist: 72.0,
+                close_pass_climb: 0.18,
+                head_on_min_speed: 65.0,
+                lateral_joust_offset: 60.0,
+                arena_soft_radius: 210.0,
+                brake_trap: false,
+                allow_boost: false,
+                predict_lag_factor: 0.35,
+                aim_error_m: 3.6,
+                fire_range: 175.0,
+                fire_min_cos: 0.90,
+                fire_cadence: 12,
                 burst_shots: 3,
-                burst_cooldown: 2.8,
+                burst_pause_secs: 1.25,
             },
             BotDifficulty::Normal => Self {
-                cruise_speed: 138.0,
-                attack_speed: 205.0,
-                evade_speed: 235.0,
-                desired_range: 84.0,
-                lead_factor: 0.80,
-                use_boost: true,
-                evade_cooldown: 3.5,
-                fire_cadence: 14,
-                fire_range: 265.0,
-                fire_min_cos: 0.60,
+                patrol_speed: 112.0,
+                attack_speed: 135.0,
+                evade_speed: 136.0,
+                max_turn_rate_rad: 1.08,
+                turn_smoothing_rate: 4.6,
+                speed_accel: 95.0,
+                tail_patience_secs: 2.4,
+                stalemate_secs: 4.2,
+                evade_damage_threshold: 45.0,
+                evade_cooldown: 4.5,
+                evade_weave_amp: 0.14,
+                evade_side_weight: 0.62,
+                close_pass_dist: 64.0,
+                close_pass_climb: 0.24,
+                head_on_min_speed: 76.0,
+                lateral_joust_offset: 38.0,
+                arena_soft_radius: 250.0,
+                brake_trap: false,
+                allow_boost: false,
+                predict_lag_factor: 0.72,
+                aim_error_m: 1.8,
+                fire_range: 225.0,
+                fire_min_cos: 0.86,
+                fire_cadence: 8,
                 burst_shots: 4,
-                burst_cooldown: 2.6,
+                burst_pause_secs: 0.80,
             },
             BotDifficulty::Hard => Self {
-                cruise_speed: 158.0,
-                attack_speed: 235.0,
-                evade_speed: 250.0,
-                desired_range: 76.0,
-                lead_factor: 1.0,
-                use_boost: true,
-                evade_cooldown: 2.6,
-                fire_cadence: 9,
-                fire_range: 310.0,
-                fire_min_cos: 0.52,
-                burst_shots: 5,
-                burst_cooldown: 2.4,
+                patrol_speed: 145.0,
+                attack_speed: 180.0,
+                evade_speed: 158.0,
+                max_turn_rate_rad: 1.85,
+                turn_smoothing_rate: 7.5,
+                speed_accel: 155.0,
+                tail_patience_secs: 0.75,
+                stalemate_secs: 2.8,
+                evade_damage_threshold: 15.0,
+                evade_cooldown: 2.2,
+                evade_weave_amp: 0.22,
+                evade_side_weight: 0.80,
+                close_pass_dist: 64.0,
+                close_pass_climb: 0.28,
+                head_on_min_speed: 78.0,
+                lateral_joust_offset: 48.0,
+                arena_soft_radius: 285.0,
+                brake_trap: true,
+                allow_boost: true,
+                predict_lag_factor: 1.0,
+                aim_error_m: 0.55,
+                fire_range: 270.0,
+                fire_min_cos: 0.82,
+                fire_cadence: 5,
+                burst_shots: 6,
+                burst_pause_secs: 0.45,
             },
         }
     }
@@ -101,163 +158,332 @@ impl DifficultyProfile {
 
 pub(crate) struct SteeringContext {
     pub(crate) maneuver: BotManeuver,
+    pub(crate) state_progress: f32,
+    pub(crate) tail_holding: bool,
+    pub(crate) boost_active: bool,
+    pub(crate) heading: [f32; 3],
+    pub(crate) bot_vel: [f32; 3],
+    pub(crate) preferred_up: [f32; 3],
     pub(crate) orbit_sign: f32,
     pub(crate) alt_bias: f32,
-    pub(crate) speed_scale: f32,
-    pub(crate) range_scale: f32,
     pub(crate) clock_secs: f32,
     pub(crate) break_dir: [f32; 3],
+    pub(crate) cutback_dir: Option<[f32; 3]>,
+    pub(crate) pass_side: [f32; 3],
+    pub(crate) flank_side: f32,
     pub(crate) target_vel: [f32; 3],
     pub(crate) target_heading: [f32; 3],
     pub(crate) target_speed: f32,
+    pub(crate) aim_error: [f32; 3],
 }
 
-pub(crate) fn compute_desired_velocity(
+pub(crate) fn compute_goal_direction_and_speed(
     ctx: &SteeringContext,
     me_pos: [f32; 3],
     target: Option<DecodedEntity>,
     profile: DifficultyProfile,
-) -> ([f32; 3], bool) {
-    let cruise = profile.cruise_speed * ctx.speed_scale;
-    let attack = profile.attack_speed * ctx.speed_scale;
-    let evade = profile.evade_speed * ctx.speed_scale;
-    let desired_range = (profile.desired_range * ctx.range_scale).max(80.0);
-
+) -> ([f32; 3], f32) {
     let Some(t) = target else {
-        let a = ctx.clock_secs * 0.35 * ctx.orbit_sign;
-        let goal = [
-            a.cos() * 190.0,
-            (a * 1.4).sin() * 45.0,
-            (a * 2.0).sin() * 140.0,
-        ];
-        return (v_scale(v_norm(v_sub(goal, me_pos)), cruise * 0.8), false);
+        return (patrol_goal_dir(ctx, me_pos), profile.patrol_speed);
     };
 
     let t_pos = [t.x, t.y, t.z];
     let to_t = v_sub(t_pos, me_pos);
     let dist = v_len(to_t).max(0.1);
-    let los = v_scale(to_t, 1.0 / dist);
-    let lead_time = (dist / 240.0).min(1.6) * profile.lead_factor;
-    let lead_point = v_add(t_pos, v_scale(ctx.target_vel, lead_time));
+    let dir_to_target = v_scale(to_t, 1.0 / dist);
+    let dot_to_target = v_dot(ctx.heading, dir_to_target);
+
+    // During tail patience window, hold a steady forward path at a catchable speed matched
+    // toward the pursuer so the player gets a real shooting window without instant overshoot.
+    if ctx.tail_holding {
+        let hold_dir = v_norm([ctx.heading[0], ctx.heading[1] * 0.85, ctx.heading[2]]);
+        let hold_cap = profile.attack_speed.clamp(118.0, 124.0);
+        let hold_min = profile.patrol_speed.min(hold_cap);
+        let hold_speed = (ctx.target_speed * 0.90).clamp(hold_min, hold_cap);
+        return (hold_dir, hold_speed);
+    }
+
+    let target_to_bot = v_scale(dir_to_target, -1.0);
+    let facing_me = v_dot(ctx.target_heading, target_to_bot);
+    let head_on = facing_me > 0.20 && dot_to_target > -0.15;
+    let eased_attack_speed = if head_on && dist < 330.0 {
+        let rel_closing = v_dot(v_sub(ctx.bot_vel, ctx.target_vel), dir_to_target);
+        let approach_t = ((330.0 - dist) / 140.0).clamp(0.0, 1.0);
+        let closing_t = ((rel_closing - 100.0) / 85.0).clamp(0.0, 1.0);
+        let ease = (approach_t * 0.80 + closing_t * 0.55).clamp(0.0, 1.0);
+        profile.attack_speed - (profile.attack_speed - profile.head_on_min_speed) * ease
+    } else {
+        profile.attack_speed
+    };
+    let defensive_speed = if head_on && dist < 180.0 {
+        profile.evade_speed.min(eased_attack_speed)
+    } else {
+        profile.evade_speed
+    };
 
     match ctx.maneuver {
-        BotManeuver::Patrol => {
-            let a = ctx.clock_secs * 0.4 * ctx.orbit_sign;
-            let goal = [a.cos() * 180.0, (a * 1.3).sin() * 40.0, a.sin() * 180.0];
-            (v_scale(v_norm(v_sub(goal, me_pos)), cruise * 0.85), false)
-        }
-        BotManeuver::Intercept => {
-            let t_heading = ctx.target_heading;
-            let up_ref = if t_heading[1].abs() > 0.9 {
-                [1.0, 0.0, 0.0]
+        BotManeuver::Patrol => (patrol_goal_dir(ctx, me_pos), profile.patrol_speed),
+        BotManeuver::Attack => {
+            if ctx.flank_side.abs() > 0.1 {
+                let side = v_scale(lateral_axis(dir_to_target), ctx.flank_side);
+                let flank_pt = v_add(
+                    t_pos,
+                    v_add(
+                        v_scale(side, 100.0),
+                        v_add(
+                            v_scale(dir_to_target, -115.0),
+                            [0.0, 28.0 * ctx.alt_bias, 0.0],
+                        ),
+                    ),
+                );
+                let flank_speed = if dist > 220.0 {
+                    profile.attack_speed * 0.92
+                } else {
+                    (profile.attack_speed * 0.84).max(profile.patrol_speed)
+                };
+                return (v_norm(v_sub(flank_pt, me_pos)), flank_speed);
+            }
+
+            let lead_scale = if head_on && dist < 150.0 {
+                ((dist - 50.0) / 100.0).clamp(0.15, 1.0)
             } else {
-                [0.0, 1.0, 0.0]
+                1.0
             };
-            let side = v_norm(v_cross(t_heading, up_ref));
-            let stern_entry = v_add(
-                v_sub(lead_point, v_scale(t_heading, desired_range * 0.85)),
+            let lead_t = (dist / 240.0).min(1.5) * profile.predict_lag_factor * lead_scale;
+            let mut lead_pt = v_add(v_add(t_pos, v_scale(ctx.target_vel, lead_t)), ctx.aim_error);
+
+            // Stable latched offset pass through the merge (orthogonalized against current LOS).
+            if profile.lateral_joust_offset > 0.0 && facing_me > 0.15 && dist <= 280.0 {
+                let perp = v_sub(
+                    ctx.pass_side,
+                    v_scale(dir_to_target, v_dot(ctx.pass_side, dir_to_target)),
+                );
+                let side = if v_len(perp) > 0.25 {
+                    v_norm(perp)
+                } else {
+                    v_scale(lateral_axis(dir_to_target), ctx.orbit_sign)
+                };
+                let vert_offset = profile.lateral_joust_offset * 0.28 * ctx.alt_bias;
+                lead_pt = v_add(
+                    lead_pt,
+                    v_add(
+                        v_scale(side, profile.lateral_joust_offset),
+                        [0.0, vert_offset, 0.0],
+                    ),
+                );
+            }
+
+            (v_norm(v_sub(lead_pt, me_pos)), eased_attack_speed)
+        }
+        BotManeuver::GetBehind => {
+            let t_fwd = ctx.target_heading;
+            let side = lateral_axis(t_fwd);
+            let behind_pt = v_add(
+                v_sub(t_pos, v_scale(t_fwd, 48.0)),
                 v_add(
-                    v_scale(side, 46.0 * ctx.orbit_sign),
-                    [0.0, 22.0 * ctx.alt_bias, 0.0],
+                    v_scale(side, 20.0 * ctx.orbit_sign),
+                    [0.0, 12.0 * ctx.alt_bias, 0.0],
                 ),
             );
-            let dir = v_norm(v_sub(stern_entry, me_pos));
-            let boost = dist > 210.0;
-            (
-                v_scale(dir, attack * if boost { 1.25 } else { 1.05 }),
-                boost,
-            )
+            (v_norm(v_sub(behind_pt, me_pos)), eased_attack_speed)
         }
-        BotManeuver::TailChase => {
-            let t_heading = ctx.target_heading;
-            let t_spd = ctx.target_speed;
-            let up_ref = if t_heading[1].abs() > 0.9 {
-                [1.0, 0.0, 0.0]
+        BotManeuver::GetAway => {
+            let speed = if ctx.boost_active {
+                (profile.evade_speed * 0.82).min(125.0)
             } else {
-                [0.0, 1.0, 0.0]
+                profile.evade_speed
             };
-            let side = v_norm(v_cross(t_heading, up_ref));
-            let stern_dist = desired_range.clamp(68.0, 115.0);
-            let aspect_dot = v_dot(v_scale(los, -1.0), t_heading);
-
-            if aspect_dot > -0.22 {
-                let entry_pt = v_add(
-                    v_sub(t_pos, v_scale(t_heading, stern_dist * 0.80)),
-                    v_add(
-                        v_scale(side, stern_dist * 1.15 * ctx.orbit_sign),
-                        [0.0, 20.0 * ctx.alt_bias, 0.0],
-                    ),
-                );
-                let dir = v_norm(v_sub(entry_pt, me_pos));
-                let boost = dist > 165.0 || t_spd > attack * 0.78;
-                let vel = v_add(
-                    v_scale(ctx.target_vel, 0.80),
-                    v_scale(dir, attack * if boost { 1.15 } else { 0.95 }),
-                );
-                (vel, boost)
-            } else {
-                let weave = if t_spd < 15.0 {
-                    let phase = ctx.clock_secs * 1.15 * ctx.orbit_sign;
-                    (
-                        phase.sin() * 26.0,
-                        (phase * 1.35).cos() * 14.0,
-                        (phase * 0.80).sin() * 12.0,
-                    )
-                } else {
-                    (0.0, 0.0, 0.0)
-                };
-                let six_point = v_add(
-                    v_sub(t_pos, v_scale(t_heading, stern_dist + weave.2)),
-                    v_add(
-                        v_scale(side, 22.0 * ctx.orbit_sign + weave.0),
-                        [0.0, 14.0 * ctx.alt_bias + weave.1, 0.0],
-                    ),
-                );
-                let to_six = v_sub(six_point, me_pos);
-                let six_dist = v_len(to_six);
-                let aim_dir = v_norm(v_sub(lead_point, me_pos));
-
-                if six_dist > 42.0 || dist > stern_dist + 34.0 {
-                    let boost = dist > stern_dist + 50.0
-                        || (t_spd > attack * 0.75 && dist > stern_dist + 18.0);
-                    let close_spd =
-                        (six_dist * 1.65).clamp(42.0, attack * if boost { 1.15 } else { 0.88 });
-                    let slot_dir = v_norm(v_add(to_six, v_scale(aim_dir, 22.0)));
-                    let vel = v_add(ctx.target_vel, v_scale(slot_dir, close_spd));
-                    (vel, boost)
-                } else {
-                    let range_err = (dist - (stern_dist + weave.2)).clamp(-24.0, 55.0);
-                    let raw_pursuit = t_spd + range_err * 1.45;
-                    let boost = raw_pursuit > RULE_MAX_SPEED * 0.92;
-                    let max_pursuit = if boost {
-                        RULE_MAX_SPEED * 1.50
-                    } else {
-                        RULE_MAX_SPEED
-                    };
-                    let pursuit_spd = raw_pursuit.clamp(0.0, max_pursuit);
-                    let trim = v_scale(to_six, if t_spd < 15.0 { 1.35 } else { 0.55 });
-                    (v_add(v_scale(aim_dir, pursuit_spd), trim), boost)
-                }
-            }
-        }
-        BotManeuver::BreakOff => {
-            let boost = dist < 65.0;
-            (v_scale(ctx.break_dir, evade), boost)
+            (v_norm(ctx.break_dir), speed)
         }
         BotManeuver::Evade => {
+            let closing_fast = ctx.target_speed > 60.0
+                && v_dot(ctx.target_heading, v_scale(dir_to_target, -1.0)) > 0.55;
+            if profile.brake_trap
+                && dist < 68.0
+                && dot_to_target < -0.20
+                && closing_fast
+                && ctx.state_progress < 0.40
+            {
+                return (v_norm(ctx.break_dir), 65.0);
+            }
+
+            if let Some(cutback) = ctx.cutback_dir {
+                let dir = if ctx.state_progress < 0.48 {
+                    v_norm(ctx.break_dir)
+                } else {
+                    v_norm(cutback)
+                };
+                return (dir, defensive_speed);
+            }
+
             let axis = v_norm(ctx.break_dir);
-            let up_ref = if axis[1].abs() > 0.85 {
-                [1.0, 0.0, 0.0]
-            } else {
-                [0.0, 1.0, 0.0]
-            };
-            let u = v_norm(v_cross(axis, up_ref));
+            let u = lateral_axis(axis);
             let v = v_norm(v_cross(axis, u));
-            let spin = ctx.clock_secs * 3.8 * ctx.orbit_sign;
-            let helix = v_add(v_scale(u, spin.cos() * 0.65), v_scale(v, spin.sin() * 0.65));
-            (v_scale(v_norm(v_add(axis, helix)), evade), true)
+            let phase = ctx.clock_secs * 2.2 * ctx.orbit_sign;
+            let weave = v_add(
+                v_scale(u, phase.sin() * profile.evade_weave_amp),
+                v_scale(v, (phase * 1.37).cos() * profile.evade_weave_amp),
+            );
+            (v_norm(v_add(axis, weave)), defensive_speed)
+        }
+        BotManeuver::ContinuousTurn => {
+            // Bounded 3D banked break that rolls out onto latched break_dir instead of circling.
+            let turn_side = v_norm(v_cross(ctx.heading, ctx.preferred_up));
+            let bank_w = 0.60 * (1.0 - ctx.state_progress * 0.75);
+            let bank_dir = v_norm(v_add(
+                v_scale(turn_side, bank_w),
+                v_scale(v_norm(ctx.break_dir), 1.0 - bank_w * 0.5),
+            ));
+            (bank_dir, defensive_speed)
         }
     }
+}
+
+pub(crate) fn lateral_axis(forward: [f32; 3]) -> [f32; 3] {
+    let up_ref = if forward[1].abs() > 0.88 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    v_norm(v_cross(forward, up_ref))
+}
+
+fn patrol_goal_dir(ctx: &SteeringContext, me_pos: [f32; 3]) -> [f32; 3] {
+    let a = ctx.clock_secs * 0.35 * ctx.orbit_sign;
+    let goal = [
+        a.cos() * 190.0,
+        (a * 1.4).sin() * 45.0,
+        (a * 2.0).sin() * 140.0,
+    ];
+    v_norm(v_sub(goal, me_pos))
+}
+
+pub(crate) fn patrol_initial_heading(clock_secs: f32, orbit_sign: f32) -> [f32; 3] {
+    let a = clock_secs * 0.35 * orbit_sign;
+    let rate = 0.35 * orbit_sign;
+    let tangent = [
+        -a.sin() * 190.0 * rate,
+        (a * 1.4).cos() * 45.0 * 1.4 * rate,
+        (a * 2.0).cos() * 140.0 * 2.0 * rate,
+    ];
+    v_norm(tangent)
+}
+
+/// Advances unit heading `forward` toward `goal_dir` using smoothed 3D angular velocity
+/// (`ang_vel`, rad/s) and Rodrigues' rotation formula. Never linearly blends unit vectors,
+/// so 180-degree reversals accelerate smoothly around a deterministic orthogonal axis.
+pub(crate) fn step_heading_smooth(
+    forward: [f32; 3],
+    ang_vel: &mut [f32; 3],
+    goal_dir: [f32; 3],
+    max_turn_rate_rad: f32,
+    turn_smoothing_rate: f32,
+    preferred_up: [f32; 3],
+    dt: f32,
+) -> [f32; 3] {
+    let fwd = v_norm(forward);
+    let tgt = v_norm(goal_dir);
+    let cos_theta = v_dot(fwd, tgt).clamp(-1.0, 1.0);
+    let mut angle = cos_theta.acos();
+
+    let c = v_cross(fwd, tgt);
+    let axis = if v_len(c) > 1e-5 {
+        v_norm(c)
+    } else if cos_theta < 0.0 {
+        let up_perp = v_sub(preferred_up, v_scale(fwd, v_dot(preferred_up, fwd)));
+        if v_len(up_perp) > 1e-4 {
+            v_norm(up_perp)
+        } else {
+            let fallback_ref = if fwd[0].abs() < 0.9 {
+                [1.0, 0.0, 0.0]
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+            v_norm(v_cross(fwd, fallback_ref))
+        }
+    } else {
+        angle = 0.0;
+        [0.0, 1.0, 0.0]
+    };
+
+    let desired_rate = (angle * 3.2).min(max_turn_rate_rad);
+    let desired_ang_vel = v_scale(axis, desired_rate);
+    let alpha = 1.0 - (-turn_smoothing_rate * dt).exp();
+    *ang_vel = v_clamp_len(v_lerp(*ang_vel, desired_ang_vel, alpha), max_turn_rate_rad);
+
+    let omega_mag = v_len(*ang_vel);
+    if omega_mag < 1e-5 {
+        return fwd;
+    }
+    let omega_hat = v_scale(*ang_vel, 1.0 / omega_mag);
+    let (sin_t, cos_t) = (omega_mag * dt).sin_cos();
+    let dot_ov = v_dot(omega_hat, fwd);
+    let rotated = v_add(
+        v_add(v_scale(fwd, cos_t), v_scale(v_cross(omega_hat, fwd), sin_t)),
+        v_scale(omega_hat, dot_ov * (1.0 - cos_t)),
+    );
+    v_norm(rotated)
+}
+
+/// Rotates unit vector `current` toward `target` by at most `max_angle` radians.
+/// Uses `preferred_up` to pick a deterministic banking plane for 180-degree reversals.
+#[cfg(test)]
+pub(crate) fn rotate_toward(
+    current: [f32; 3],
+    target: [f32; 3],
+    max_angle: f32,
+    preferred_up: [f32; 3],
+) -> [f32; 3] {
+    let cur = v_norm(current);
+    let tgt = v_norm(target);
+    let cos_theta = v_dot(cur, tgt).clamp(-1.0, 1.0);
+    let angle = cos_theta.acos();
+    if angle <= max_angle || angle < 1e-5 {
+        return tgt;
+    }
+
+    let raw_axis = v_cross(cur, tgt);
+    let axis = if v_len(raw_axis) > 1e-4 {
+        v_norm(raw_axis)
+    } else {
+        let up_perp = v_sub(preferred_up, v_scale(cur, v_dot(preferred_up, cur)));
+        if v_len(up_perp) > 1e-4 {
+            v_norm(up_perp)
+        } else {
+            let fallback_ref = if cur[0].abs() < 0.9 {
+                [1.0, 0.0, 0.0]
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+            v_norm(v_cross(cur, fallback_ref))
+        }
+    };
+
+    let (sin_a, cos_a) = max_angle.sin_cos();
+    let rotated = v_add(v_scale(cur, cos_a), v_scale(v_cross(axis, cur), sin_a));
+    v_norm(rotated)
+}
+
+pub(crate) fn hash_u32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^= x >> 16;
+    x
+}
+
+pub(crate) fn hash_unit_f32(x: u32) -> f32 {
+    (hash_u32(x) >> 8) as f32 * (1.0 / 16_777_216.0)
+}
+
+pub(crate) fn deterministic_aim_error(seed: u32, bot_tick: u32, error_m: f32) -> [f32; 3] {
+    let bucket = bot_tick / 10;
+    let h = seed ^ bucket.wrapping_mul(0x9e37_79b9);
+    let dx = hash_unit_f32(h) * 2.0 - 1.0;
+    let dy = hash_unit_f32(h.wrapping_add(1)) * 2.0 - 1.0;
+    let dz = hash_unit_f32(h.wrapping_add(2)) * 2.0 - 1.0;
+    v_scale(v_clamp_len([dx, dy, dz], 1.0), error_m)
 }
 
 pub(crate) fn compute_obstacle_avoidance(
@@ -300,16 +526,16 @@ pub(crate) fn compute_separation(me: DecodedEntity, entities: &[DecodedEntity]) 
     v_clamp_len(push, 1.5)
 }
 
-pub(crate) fn compute_arena_pull(pos: [f32; 3]) -> [f32; 3] {
+pub(crate) fn compute_arena_pull(pos: [f32; 3], soft_radius: f32) -> [f32; 3] {
     let mut pull = [0.0_f32; 3];
     let horiz = pos[0].hypot(pos[2]);
-    if horiz > ARENA_SOFT_RADIUS {
-        let excess = ((horiz - ARENA_SOFT_RADIUS) / 160.0).min(1.5);
+    if horiz > soft_radius {
+        let excess = ((horiz - soft_radius) / 90.0).min(1.8);
         pull[0] -= (pos[0] / horiz) * excess;
         pull[2] -= (pos[2] / horiz) * excess;
     }
     if pos[1].abs() > ARENA_SOFT_ALTITUDE {
-        let excess = ((pos[1].abs() - ARENA_SOFT_ALTITUDE) / 90.0).min(1.5);
+        let excess = ((pos[1].abs() - ARENA_SOFT_ALTITUDE) / 55.0).min(1.8);
         pull[1] -= pos[1].signum() * excess;
     }
     pull

@@ -1,9 +1,10 @@
 use crate::bot_ai::SpaceBotAi;
 use crate::bot_steering::{
-    BotDifficulty, BotManeuver, RULE_MAX_SPEED, v_add, v_clamp_len, v_dot, v_len, v_lerp, v_scale,
-    v_sub, velocity_to_thrust,
+    BotDifficulty, BotManeuver, DifficultyProfile, MIN_CMD_SPEED, RULE_MAX_SPEED,
+    compute_arena_pull, compute_obstacle_avoidance, rotate_toward, step_heading_smooth, v_add,
+    v_clamp_len, v_dot, v_len, v_lerp, v_norm, v_scale, v_sub, velocity_to_thrust,
 };
-use crate::genre::{BTN_BOOST, BTN_FIRE, DecodedEntity};
+use crate::genre::{BTN_BOOST, BTN_FIRE, BasicInput, DecodedEntity};
 
 fn mk_ship(owner: u32, pos: [f32; 3], hp: f32, shield: f32) -> DecodedEntity {
     DecodedEntity {
@@ -24,6 +25,65 @@ fn mk_ship(owner: u32, pos: [f32; 3], hp: f32, shield: f32) -> DecodedEntity {
     }
 }
 
+fn thrust_to_vel(inp: BasicInput, vert: i8) -> [f32; 3] {
+    let local = v_clamp_len(
+        [
+            f32::from(inp.move_x.max(-127)) / 127.0,
+            f32::from(vert.max(-127)) / 127.0,
+            -f32::from(inp.move_y.max(-127)) / 127.0,
+        ],
+        1.0,
+    );
+    v_scale(local, RULE_MAX_SPEED)
+}
+
+fn thrust_to_vel_with_boost(inp: BasicInput, vert: i8) -> [f32; 3] {
+    let boost = if (inp.buttons & BTN_BOOST) != 0 {
+        1.6
+    } else {
+        1.0
+    };
+    v_scale(thrust_to_vel(inp, vert), boost)
+}
+
+fn step_bot_kinematics(
+    pos: &mut [f32; 3],
+    vel: &mut [f32; 3],
+    inp: BasicInput,
+    vert: i8,
+    dt: f32,
+) -> f32 {
+    let target_vel = thrust_to_vel_with_boost(inp, vert);
+    let boosted = (inp.buttons & BTN_BOOST) != 0;
+    let cap = if boosted {
+        RULE_MAX_SPEED * 1.6
+    } else {
+        RULE_MAX_SPEED
+    };
+    *vel = v_clamp_len(v_lerp(*vel, target_vel, (6.0 * dt).min(1.0)), cap);
+    *pos = v_add(*pos, v_scale(*vel, dt));
+    if boosted { v_len(target_vel) } else { 0.0 }
+}
+
+fn step_player_chaser(
+    pos: &mut [f32; 3],
+    dir: &mut [f32; 3],
+    ang_vel: &mut [f32; 3],
+    target_pos: [f32; 3],
+    dt: f32,
+) {
+    let to_target = v_sub(target_pos, *pos);
+    let aim = v_scale(to_target, 1.0 / v_len(to_target).max(0.1));
+    *dir = step_heading_smooth(*dir, ang_vel, aim, 1.45, 5.5, [0.0, 1.0, 0.0], dt);
+    *pos = v_add(*pos, v_scale(*dir, 130.0 * dt));
+}
+
+fn is_target_visible(player_pos: [f32; 3], player_dir: [f32; 3], target_pos: [f32; 3]) -> bool {
+    let offset = v_sub(target_pos, player_pos);
+    let dist = v_len(offset).max(0.1);
+    v_dot(player_dir, v_scale(offset, 1.0 / dist)) >= 0.70 && (25.0..=240.0).contains(&dist)
+}
+
 #[test]
 fn velocity_to_thrust_scales_proportionally_below_max_speed() {
     let (tx, ty, tz) = velocity_to_thrust([0.0, 0.0, -125.0]);
@@ -42,7 +102,9 @@ fn bot_closes_from_far_range_and_evades_on_damage() {
     let mut pos = [0.0_f32, 0.0, -320.0];
     let mut vel = [0.0_f32; 3];
 
-    for tick in 1..=180u32 {
+    let mut tick = 0_u32;
+    for _ in 0..120 {
+        tick += 1;
         let entities = [
             mk_ship(1, [0.0, 0.0, 0.0], 100.0, 100.0),
             mk_ship(2, pos, 100.0, 100.0),
@@ -57,17 +119,12 @@ fn bot_closes_from_far_range_and_evades_on_damage() {
             tick,
             &entities,
         );
-        let local = v_clamp_len(
-            [
-                f32::from(inp.move_x.max(-127)) / 127.0,
-                f32::from(vert.max(-127)) / 127.0,
-                -f32::from(inp.move_y.max(-127)) / 127.0,
-            ],
-            1.0,
-        );
-        let target_vel = v_scale(local, RULE_MAX_SPEED);
+        let target_vel = thrust_to_vel(inp, vert);
         vel = v_lerp(vel, target_vel, (6.0 * dt).min(1.0));
         pos = v_add(pos, v_scale(vel, dt));
+        if v_len(pos) < 160.0 && ai.maneuver() == BotManeuver::Attack {
+            break;
+        }
     }
 
     let dist = v_len(pos);
@@ -76,6 +133,7 @@ fn bot_closes_from_far_range_and_evades_on_damage() {
         "bot should close inside dogfight range (<175m), got {dist:.1}m"
     );
 
+    tick += 1;
     let damaged = [
         mk_ship(1, [0.0, 0.0, 0.0], 100.0, 100.0),
         mk_ship(2, pos, 80.0, 50.0),
@@ -85,148 +143,292 @@ fn bot_closes_from_far_range_and_evades_on_damage() {
         2,
         Some(1),
         BotDifficulty::Normal,
-        181,
+        tick,
         30,
-        181,
+        tick,
         &damaged,
     );
     assert_eq!(ai.maneuver(), BotManeuver::Evade);
 }
 
 #[test]
-fn bot_converts_onto_moving_players_six_and_prioritizes_human() {
+fn easy_bot_under_tail_pursuit_is_catchable_and_turns_smoothly() {
     let mut ai = SpaceBotAi::new(0);
     let dt = 1.0 / 30.0;
-    let mut player_pos = [0.0_f32, 0.0, 0.0];
-    let player_vel = [0.0_f32, 0.0, -135.0];
-    let mut bot_pos = [15.0_f32, 0.0, -220.0];
-    let mut bot_vel = [0.0_f32; 3];
-    let mut shots_fired = 0_u32;
+    let profile = DifficultyProfile::for_difficulty(BotDifficulty::Easy);
 
-    for tick in 1..=210u32 {
-        player_pos = v_add(player_pos, v_scale(player_vel, dt));
-        let decoy_pos = v_add(bot_pos, [38.0, 10.0, -15.0]);
+    let mut bot_pos = [0.0_f32, 0.0, -100.0];
+    let mut bot_vel = [0.0_f32, 0.0, -105.0];
+    let mut player_pos = [0.0_f32, 0.0, -20.0];
+
+    let mut prev_dir: Option<[f32; 3]> = None;
+    let mut saw_defensive = false;
+    let mut min_defensive_speed = f32::MAX;
+
+    for tick in 1..=180u32 {
+        // Player chases directly behind bot at cruise speed (~210 m/s).
+        let to_bot = v_sub(bot_pos, player_pos);
+        let p_dir = v_norm(to_bot);
+        player_pos = v_add(player_pos, v_scale(p_dir, 140.0 * dt));
+
         let entities = [
             mk_ship(1, player_pos, 100.0, 100.0),
             mk_ship(2, bot_pos, 100.0, 100.0),
-            mk_ship(3, decoy_pos, 100.0, 100.0),
         ];
         let (inp, vert) = ai.step(
             dt,
             2,
             Some(1),
-            BotDifficulty::Normal,
+            BotDifficulty::Easy,
             tick,
             30,
             tick,
             &entities,
         );
-        if inp.buttons & BTN_FIRE != 0 {
-            shots_fired += 1;
+        assert_eq!(
+            inp.buttons & BTN_BOOST,
+            0,
+            "Easy bot must never use afterburner boost"
+        );
+
+        let cmd_vel = thrust_to_vel(inp, vert);
+        let cmd_spd = v_len(cmd_vel);
+        assert!(
+            cmd_spd <= 135.0,
+            "Easy bot speed must stay <= 135 m/s so player can catch it, got {cmd_spd:.1} m/s"
+        );
+
+        let cur_dir = v_norm(cmd_vel);
+        if let Some(prev) = prev_dir {
+            let step_angle = v_dot(prev, cur_dir).clamp(-1.0, 1.0).acos();
+            // Account for i8 thrust quantization (~0.05 rad) on top of max_turn_rate_rad * dt.
+            assert!(
+                step_angle <= profile.max_turn_rate_rad * dt + 0.06,
+                "Easy angular step {step_angle:.4} rad exceeded bound {:.4} rad",
+                profile.max_turn_rate_rad * dt
+            );
         }
-        let local = v_clamp_len(
-            [
-                f32::from(inp.move_x.max(-127)) / 127.0,
-                f32::from(vert.max(-127)) / 127.0,
-                -f32::from(inp.move_y.max(-127)) / 127.0,
-            ],
-            1.0,
-        );
-        let boost = if inp.buttons & BTN_BOOST != 0 {
-            1.6
-        } else {
-            1.0
-        };
-        let target_vel = v_scale(local, RULE_MAX_SPEED * boost);
-        bot_vel = v_lerp(bot_vel, target_vel, (6.0 * dt).min(1.0));
+        prev_dir = Some(cur_dir);
+
+        if matches!(
+            ai.maneuver(),
+            BotManeuver::ContinuousTurn | BotManeuver::Evade | BotManeuver::GetAway
+        ) {
+            saw_defensive = true;
+            min_defensive_speed = min_defensive_speed.min(cmd_spd);
+        }
+
+        bot_vel = v_lerp(bot_vel, cmd_vel, (6.0 * dt).min(1.0));
         bot_pos = v_add(bot_pos, v_scale(bot_vel, dt));
     }
 
-    let from_player = v_sub(bot_pos, player_pos);
-    let dist = v_len(from_player);
-    let player_fwd = [0.0_f32, 0.0, -1.0];
-    let aspect = v_dot(v_scale(from_player, 1.0 / dist), player_fwd);
     assert!(
-        aspect < -0.30,
-        "bot should settle in player's rear 6-o'clock cone (aspect < -0.30), got {aspect:.2} at dist {dist:.1}m"
+        saw_defensive,
+        "Easy bot under tail pursuit should enter ContinuousTurn or Evade"
     );
     assert!(
-        (45.0..=170.0).contains(&dist),
-        "bot should hold stern pursuit range, got {dist:.1}m"
-    );
-    assert!(
-        shots_fired >= 3,
-        "bot should fire on player's six, got {shots_fired}"
+        min_defensive_speed <= 108.0,
+        "Easy bot should slow toward evade_speed (~100 m/s), min was {min_defensive_speed:.1} m/s"
     );
 }
 
 #[test]
-fn bot_holds_stationary_players_six_without_ramming_break_off() {
-    let mut ai = SpaceBotAi::new(1);
-    let dt = 1.0 / 30.0;
-    let player_pos = [0.0_f32, 0.0, 0.0];
-    let mut bot_pos = [35.0_f32, 0.0, -160.0];
-    let mut bot_vel = [0.0_f32; 3];
+fn reversal_rotates_smoothly_without_stalling_through_zero() {
+    let cur = [0.0_f32, 0.0, -1.0];
+    let opposite = [0.0_f32, 0.0, 1.0];
+    let max_step = 1.15 * (1.0 / 30.0);
+    let mut heading = cur;
 
-    for tick in 1..=240u32 {
+    for _ in 0..90 {
+        let next = rotate_toward(heading, opposite, max_step, [0.0, 1.0, 0.0]);
+        let len = v_len(next);
+        assert!(
+            (len - 1.0).abs() < 1e-4,
+            "rotated heading must stay unit length, got {len}"
+        );
+        let step_angle = v_dot(heading, next).clamp(-1.0, 1.0).acos();
+        assert!(
+            step_angle <= max_step + 1e-4,
+            "angular step {step_angle:.4} exceeded {max_step:.4}"
+        );
+        heading = next;
+    }
+    assert!(
+        v_dot(heading, opposite) > 0.99,
+        "heading should complete 180-degree reversal smoothly"
+    );
+
+    // Also verify SpaceBotAi::step never drops speed below MIN_CMD_SPEED during a 180-degree turn.
+    let mut ai = SpaceBotAi::new(3);
+    let dt = 1.0 / 30.0;
+    let bot_pos = [0.0_f32, 0.0, 0.0];
+    let target_pos = [0.0_f32, 0.0, 200.0];
+    for tick in 1..=90u32 {
         let entities = [
-            mk_ship(1, player_pos, 100.0, 100.0),
+            mk_ship(1, target_pos, 100.0, 100.0),
             mk_ship(2, bot_pos, 100.0, 100.0),
         ];
         let (inp, vert) = ai.step(
             dt,
             2,
             Some(1),
-            BotDifficulty::Normal,
+            BotDifficulty::Easy,
             tick,
             30,
             tick,
             &entities,
         );
-        let local = v_clamp_len(
-            [
-                f32::from(inp.move_x.max(-127)) / 127.0,
-                f32::from(vert.max(-127)) / 127.0,
-                -f32::from(inp.move_y.max(-127)) / 127.0,
-            ],
-            1.0,
+        let spd = v_len(thrust_to_vel(inp, vert));
+        assert!(
+            spd >= MIN_CMD_SPEED - 3.0,
+            "speed must never collapse through zero during reversal, got {spd:.1} m/s"
         );
-        let boost = if inp.buttons & BTN_BOOST != 0 {
-            1.6
-        } else {
-            1.0
-        };
-        let target_vel = v_scale(local, RULE_MAX_SPEED * boost);
-        bot_vel = v_lerp(bot_vel, target_vel, (6.0 * dt).min(1.0));
-        bot_pos = v_add(bot_pos, v_scale(bot_vel, dt));
     }
-
-    let dist = v_len(bot_pos);
-    assert!(
-        bot_pos[2] > 35.0,
-        "bot should hold behind stationary player (+Z is 6 o'clock for -Z default heading), got {bot_pos:?}"
-    );
-    assert!(
-        (42.0..=140.0).contains(&dist),
-        "bot should hold range without ramming (<34m), got {dist:.1}m"
-    );
-    assert_eq!(ai.maneuver(), BotManeuver::TailChase);
-
-    let speed_after_settle = v_len(bot_vel);
-    assert!(
-        speed_after_settle > 8.0,
-        "bot should keep weaving behind stationary player instead of parking at 0 m/s, got {speed_after_settle:.1} m/s"
-    );
 }
 
 #[test]
-fn bot_fires_salvo_bursts_with_cooling_window_for_shield_regen() {
+fn close_pass_enters_get_away_and_hard_uses_boost() {
     let mut ai = SpaceBotAi::new(2);
     let dt = 1.0 / 30.0;
-    let mut player_pos = [0.0_f32, 0.0, 0.0];
+
+    // First align bot heading toward target at 150m, then move target to 45m directly ahead.
+    let bot_pos = [0.0_f32, 0.0, 0.0];
+    let mut target_pos = [0.0_f32, 0.0, -150.0];
+    let mut tick = 0_u32;
+    for _ in 0..60 {
+        tick += 1;
+        let entities = [
+            mk_ship(1, target_pos, 100.0, 100.0),
+            mk_ship(2, bot_pos, 100.0, 100.0),
+        ];
+        let _ = ai.step(
+            dt,
+            2,
+            Some(1),
+            BotDifficulty::Hard,
+            tick,
+            30,
+            tick,
+            &entities,
+        );
+    }
+
+    target_pos = [0.0, 0.0, -45.0];
+    tick += 1;
+    let entities = [
+        mk_ship(1, target_pos, 100.0, 100.0),
+        mk_ship(2, bot_pos, 100.0, 100.0),
+    ];
+    let (inp, _) = ai.step(
+        dt,
+        2,
+        Some(1),
+        BotDifficulty::Hard,
+        tick,
+        30,
+        tick,
+        &entities,
+    );
+    assert_eq!(ai.maneuver(), BotManeuver::GetAway);
+    assert_ne!(
+        inp.buttons & BTN_BOOST,
+        0,
+        "Hard bot should engage BTN_BOOST during GetAway extension"
+    );
+}
+
+#[test]
+fn stalemate_breaker_triggers_when_target_stays_off_nose() {
+    let mut ai = SpaceBotAi::new(4);
+    let dt = 1.0 / 30.0;
+    let bot_pos = [0.0_f32, 0.0, 0.0];
+    let mut broke_stalemate = false;
+
+    // Keep target orbiting behind/beside bot at 150m (outside tail-threat 145m radius,
+    // inside stalemate 190m radius) so dot_to_target stays < 0.35.
+    let mut last_dir = [0.0_f32, 0.0, -1.0];
+    for tick in 1..=200u32 {
+        let target_pos = v_scale(last_dir, -150.0);
+        let entities = [
+            mk_ship(1, target_pos, 100.0, 100.0),
+            mk_ship(2, bot_pos, 100.0, 100.0),
+        ];
+        let (inp, vert) = ai.step(
+            dt,
+            2,
+            Some(1),
+            BotDifficulty::Hard,
+            tick,
+            30,
+            tick,
+            &entities,
+        );
+        last_dir = v_norm(thrust_to_vel(inp, vert));
+        if matches!(
+            ai.maneuver(),
+            BotManeuver::GetAway | BotManeuver::ContinuousTurn
+        ) {
+            broke_stalemate = true;
+            break;
+        }
+    }
+
+    assert!(
+        broke_stalemate,
+        "bot should break turn-fight stalemate into GetAway or ContinuousTurn"
+    );
+}
+
+#[test]
+fn obstacle_avoidance_and_arena_bounds_steer_bot_safely() {
+    let obstacles = rules_space::default_arena_obstacles();
+    assert!(!obstacles.is_empty());
+    let obs = &obstacles[0];
+    let near_obs = v_add(obs.center, [obs.radius + 15.0, 0.0, 0.0]);
+    let push = compute_obstacle_avoidance(std::slice::from_ref(obs), near_obs);
+    assert!(
+        push[0] > 0.5,
+        "obstacle avoidance should push away from obstacle center (+X), got {push:?}"
+    );
+
+    let out_of_bounds = [580.0_f32, 0.0, 0.0];
+    let pull = compute_arena_pull(out_of_bounds, 350.0);
+    assert!(
+        pull[0] < -0.5,
+        "arena pull should steer out-of-bounds ship back toward origin (-X), got {pull:?}"
+    );
+
+    // End-to-end check: a bot patrolling far outside the arena turns back toward origin.
+    let mut ai = SpaceBotAi::new(5);
+    let dt = 1.0 / 30.0;
+    let mut last_vel = [0.0_f32; 3];
+    for tick in 1..=90u32 {
+        let entities = [mk_ship(2, out_of_bounds, 100.0, 100.0)];
+        let (inp, vert) = ai.step(
+            dt,
+            2,
+            None,
+            BotDifficulty::Normal,
+            tick,
+            30,
+            tick,
+            &entities,
+        );
+        last_vel = thrust_to_vel(inp, vert);
+    }
+    assert!(
+        last_vel[0] < -30.0,
+        "out-of-bounds bot should steer back toward arena (-X), got {last_vel:?}"
+    );
+}
+
+#[test]
+fn bot_fires_salvo_bursts_with_cooling_window() {
+    let mut ai = SpaceBotAi::new(2);
+    let dt = 1.0 / 30.0;
+    let mut player_pos = [0.0_f32, 0.0, -140.0];
     let player_vel = [0.0_f32, 0.0, -90.0];
-    let mut bot_pos = [0.0_f32, 0.0, 90.0];
-    let mut bot_vel = [0.0_f32, 0.0, -90.0];
+    let mut bot_pos = [0.0_f32, 0.0, 0.0];
 
     let mut shots = 0_u32;
     let mut saw_first_shot = false;
@@ -235,12 +437,12 @@ fn bot_fires_salvo_bursts_with_cooling_window_for_shield_regen() {
 
     for tick in 1..=210u32 {
         player_pos = v_add(player_pos, v_scale(player_vel, dt));
-        bot_pos = v_add(bot_pos, v_scale(bot_vel, dt));
+        bot_pos = v_add(bot_pos, v_scale(player_vel, dt));
         let entities = [
             mk_ship(1, player_pos, 100.0, 100.0),
             mk_ship(2, bot_pos, 100.0, 100.0),
         ];
-        let (inp, vert) = ai.step(
+        let (inp, _) = ai.step(
             dt,
             2,
             Some(1),
@@ -258,20 +460,699 @@ fn bot_fires_salvo_bursts_with_cooling_window_for_shield_regen() {
             quiet_streak += 1;
             max_quiet_after_shot = max_quiet_after_shot.max(quiet_streak);
         }
-        let local = v_clamp_len(
-            [
-                f32::from(inp.move_x.max(-127)) / 127.0,
-                f32::from(vert.max(-127)) / 127.0,
-                -f32::from(inp.move_y.max(-127)) / 127.0,
-            ],
-            1.0,
-        );
-        bot_vel = v_lerp(bot_vel, v_scale(local, RULE_MAX_SPEED), (6.0 * dt).min(1.0));
     }
 
     assert!(shots >= 4, "expected at least one full salvo, got {shots}");
     assert!(
-        max_quiet_after_shot >= 65,
-        "expected >=65 quiet ticks (>2.1s) between salvos for shield regen, got {max_quiet_after_shot}"
+        max_quiet_after_shot >= 20,
+        "expected >=20 quiet ticks (~0.8s burst pause) between salvos, got {max_quiet_after_shot}"
+    );
+}
+
+#[test]
+fn tail_patience_scales_by_difficulty() {
+    let dt = 1.0 / 30.0;
+    let is_defensive = |m: BotManeuver| {
+        matches!(
+            m,
+            BotManeuver::Evade | BotManeuver::ContinuousTurn | BotManeuver::GetAway
+        )
+    };
+
+    let time_to_break = |difficulty: BotDifficulty, max_secs: f32| -> Option<f32> {
+        let mut ai = SpaceBotAi::new(0);
+        let mut bot_pos = [0.0_f32, 0.0, 0.0];
+        let mut bot_dir = [0.0_f32, 0.0, -1.0];
+        let max_ticks = (max_secs / dt).round() as u32;
+
+        for tick in 1..=max_ticks {
+            let attacker_pos = v_sub(bot_pos, v_scale(bot_dir, 80.0));
+            let entities = [
+                mk_ship(1, attacker_pos, 100.0, 100.0),
+                mk_ship(2, bot_pos, 100.0, 100.0),
+            ];
+            let (inp, vert) = ai.step(dt, 2, Some(1), difficulty, tick, 30, tick, &entities);
+            if is_defensive(ai.maneuver()) {
+                return Some(tick as f32 * dt);
+            }
+            bot_dir = v_norm(thrust_to_vel(inp, vert));
+            bot_pos = v_add(bot_pos, v_scale(bot_dir, 85.0 * dt));
+        }
+        None
+    };
+
+    assert!(
+        time_to_break(BotDifficulty::Easy, 4.5).is_none(),
+        "Easy bot must NOT break into defensive maneuvers during 4.5s of tail pursuit"
+    );
+    let normal_t = time_to_break(BotDifficulty::Normal, 4.5)
+        .expect("Normal bot should break off tail pursuit within 4.5s");
+    let hard_t = time_to_break(BotDifficulty::Hard, 2.0)
+        .expect("Hard bot should break off tail pursuit quickly");
+
+    assert!(
+        hard_t <= 1.1,
+        "Hard bot should break off tail pursuit within ~1.0s, took {hard_t:.2}s"
+    );
+    assert!(
+        normal_t > hard_t + 1.0,
+        "Normal tail patience ({normal_t:.2}s) must exceed Hard ({hard_t:.2}s)"
+    );
+}
+
+#[test]
+fn damage_threshold_before_evading_scales_by_difficulty() {
+    let dt = 1.0 / 30.0;
+    let bot_pos = [0.0_f32, 0.0, 0.0];
+    let target_pos = [0.0_f32, 0.0, -140.0];
+
+    // Easy: single 25-dmg hit must NOT trigger Evade; sustained >= 85 dmg MUST trigger Evade.
+    let mut easy = SpaceBotAi::new(1);
+    let mut shield = 100.0_f32;
+    let mut hp = 100.0_f32;
+    for tick in 1..=3u32 {
+        let entities = [
+            mk_ship(1, target_pos, 100.0, 100.0),
+            mk_ship(2, bot_pos, hp, shield),
+        ];
+        let _ = easy.step(
+            dt,
+            2,
+            Some(1),
+            BotDifficulty::Easy,
+            tick,
+            30,
+            tick,
+            &entities,
+        );
+    }
+    shield -= 25.0;
+    let entities = [
+        mk_ship(1, target_pos, 100.0, 100.0),
+        mk_ship(2, bot_pos, hp, shield),
+    ];
+    let _ = easy.step(dt, 2, Some(1), BotDifficulty::Easy, 4, 30, 4, &entities);
+    assert_ne!(
+        easy.maneuver(),
+        BotManeuver::Evade,
+        "Single 25-dmg hit must not trigger Evade on Easy"
+    );
+
+    // Apply three more 25-dmg hits (total 100 dmg >= 85 threshold).
+    for (i, tick) in (5..=7u32).enumerate() {
+        if i < 2 {
+            shield -= 25.0;
+        } else {
+            hp -= 25.0;
+        }
+        let entities = [
+            mk_ship(1, target_pos, 100.0, 100.0),
+            mk_ship(2, bot_pos, hp, shield),
+        ];
+        let _ = easy.step(
+            dt,
+            2,
+            Some(1),
+            BotDifficulty::Easy,
+            tick,
+            30,
+            tick,
+            &entities,
+        );
+    }
+    assert_eq!(
+        easy.maneuver(),
+        BotManeuver::Evade,
+        "Sustained >= 85 dmg must trigger Evade on Easy"
+    );
+
+    // Hard: single 25-dmg hit immediately triggers Evade.
+    let mut hard = SpaceBotAi::new(1);
+    for tick in 1..=3u32 {
+        let entities = [
+            mk_ship(1, target_pos, 100.0, 100.0),
+            mk_ship(2, bot_pos, 100.0, 100.0),
+        ];
+        let _ = hard.step(
+            dt,
+            2,
+            Some(1),
+            BotDifficulty::Hard,
+            tick,
+            30,
+            tick,
+            &entities,
+        );
+    }
+    let hit_entities = [
+        mk_ship(1, target_pos, 100.0, 100.0),
+        mk_ship(2, bot_pos, 100.0, 75.0),
+    ];
+    let _ = hard.step(dt, 2, Some(1), BotDifficulty::Hard, 4, 30, 4, &hit_entities);
+    assert_eq!(
+        hard.maneuver(),
+        BotManeuver::Evade,
+        "Single 25-dmg hit must trigger Evade on Hard"
+    );
+}
+
+#[test]
+fn turn_rate_hierarchy_and_180_smoothness() {
+    let dt = 1.0 / 30.0;
+    let measure_turned_1s = |difficulty: BotDifficulty, goal: [f32; 3]| -> f32 {
+        let profile = DifficultyProfile::for_difficulty(difficulty);
+        let start = [0.0_f32, 0.0, -1.0];
+        let mut fwd = start;
+        let mut ang_vel = [0.0_f32; 3];
+        for _ in 0..30 {
+            fwd = step_heading_smooth(
+                fwd,
+                &mut ang_vel,
+                goal,
+                profile.max_turn_rate_rad,
+                profile.turn_smoothing_rate,
+                [0.0, 1.0, 0.0],
+                dt,
+            );
+            assert!(
+                fwd.iter().all(|v| v.is_finite()),
+                "heading must never contain NaN/inf"
+            );
+            assert!(
+                (v_len(fwd) - 1.0).abs() < 1e-4,
+                "heading must remain unit length"
+            );
+        }
+        v_dot(start, fwd).clamp(-1.0, 1.0).acos()
+    };
+
+    // 180-degree reversal over 1.0s: Easy < Normal < Hard <= 1.86 rad.
+    let goal_180 = [0.0_f32, 0.0, 1.0];
+    let easy_180 = measure_turned_1s(BotDifficulty::Easy, goal_180);
+    let normal_180 = measure_turned_1s(BotDifficulty::Normal, goal_180);
+    let hard_180 = measure_turned_1s(BotDifficulty::Hard, goal_180);
+    assert!(
+        easy_180 > 0.25 && easy_180 < normal_180 && normal_180 < hard_180 && hard_180 <= 1.86,
+        "expected 0.25 < Easy ({easy_180:.3}) < Normal ({normal_180:.3}) < Hard ({hard_180:.3}) <= 1.86"
+    );
+
+    // 90-degree turn over 1.0s: Easy < Normal < Hard.
+    let goal_90 = [1.0_f32, 0.0, 0.0];
+    let easy_90 = measure_turned_1s(BotDifficulty::Easy, goal_90);
+    let normal_90 = measure_turned_1s(BotDifficulty::Normal, goal_90);
+    let hard_90 = measure_turned_1s(BotDifficulty::Hard, goal_90);
+    assert!(
+        easy_90 < normal_90 && normal_90 < hard_90,
+        "expected 90-deg turn Easy ({easy_90:.3}) < Normal ({normal_90:.3}) < Hard ({hard_90:.3})"
+    );
+
+    // Exact 180-degree reversal smoothly sweeps through 90 degrees and converges to [0, 0, 1].
+    let profile = DifficultyProfile::for_difficulty(BotDifficulty::Easy);
+    let mut fwd = [0.0_f32, 0.0, -1.0];
+    let mut ang_vel = [0.0_f32; 3];
+    let mut passed_90 = false;
+    for _ in 0..240 {
+        fwd = step_heading_smooth(
+            fwd,
+            &mut ang_vel,
+            goal_180,
+            profile.max_turn_rate_rad,
+            profile.turn_smoothing_rate,
+            [0.0, 1.0, 0.0],
+            dt,
+        );
+        if fwd[0].abs() > 0.9 {
+            passed_90 = true;
+        }
+    }
+    assert!(
+        passed_90,
+        "exact 180-degree reversal must sweep smoothly through 90 degrees"
+    );
+    assert!(
+        v_dot(fwd, goal_180) > 0.99,
+        "exact 180-degree reversal must converge to goal, got {fwd:?}"
+    );
+}
+
+struct Duel {
+    pre_pass_visible_s: f32,
+    visible_s: f32,
+    max_streak_s: f32,
+    min_distance: f32,
+    max_separation: f32,
+    reengaged: bool,
+    vertical_span: f32,
+    turn_flips: u32,
+    peak_boost_speed: f32,
+}
+
+fn sim_duel(seed: u32, diff: BotDifficulty, head_on: bool) -> Duel {
+    let (mut bot_pos, bot_init_dir, bot_init_speed, mut player_pos, player_init_dir, ticks) =
+        if head_on {
+            (
+                [0.0, 0.0, -180.0],
+                [0.0, 0.0, 1.0],
+                95.0,
+                [0.0, 0.0, 180.0],
+                [0.0, 0.0, -1.0],
+                420,
+            )
+        } else {
+            (
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, -1.0],
+                110.0,
+                [0.0, 0.0, 100.0],
+                [0.0, 0.0, -1.0],
+                540,
+            )
+        };
+    let dt = 1.0 / 30.0;
+    let mut ai = SpaceBotAi::new(seed);
+    ai.set_heading(bot_init_dir);
+    let mut bot_vel = v_scale(bot_init_dir, bot_init_speed);
+    let mut player_dir = player_init_dir;
+    let mut player_ang_vel = [0.0; 3];
+    let (mut pre_pass_visible, mut visible_ticks, mut streak_ticks, mut max_streak_ticks) =
+        (0_u32, 0_u32, 0_u32, 0_u32);
+    let (mut min_distance, mut max_separation, mut peak_boost_speed) = (f32::MAX, 0.0_f32, 0.0_f32);
+    let (mut passed, mut separated, mut reengaged) = (false, false, false);
+    let (mut min_y, mut max_y) = (bot_pos[1], bot_pos[1]);
+    let (mut prev_horiz_dir, mut yaw_accum, mut turn_sign, mut turn_flips) =
+        (None::<[f32; 2]>, 0.0_f32, 0_i8, 0_u32);
+
+    for tick in 1..=ticks {
+        step_player_chaser(
+            &mut player_pos,
+            &mut player_dir,
+            &mut player_ang_vel,
+            bot_pos,
+            dt,
+        );
+
+        let ents = [
+            mk_ship(1, player_pos, 100.0, 100.0),
+            mk_ship(2, bot_pos, 100.0, 100.0),
+        ];
+        let (inp, vert) = ai.step(dt, 2, Some(1), diff, tick, 30, tick, &ents);
+        let boost_spd = step_bot_kinematics(&mut bot_pos, &mut bot_vel, inp, vert, dt);
+        peak_boost_speed = peak_boost_speed.max(boost_spd);
+
+        min_y = min_y.min(bot_pos[1]);
+        max_y = max_y.max(bot_pos[1]);
+        let dist_now = v_len(v_sub(bot_pos, player_pos)).max(0.1);
+        min_distance = min_distance.min(dist_now);
+        if is_target_visible(player_pos, player_dir, bot_pos) {
+            visible_ticks += 1;
+            pre_pass_visible += u32::from(!passed);
+            streak_ticks += 1;
+            max_streak_ticks = max_streak_ticks.max(streak_ticks);
+        } else {
+            streak_ticks = 0;
+        }
+        if dist_now < 80.0 {
+            passed = true;
+        } else if passed {
+            max_separation = max_separation.max(dist_now);
+            separated |= max_separation >= 115.0;
+            let attacking = matches!(ai.maneuver(), BotManeuver::Attack | BotManeuver::GetBehind);
+            reengaged |= separated && dist_now < max_separation - 20.0 && attacking;
+        }
+        let horiz_speed = bot_vel[0].hypot(bot_vel[2]);
+        if horiz_speed > 25.0 {
+            let horiz_dir = [bot_vel[0] / horiz_speed, bot_vel[2] / horiz_speed];
+            if let Some(prev) = prev_horiz_dir {
+                let delta_yaw = (prev[0] * horiz_dir[1] - prev[1] * horiz_dir[0])
+                    .clamp(-1.0, 1.0)
+                    .asin();
+                if delta_yaw.abs() > 0.002 {
+                    yaw_accum = if yaw_accum * delta_yaw < 0.0 {
+                        delta_yaw
+                    } else {
+                        yaw_accum + delta_yaw
+                    };
+                    if yaw_accum.abs() >= 0.30 {
+                        let sign = if yaw_accum > 0.0 { 1 } else { -1 };
+                        turn_flips += u32::from(turn_sign != 0 && sign != turn_sign);
+                        turn_sign = sign;
+                    }
+                }
+            }
+            prev_horiz_dir = Some(horiz_dir);
+        }
+    }
+    Duel {
+        pre_pass_visible_s: pre_pass_visible as f32 * dt,
+        visible_s: visible_ticks as f32 * dt,
+        max_streak_s: max_streak_ticks as f32 * dt,
+        min_distance,
+        max_separation,
+        reengaged,
+        vertical_span: max_y - min_y,
+        turn_flips,
+        peak_boost_speed,
+    }
+}
+
+#[test]
+fn aligned_head_on_approach_disengage_and_reengage() {
+    for diff in [
+        BotDifficulty::Easy,
+        BotDifficulty::Normal,
+        BotDifficulty::Hard,
+    ] {
+        for seed in 0..3u32 {
+            let duel = sim_duel(seed, diff, true);
+            assert!(
+                duel.pre_pass_visible_s >= 0.70,
+                "{diff:?} s{seed} pre_pass_visible_s={:.2}",
+                duel.pre_pass_visible_s
+            );
+            if diff != BotDifficulty::Easy {
+                assert!(
+                    duel.min_distance >= 12.0,
+                    "{diff:?} s{seed} min_distance={:.1}",
+                    duel.min_distance
+                );
+            }
+            assert!(
+                duel.max_separation >= 115.0 && duel.reengaged,
+                "{diff:?} s{seed} max_separation={:.1} reengaged={}",
+                duel.max_separation,
+                duel.reengaged
+            );
+            assert!(
+                duel.peak_boost_speed <= 125.0 * 1.6 + 3.0,
+                "{diff:?} s{seed} peak_boost_speed={:.1}",
+                duel.peak_boost_speed
+            );
+        }
+    }
+}
+
+#[test]
+fn tail_chase_window_variety_and_altitude_reattack() {
+    let mut easy_streak_sum = 0.0_f32;
+    for diff in [
+        BotDifficulty::Easy,
+        BotDifficulty::Normal,
+        BotDifficulty::Hard,
+    ] {
+        let (mut total_flips, mut max_vertical_span) = (0_u32, 0.0_f32);
+        for seed in 0..3u32 {
+            let duel = sim_duel(seed, diff, false);
+            assert!(
+                duel.visible_s >= 3.5,
+                "{diff:?} s{seed} visible_s={:.2}",
+                duel.visible_s
+            );
+            if diff == BotDifficulty::Easy {
+                easy_streak_sum += duel.max_streak_s;
+            }
+            total_flips += duel.turn_flips;
+            max_vertical_span = max_vertical_span.max(duel.vertical_span);
+        }
+        assert!(
+            max_vertical_span >= 45.0,
+            "{diff:?} max_vertical_span={max_vertical_span:.1}"
+        );
+        let min_flips = if diff == BotDifficulty::Easy { 2 } else { 4 };
+        assert!(
+            total_flips >= min_flips,
+            "{diff:?} total_flips={total_flips}"
+        );
+    }
+    assert!(
+        easy_streak_sum / 3.0 >= 4.5,
+        "Easy mean streak={:.2}",
+        easy_streak_sum / 3.0
+    );
+
+    let mut ai = SpaceBotAi::new(7);
+    ai.set_heading([0.0, 0.0, -1.0]);
+    let ents = [
+        mk_ship(1, [0.0, 160.0, -120.0], 100.0, 100.0),
+        mk_ship(2, [0.0, 80.0, 0.0], 100.0, 100.0),
+    ];
+    let mut vert = 0_i8;
+    for tick in 1..=30 {
+        vert = ai
+            .step(
+                1.0 / 30.0,
+                2,
+                Some(1),
+                BotDifficulty::Normal,
+                tick,
+                30,
+                tick,
+                &ents,
+            )
+            .1;
+    }
+    assert!(
+        vert > 10,
+        "bot at y=80m must climb toward y=160m, got vert={vert}"
+    );
+}
+
+#[test]
+fn three_bot_normal_staggers_close_pressure_and_keeps_target_playable() {
+    let dt = 1.0 / 30.0;
+    let mut player_pos = [0.0_f32, 0.0, 180.0];
+    let mut player_dir = [0.0_f32, 0.0, -1.0];
+    let mut player_ang_vel = [0.0_f32; 3];
+    let mut bot_pos = [
+        [0.0_f32, 0.0, -90.0],
+        [-110.0_f32, 18.0, -145.0],
+        [125.0_f32, -15.0, -195.0],
+    ];
+    let mut bot_vel = [0, 1, 2].map(|i| v_scale(v_norm(v_sub(player_pos, bot_pos[i])), 110.0));
+    let mut bots = [SpaceBotAi::new(0), SpaceBotAi::new(1), SpaceBotAi::new(2)];
+    for i in 0..3 {
+        bots[i].set_heading(v_norm(bot_vel[i]));
+    }
+
+    let (mut visible_ticks, mut streak, mut max_streak) = (0_u32, 0_u32, 0_u32);
+    let (mut sim_close_ticks, mut engaging_ticks) = (0_u32, 0_u32);
+    let (mut spread_sum, mut spread_cnt) = (0.0_f32, 0_u32);
+
+    for tick in 1..=600_u32 {
+        step_player_chaser(
+            &mut player_pos,
+            &mut player_dir,
+            &mut player_ang_vel,
+            bot_pos[1],
+            dt,
+        );
+
+        let ents = [
+            mk_ship(1, player_pos, 100.0, 100.0),
+            mk_ship(2, bot_pos[0], 100.0, 100.0),
+            mk_ship(3, bot_pos[1], 100.0, 100.0),
+            mk_ship(4, bot_pos[2], 100.0, 100.0),
+        ];
+        let mut close_count = 0_u32;
+        let mut active_attackers = 0_u32;
+        let mut near_dirs = Vec::with_capacity(3);
+        for i in 0..3 {
+            let (inp, vert) = bots[i].step(
+                dt,
+                (i + 2) as u32,
+                Some(1),
+                BotDifficulty::Normal,
+                tick,
+                30,
+                tick,
+                &ents,
+            );
+            step_bot_kinematics(&mut bot_pos[i], &mut bot_vel[i], inp, vert, dt);
+
+            let offset = v_sub(bot_pos[i], player_pos);
+            let dist = v_len(offset);
+            close_count += u32::from(dist < 110.0);
+            active_attackers += u32::from(
+                dist < 240.0
+                    && matches!(
+                        bots[i].maneuver(),
+                        BotManeuver::Attack | BotManeuver::GetBehind
+                    ),
+            );
+            if dist < 220.0 {
+                near_dirs.push(v_norm(offset));
+            }
+        }
+        sim_close_ticks += u32::from(close_count >= 2);
+        engaging_ticks += u32::from(active_attackers >= 1);
+        if near_dirs.len() >= 2 {
+            let min_ang = (0..near_dirs.len())
+                .flat_map(|a| ((a + 1)..near_dirs.len()).map(move |b| (a, b)))
+                .map(|(a, b)| v_dot(near_dirs[a], near_dirs[b]).clamp(-1.0, 1.0).acos())
+                .fold(f32::MAX, f32::min);
+            spread_sum += min_ang;
+            spread_cnt += 1;
+        }
+        if is_target_visible(player_pos, player_dir, bot_pos[1]) {
+            visible_ticks += 1;
+            streak += 1;
+            max_streak = max_streak.max(streak);
+        } else {
+            streak = 0;
+        }
+    }
+
+    let visible_s = visible_ticks as f32 * dt;
+    let max_streak_s = max_streak as f32 * dt;
+    let sim_close_s = sim_close_ticks as f32 * dt;
+    let engaging_s = engaging_ticks as f32 * dt;
+    let avg_spread_deg = (spread_sum / spread_cnt.max(1) as f32).to_degrees();
+    assert!(
+        visible_s >= 14.0 && max_streak_s >= 10.0,
+        "vis={visible_s:.2}s streak={max_streak_s:.2}s"
+    );
+    assert!(
+        sim_close_s <= 3.5,
+        "simultaneous <110m pile-up={sim_close_s:.2}s"
+    );
+    assert!(engaging_s >= 17.0, "at least one engaging={engaging_s:.2}s");
+    assert!(
+        avg_spread_deg >= 65.0,
+        "approach spread={avg_spread_deg:.1}deg"
+    );
+}
+
+#[test]
+fn flank_stagger_total_order_prevents_cyclic_handoff() {
+    let dt = 1.0 / 30.0;
+    // Distances 120/126/132 with owners 4/3/2 form a 3-cycle under the old non-transitive band.
+    let ents = [
+        mk_ship(1, [0.0, 0.0, 0.0], 100.0, 100.0),
+        mk_ship(4, [0.0, 0.0, -120.0], 100.0, 100.0),
+        mk_ship(3, [0.0, 0.0, -126.0], 100.0, 100.0),
+        mk_ship(2, [0.0, 0.0, -132.0], 100.0, 100.0),
+    ];
+    let mut bots = [
+        (4_u32, SpaceBotAi::new(0)),
+        (3_u32, SpaceBotAi::new(1)),
+        (2_u32, SpaceBotAi::new(2)),
+    ];
+    for (owner, bot) in &mut bots {
+        bot.set_heading([0.0, 0.0, 1.0]);
+        let _ = bot.step(dt, *owner, Some(1), BotDifficulty::Normal, 1, 30, 1, &ents);
+    }
+    let flanking: Vec<(u32, bool)> = bots.iter().map(|(o, b)| (*o, b.is_flanking())).collect();
+    // Bucket 12 (owners 3, 4) beats bucket 13 (owner 2); within bucket 12, owner 3 attacks.
+    assert_eq!(
+        flanking,
+        vec![(4, true), (3, false), (2, true)],
+        "strict total order must elect exactly one primary attacker with no cycle"
+    );
+}
+
+#[test]
+fn normal_tail_evade_executes_opposite_lateral_feint() {
+    let dt = 1.0 / 30.0;
+    let mut saw_opposite_feint = false;
+    for seed in 0..12_u32 {
+        let mut ai = SpaceBotAi::new(seed);
+        let init_dir = [0.0_f32, 0.0, -1.0];
+        ai.set_heading(init_dir);
+        let mut bot_pos = [0.0_f32, 0.0, 150.0];
+        let mut bot_vel = v_scale(init_dir, 95.0);
+        let mut evade_lat_axis = None::<[f32; 3]>;
+        let mut peak_cmd_lat = 0.0_f32;
+
+        for tick in 1..=155_u32 {
+            let bot_dir = v_norm(bot_vel);
+            let attacker_pos = v_sub(bot_pos, v_scale(bot_dir, 80.0));
+            let ents = [
+                mk_ship(1, attacker_pos, 100.0, 100.0),
+                mk_ship(2, bot_pos, 100.0, 100.0),
+            ];
+            let (inp, vert) = ai.step(dt, 2, Some(1), BotDifficulty::Normal, tick, 30, tick, &ents);
+            let cmd_vel = thrust_to_vel_with_boost(inp, vert);
+            step_bot_kinematics(&mut bot_pos, &mut bot_vel, inp, vert, dt);
+
+            if evade_lat_axis.is_none() && ai.maneuver() == BotManeuver::Evade {
+                let away = v_norm(v_sub(bot_pos, attacker_pos));
+                evade_lat_axis = Some(v_norm([-away[2], 0.0, away[0]]));
+            }
+            if let Some(lat_axis) = evade_lat_axis {
+                if ai.maneuver() != BotManeuver::Evade {
+                    break;
+                }
+                let cmd_lat = v_dot(cmd_vel, lat_axis);
+                if peak_cmd_lat == 0.0
+                    || (cmd_lat * peak_cmd_lat.signum() > peak_cmd_lat.abs()
+                        && (peak_cmd_lat.abs() < 50.0 || cmd_lat.signum() == peak_cmd_lat.signum()))
+                {
+                    peak_cmd_lat = cmd_lat;
+                }
+                // Opposite sign vs initial break side (non-feint stays > +50 m/s on same side).
+                if peak_cmd_lat.abs() >= 50.0 && cmd_lat * peak_cmd_lat.signum() <= -5.0 {
+                    saw_opposite_feint = true;
+                    break;
+                }
+            }
+        }
+        if saw_opposite_feint {
+            break;
+        }
+    }
+    assert!(
+        saw_opposite_feint,
+        "Normal tail evade must execute a feint with actual opposite lateral movement"
+    );
+}
+
+#[test]
+fn target_switch_clears_tail_timer_across_normal_threshold() {
+    let dt = 1.0 / 30.0;
+    let run_tail = |switch_at_tick: Option<u32>| -> bool {
+        let mut ai = SpaceBotAi::new(3);
+        let init_dir = [0.0_f32, 0.0, -1.0];
+        ai.set_heading(init_dir);
+        let mut bot_pos = [0.0_f32, 0.0, 150.0];
+        let mut bot_vel = v_scale(init_dir, 95.0);
+        // Normal tail_patience_secs is 2.4s (72 ticks); 90 ticks = 3.0s crosses it unless cleared.
+        for tick in 1..=90_u32 {
+            let target_id = if switch_at_tick.is_some_and(|s| tick > s) {
+                9
+            } else {
+                1
+            };
+            let attacker_pos = v_sub(bot_pos, v_scale(v_norm(bot_vel), 75.0));
+            let ents = [
+                mk_ship(target_id, attacker_pos, 100.0, 100.0),
+                mk_ship(2, bot_pos, 100.0, 100.0),
+            ];
+            let (inp, vert) = ai.step(
+                dt,
+                2,
+                Some(target_id),
+                BotDifficulty::Normal,
+                tick,
+                30,
+                tick,
+                &ents,
+            );
+            step_bot_kinematics(&mut bot_pos, &mut bot_vel, inp, vert, dt);
+            if matches!(
+                ai.maneuver(),
+                BotManeuver::Evade | BotManeuver::GetAway | BotManeuver::ContinuousTurn
+            ) {
+                return true;
+            }
+        }
+        false
+    };
+
+    assert!(
+        run_tail(None),
+        "3.0s of unbroken tail pursuit must cross Normal's 2.4s threshold"
+    );
+    assert!(
+        !run_tail(Some(54)),
+        "switching target at 1.8s (before 2.4s) and trailing 1.2s more must clear tail_timer"
     );
 }

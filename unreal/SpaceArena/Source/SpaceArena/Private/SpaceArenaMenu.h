@@ -39,4 +39,5 @@ private:
 	TSharedPtr<SEditableTextBox> PlayerNameBox;
 	TSharedPtr<SEditableTextBox> ServerAddressBox;
 	float PendingBotSliderValue = 4.0f;
+	float PendingSensitivityValue = 1.0f;
 };

@@ -45,6 +45,7 @@ class SPACEARENA_API USpaceArenaVisualAssets : public UObject
 
 public:
 	USpaceArenaVisualAssets();
+	virtual void BeginDestroy() override;
 
 	UPROPERTY()
 	TObjectPtr<UStaticMesh> ConeMesh;
@@ -127,6 +128,14 @@ public:
 	);
 
 private:
+	UPROPERTY(Transient)
+	TMap<FString, TObjectPtr<UStaticMesh>> MeshCache;
+
+	UPROPERTY(Transient)
+	TMap<FString, TObjectPtr<UMaterialInterface>> MaterialCache;
+
+	TSet<FString> MissingPackages;
+
 	static UStaticMesh* LoadStaticMeshLazy(const FString& PackagePath, const FString& ObjectPath, UStaticMesh* Fallback);
 	static UMaterialInterface* LoadMaterialLazy(const FString& PackagePath, const FString& ObjectPath);
 };

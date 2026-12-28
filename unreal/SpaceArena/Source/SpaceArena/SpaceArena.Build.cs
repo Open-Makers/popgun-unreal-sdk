@@ -18,8 +18,18 @@ public class SpaceArena : ModuleRules
 
 		PrivateDependencyModuleNames.AddRange(new string[]
 		{
+			"ApplicationCore",
 			"Slate",
 			"SlateCore"
 		});
+
+		if (Target.Platform == UnrealTargetPlatform.Mac)
+		{
+			PublicFrameworks.AddRange(new string[]
+			{
+				"Cocoa",
+				"ApplicationServices"
+			});
+		}
 	}
 }

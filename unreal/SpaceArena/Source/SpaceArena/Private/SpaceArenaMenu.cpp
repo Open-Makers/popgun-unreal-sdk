@@ -24,8 +24,8 @@ namespace
 	const FLinearColor AccentCyan(0.18f, 0.90f, 1.0f, 1.0f);
 	const FLinearColor AccentPink(1.0f, 0.35f, 0.75f, 1.0f);
 	const FLinearColor LabelTint(0.76f, 0.85f, 0.96f, 1.0f);
-	const FLinearColor CardBg(0.045f, 0.06f, 0.13f, 0.94f);
-	const FLinearColor DimOverlayBg(0.01f, 0.02f, 0.05f, 0.45f);
+	const FLinearColor CardBg(0.032f, 0.048f, 0.105f, 0.96f);
+	const FLinearColor DimOverlayBg(0.01f, 0.02f, 0.05f, 0.14f);
 	const FLinearColor ActiveBtnTint(0.16f, 0.72f, 0.88f, 1.0f);
 	const FLinearColor IdleBtnTint(0.14f, 0.19f, 0.29f, 1.0f);
 }
@@ -36,6 +36,7 @@ void SSpaceArenaMenu::Construct(const FArguments& InArgs)
 	if (ASpaceArenaPawn* Pawn = OwnerPawn.Get())
 	{
 		PendingBotSliderValue = static_cast<float>(Pawn->GetDesiredBotCount());
+		PendingSensitivityValue = Pawn->GetMouseSensitivity();
 	}
 
 	const FSlateBrush* WhiteBrush = FCoreStyle::Get().GetBrush(TEXT("GenericWhiteBox"));
@@ -45,22 +46,23 @@ void SSpaceArenaMenu::Construct(const FArguments& InArgs)
 		SNew(SBorder)
 		.BorderImage(WhiteBrush)
 		.BorderBackgroundColor(DimOverlayBg)
-		.HAlign(HAlign_Center)
+		.HAlign(HAlign_Left)
 		.VAlign(VAlign_Center)
+		.Padding(FMargin(44.0f, 24.0f, 0.0f, 24.0f))
 		[
 			// Outer cyan frame
 			SNew(SBorder)
 			.BorderImage(WhiteBrush)
-			.BorderBackgroundColor(FLinearColor(0.20f, 0.85f, 0.98f, 0.82f))
+			.BorderBackgroundColor(FLinearColor(0.20f, 0.88f, 1.0f, 0.88f))
 			.Padding(FMargin(2.0f))
 			[
 				SNew(SBorder)
 				.BorderImage(WhiteBrush)
 				.BorderBackgroundColor(CardBg)
-				.Padding(FMargin(22.0f, 16.0f))
+				.Padding(FMargin(18.0f, 16.0f))
 				[
 					SNew(SBox)
-					.WidthOverride(520.0f)
+					.WidthOverride(420.0f)
 					.MaxDesiredHeight(640.0f)
 					[
 						SNew(SVerticalBox)
@@ -279,6 +281,175 @@ void SSpaceArenaMenu::Construct(const FArguments& InArgs)
 												return FText::FromString(TEXT("Connect"));
 											})
 										]
+									]
+								]
+							]
+
+							+ SScrollBox::Slot().Padding(0.0f, 6.0f) [ SNew(SSeparator) ]
+
+							// CONTROLS section
+							+ SScrollBox::Slot()
+							.Padding(0.0f, 2.0f, 0.0f, 4.0f)
+							[
+								MakeSectionHeader(TEXT("CONTROLS"), AccentCyan)
+							]
+							+ SScrollBox::Slot()
+							.Padding(0.0f, 4.0f)
+							[
+								SNew(SHorizontalBox)
+								+ SHorizontalBox::Slot()
+								.AutoWidth()
+								.VAlign(VAlign_Center)
+								[
+									SNew(SBox)
+									.WidthOverride(108.0f)
+									[
+										SNew(STextBlock)
+										.Text(FText::FromString(TEXT("Sensitivity")))
+										.ColorAndOpacity(LabelTint)
+									]
+								]
+								+ SHorizontalBox::Slot()
+								.FillWidth(1.0f)
+								.VAlign(VAlign_Center)
+								.Padding(0.0f, 0.0f, 10.0f, 0.0f)
+								[
+									SNew(SSlider)
+									.MinValue(ASpaceArenaPawn::MinMouseSensitivity)
+									.MaxValue(ASpaceArenaPawn::MaxMouseSensitivity)
+									.StepSize(0.05f)
+									.Value_Lambda([this]() { return PendingSensitivityValue; })
+									.OnValueChanged_Lambda([this](float NewVal)
+									{
+										const float Snapped = FMath::Clamp(
+											FMath::RoundToFloat(NewVal * 20.0f) / 20.0f,
+											ASpaceArenaPawn::MinMouseSensitivity,
+											ASpaceArenaPawn::MaxMouseSensitivity
+										);
+										PendingSensitivityValue = Snapped;
+										if (ASpaceArenaPawn* P = OwnerPawn.Get())
+										{
+											P->SetMouseSensitivity(Snapped, false);
+										}
+									})
+									.OnMouseCaptureEnd_Lambda([this]()
+									{
+										if (ASpaceArenaPawn* P = OwnerPawn.Get())
+										{
+											P->SetMouseSensitivity(PendingSensitivityValue, true);
+										}
+									})
+								]
+								+ SHorizontalBox::Slot()
+								.AutoWidth()
+								.VAlign(VAlign_Center)
+								[
+									SNew(SBox)
+									.WidthOverride(44.0f)
+									[
+										SNew(STextBlock)
+										.Justification(ETextJustify::Right)
+										.ColorAndOpacity(FLinearColor::White)
+										.Text_Lambda([this]()
+										{
+											return FText::FromString(FString::Printf(TEXT("%.2fx"), PendingSensitivityValue));
+										})
+									]
+								]
+							]
+							+ SScrollBox::Slot()
+							.Padding(0.0f, 4.0f)
+							[
+								SNew(SHorizontalBox)
+								+ SHorizontalBox::Slot()
+								.AutoWidth()
+								.VAlign(VAlign_Center)
+								[
+									SNew(SBox)
+									.WidthOverride(108.0f)
+									[
+										SNew(STextBlock)
+										.Text(FText::FromString(TEXT("Mouse Y-Axis")))
+										.ColorAndOpacity(LabelTint)
+									]
+								]
+								+ SHorizontalBox::Slot()
+								.FillWidth(1.0f)
+								[
+									SNew(SHorizontalBox)
+									+ SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 4.0f, 0.0f)
+									[
+										MakeChoiceButton(TEXT("Normal"), [WeakPawn = OwnerPawn]() {
+											const ASpaceArenaPawn* P = WeakPawn.Get();
+											return P && !P->IsMouseYInverted();
+										}, FOnClicked::CreateLambda([WeakPawn = OwnerPawn]() {
+											if (ASpaceArenaPawn* P = WeakPawn.Get())
+											{
+												P->SetInvertMouseY(false, true);
+											}
+											return FReply::Handled();
+										}))
+									]
+									+ SHorizontalBox::Slot().FillWidth(1.0f)
+									[
+										MakeChoiceButton(TEXT("Inverted (I)"), [WeakPawn = OwnerPawn]() {
+											const ASpaceArenaPawn* P = WeakPawn.Get();
+											return P && P->IsMouseYInverted();
+										}, FOnClicked::CreateLambda([WeakPawn = OwnerPawn]() {
+											if (ASpaceArenaPawn* P = WeakPawn.Get())
+											{
+												P->SetInvertMouseY(true, true);
+											}
+											return FReply::Handled();
+										}))
+									]
+								]
+							]
+							+ SScrollBox::Slot()
+							.Padding(0.0f, 4.0f)
+							[
+								SNew(SHorizontalBox)
+								+ SHorizontalBox::Slot()
+								.AutoWidth()
+								.VAlign(VAlign_Center)
+								[
+									SNew(SBox)
+									.WidthOverride(108.0f)
+									[
+										SNew(STextBlock)
+										.Text(FText::FromString(TEXT("Mouse X-Axis")))
+										.ColorAndOpacity(LabelTint)
+									]
+								]
+								+ SHorizontalBox::Slot()
+								.FillWidth(1.0f)
+								[
+									SNew(SHorizontalBox)
+									+ SHorizontalBox::Slot().FillWidth(1.0f).Padding(0.0f, 0.0f, 4.0f, 0.0f)
+									[
+										MakeChoiceButton(TEXT("Normal"), [WeakPawn = OwnerPawn]() {
+											const ASpaceArenaPawn* P = WeakPawn.Get();
+											return P && !P->IsMouseXInverted();
+										}, FOnClicked::CreateLambda([WeakPawn = OwnerPawn]() {
+											if (ASpaceArenaPawn* P = WeakPawn.Get())
+											{
+												P->SetInvertMouseX(false, true);
+											}
+											return FReply::Handled();
+										}))
+									]
+									+ SHorizontalBox::Slot().FillWidth(1.0f)
+									[
+										MakeChoiceButton(TEXT("Inverted"), [WeakPawn = OwnerPawn]() {
+											const ASpaceArenaPawn* P = WeakPawn.Get();
+											return P && P->IsMouseXInverted();
+										}, FOnClicked::CreateLambda([WeakPawn = OwnerPawn]() {
+											if (ASpaceArenaPawn* P = WeakPawn.Get())
+											{
+												P->SetInvertMouseX(true, true);
+											}
+											return FReply::Handled();
+										}))
 									]
 								]
 							]
@@ -865,10 +1036,12 @@ void SSpaceArenaMenu::SyncFromPawn()
 		ServerAddressBox->SetText(FText::FromString(Pawn->GetServerAddress()));
 	}
 	PendingBotSliderValue = static_cast<float>(Pawn->GetDesiredBotCount());
+	PendingSensitivityValue = Pawn->GetMouseSensitivity();
 }
 
 FReply SSpaceArenaMenu::OnKeyDown(const FGeometry& MyGeometry, const FKeyEvent& InKeyEvent)
 {
+	TSharedRef<SSpaceArenaMenu> KeepAlive = SharedThis(this);
 	const FKey Key = InKeyEvent.GetKey();
 	if (Key == EKeys::Escape)
 	{
@@ -891,6 +1064,7 @@ FReply SSpaceArenaMenu::OnKeyDown(const FGeometry& MyGeometry, const FKeyEvent& 
 
 FReply SSpaceArenaMenu::HandleConnectOrDisconnect()
 {
+	TSharedRef<SSpaceArenaMenu> KeepAlive = SharedThis(this);
 	ASpaceArenaPawn* Pawn = OwnerPawn.Get();
 	if (!Pawn)
 	{
@@ -917,6 +1091,7 @@ FReply SSpaceArenaMenu::HandleConnectOrDisconnect()
 
 FReply SSpaceArenaMenu::HandleResume()
 {
+	TSharedRef<SSpaceArenaMenu> KeepAlive = SharedThis(this);
 	if (ASpaceArenaPawn* Pawn = OwnerPawn.Get())
 	{
 		Pawn->SetMenuVisible(false);
@@ -926,6 +1101,7 @@ FReply SSpaceArenaMenu::HandleResume()
 
 FReply SSpaceArenaMenu::HandleQuit()
 {
+	TSharedRef<SSpaceArenaMenu> KeepAlive = SharedThis(this);
 	if (ASpaceArenaPawn* Pawn = OwnerPawn.Get())
 	{
 		Pawn->DisconnectFromServer();

@@ -13,8 +13,9 @@
 
 namespace
 {
-	constexpr float LaserSpeedCmHud = 72000.0f;
 	constexpr float GravidarRangeCm = 60000.0f; // 600 m radar range
+	const FLinearColor GaugeBackingColor(0.012f, 0.020f, 0.038f, 0.90f);
+	const FLinearColor TextShadowColor(0.0f, 0.0f, 0.0f, 0.95f);
 }
 
 void ASpaceArenaHud::DrawHUD()
@@ -58,8 +59,8 @@ void ASpaceArenaHud::DrawHUD()
 		DrawCockpitOverlay(Pawn, Client, SmallFont, S);
 	}
 
-	// 4. Center Virtual Joystick & Pitch Ladder
-	DrawVJoyAndPitchLadder(Pawn, SmallFont, S);
+	// 4. Center Tactical Ring, Radar Pips & Crosshair
+	DrawCenterReticle(Pawn, GetOwningPlayerController(), Client);
 
 	// 5. Flight Gauges (Chase mode) & Top-Center Tactical Bar
 	if (!Pawn->IsCockpitView())
@@ -106,7 +107,13 @@ void ASpaceArenaHud::DrawProgressBar(
 	DrawRect(Bg, X, Y, W, H);
 	if (Clamped > 0.001f)
 	{
-		DrawRect(Fill, X, Y, W * Clamped, H);
+		const float FillW = W * Clamped;
+		const FLinearColor DeepFill(Fill.R * 0.52f, Fill.G * 0.52f, Fill.B * 0.52f, 0.72f);
+		DrawRect(DeepFill, X, Y, FillW, H);
+
+		const float CapW = FMath::Min(2.0f * S, FillW);
+		const FLinearColor CapColor(Fill.R, Fill.G, Fill.B, 0.98f);
+		DrawRect(CapColor, X + FillW - CapW, Y, CapW, H);
 	}
 	DrawBoxOutline(X, Y, W, H, Border, FMath::Max(1.0f, 1.2f * S));
 }
@@ -217,33 +224,47 @@ void ASpaceArenaHud::DrawTargetBracketsAndLeadPip(
 	const float HalfH = Canvas->SizeY * 0.5f;
 	const float Margin = 48.0f * S;
 	const int64 LockedId = Pawn->GetLockedTargetId();
-	const FVector LocalVel = Pawn->GetLocalVelocityCm();
 	const float Time = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0f;
+	bool bAnySnappedToLead = false;
+	int64 SnappedTargetId = -1;
+	Pawn->GetAimConvergenceWorld(nullptr, &bAnySnappedToLead, &SnappedTargetId);
 
 	const TArray<FPopgunEntity> Entities = Client->GetEntities();
 	for (const FPopgunEntity& Entity : Entities)
 	{
-		if (Entity.bIsOwn || !Entity.bAlive)
+		if (Entity.bIsOwn)
 		{
 			continue;
 		}
 
-		const bool bFriendly = Pawn->IsRemoteShipFriendly(Entity.Id);
-		const bool bLocked = (Entity.Id == LockedId);
-		const FVector ToTarget = Entity.PositionCm - CamLoc;
+		FDisplayedRemoteShip Disp;
+		if (!Pawn->TryGetDisplayedRemoteShip(Entity.Id, Disp) || !Disp.bAlive)
+		{
+			continue;
+		}
+
+		const bool bFriendly = Disp.bIsFriendly;
+		const bool bIsTarget = (Entity.Id == LockedId && !bFriendly);
+		const float LockProg = bIsTarget ? Pawn->GetMissileLockProgress() : 0.0f;
+		const bool bHasLock = (bIsTarget && LockProg >= 1.0f);
+		const FVector ToTarget = Disp.PositionCm - CamLoc;
 		const float DistCm = ToTarget.Size();
 		const float DistM = DistCm * 0.01f;
 		const float ForwardDot = FVector::DotProduct(CamForward, ToTarget);
 
+		const FLinearColor TargetAmber(1.0f, 0.84f, 0.22f, 0.96f);
+		const FLinearColor LockRed(1.0f, 0.20f, 0.18f, 0.98f);
+		const FLinearColor MatchCyan(0.20f, 0.95f, 0.68f, 0.96f);
+		const FLinearColor TargetAccent = bHasLock ? LockRed : TargetAmber;
 		const FLinearColor Color = bFriendly
 			? FLinearColor(0.22f, 0.96f, 0.58f, 0.92f)
-			: (bLocked ? FLinearColor(1.0f, 0.28f, 0.22f, 0.98f) : FLinearColor(1.0f, 0.44f, 0.24f, 0.85f));
+			: (bIsTarget ? TargetAccent : FLinearColor(1.0f, 0.44f, 0.24f, 0.85f));
 
 		bool bOnScreen = false;
 		FVector Projected = FVector::ZeroVector;
 		if (ForwardDot > 0.0f)
 		{
-			Projected = Canvas->Project(Entity.PositionCm);
+			Projected = Canvas->Project(Disp.PositionCm);
 			bOnScreen = Projected.X >= Margin && Projected.X <= Canvas->SizeX - Margin
 				&& Projected.Y >= Margin && Projected.Y <= Canvas->SizeY - Margin;
 		}
@@ -254,7 +275,7 @@ void ASpaceArenaHud::DrawTargetBracketsAndLeadPip(
 			const float Corner = HalfBox * 0.42f;
 			const float X = Projected.X;
 			const float Y = Projected.Y;
-			const float Thick = (bLocked ? 2.2f : 1.5f) * S;
+			const float Thick = (bIsTarget ? 2.2f : 1.5f) * S;
 
 			// 4-corner tactical bracket
 			DrawLine(X - HalfBox, Y - HalfBox, X - HalfBox + Corner, Y - HalfBox, Color, Thick);
@@ -266,68 +287,106 @@ void ASpaceArenaHud::DrawTargetBracketsAndLeadPip(
 			DrawLine(X + HalfBox, Y + HalfBox, X + HalfBox - Corner, Y + HalfBox, Color, Thick);
 			DrawLine(X + HalfBox, Y + HalfBox, X + HalfBox, Y + HalfBox - Corner, Color, Thick);
 
+			// Outer second corner bracket on selected hostile so it stands out unmistakably
+			if (bIsTarget)
+			{
+				const float PulseScale = bHasLock ? (1.0f + FMath::Sin(Time * 14.0f) * 0.08f) : 1.0f;
+				const float OuterHalf = (HalfBox + 5.0f * S) * PulseScale;
+				const float OuterCorner = OuterHalf * 0.36f;
+				const float OuterThick = 2.4f * S;
+				DrawLine(X - OuterHalf, Y - OuterHalf, X - OuterHalf + OuterCorner, Y - OuterHalf, TargetAccent, OuterThick);
+				DrawLine(X - OuterHalf, Y - OuterHalf, X - OuterHalf, Y - OuterHalf + OuterCorner, TargetAccent, OuterThick);
+				DrawLine(X + OuterHalf, Y - OuterHalf, X + OuterHalf - OuterCorner, Y - OuterHalf, TargetAccent, OuterThick);
+				DrawLine(X + OuterHalf, Y - OuterHalf, X + OuterHalf, Y - OuterHalf + OuterCorner, TargetAccent, OuterThick);
+				DrawLine(X - OuterHalf, Y + OuterHalf, X - OuterHalf + OuterCorner, Y + OuterHalf, TargetAccent, OuterThick);
+				DrawLine(X - OuterHalf, Y + OuterHalf, X - OuterHalf, Y + OuterHalf - OuterCorner, TargetAccent, OuterThick);
+				DrawLine(X + OuterHalf, Y + OuterHalf, X + OuterHalf - OuterCorner, Y + OuterHalf, TargetAccent, OuterThick);
+				DrawLine(X + OuterHalf, Y + OuterHalf, X + OuterHalf, Y + OuterHalf - OuterCorner, TargetAccent, OuterThick);
+			}
+
 			// Shield + Hull mini-bars above bracket
 			const float MiniW = HalfBox * 2.0f;
 			const float BarH = 4.0f * S;
-			const float HpRatio = FMath::Clamp(Entity.Hp / 100.0f, 0.0f, 1.0f);
-			const float ShRatio = FMath::Clamp(Entity.Shield / 100.0f, 0.0f, 1.0f);
-			DrawRect(FLinearColor(0.04f, 0.08f, 0.14f, 0.80f), X - HalfBox, Y - HalfBox - 13.0f * S, MiniW, BarH);
+			const float HpRatio = FMath::Clamp(Disp.Hp / 100.0f, 0.0f, 1.0f);
+			const float ShRatio = FMath::Clamp(Disp.Shield / 100.0f, 0.0f, 1.0f);
+			DrawRect(GaugeBackingColor, X - HalfBox, Y - HalfBox - 13.0f * S, MiniW, BarH);
 			DrawRect(FLinearColor(0.20f, 0.84f, 1.0f, 0.95f), X - HalfBox, Y - HalfBox - 13.0f * S, MiniW * ShRatio, BarH);
-			DrawRect(FLinearColor(0.04f, 0.08f, 0.14f, 0.80f), X - HalfBox, Y - HalfBox - 7.5f * S, MiniW, BarH);
+			DrawRect(GaugeBackingColor, X - HalfBox, Y - HalfBox - 7.5f * S, MiniW, BarH);
 			DrawRect(Color, X - HalfBox, Y - HalfBox - 7.5f * S, MiniW * HpRatio, BarH);
 
-			// Label + distance
-			const FString Label = bLocked
-				? FString::Printf(TEXT("%s  [%.0fm]"), *Pawn->GetRemoteShipDisplayName(Entity.Id), DistM)
-				: FString::Printf(TEXT("%.0fm"), DistM);
-			DrawText(Label, Color, X - HalfBox, Y + HalfBox + 4.0f * S, Font, 0.90f * S);
-
-			// Green Ballistic Lead Pip + Missile Lock Diamond on locked hostile
-			if (bLocked && !bFriendly)
+			// Selected target callout above mini-bars + speed/match below bracket
+			if (bIsTarget)
 			{
-				FVector TargetVel = FVector::ZeroVector;
-				Pawn->TryGetRemoteShipVelocity(Entity.Id, TargetVel);
-				const float TimeToImpact = FMath::Clamp(DistCm / LaserSpeedCmHud, 0.0f, 1.8f);
-				const FVector LeadWorld = Entity.PositionCm + (TargetVel - LocalVel) * TimeToImpact;
-				if (FVector::DotProduct(CamForward, LeadWorld - CamLoc) > 0.0f)
+				const FString TargetLabel = FString::Printf(TEXT("[TGT] %s  %.0fm"), *Pawn->GetRemoteShipDisplayName(Entity.Id), DistM);
+				DrawText(TargetLabel, TextShadowColor, X - HalfBox + 1.0f, Y - HalfBox - 29.0f * S + 1.0f, Font, 0.90f * S);
+				DrawText(TargetLabel, TargetAccent, X - HalfBox, Y - HalfBox - 29.0f * S, Font, 0.90f * S);
+
+				const float TargetSpdMps = Disp.VelocityCm.ContainsNaN() ? 0.0f : (Disp.VelocityCm.Size() * 0.01f);
+				const bool bMatched = Pawn->IsMatchingTargetSpeed();
+				const FString SpdLabel = bMatched
+					? FString::Printf(TEXT("%.0f m/s [MATCH]"), TargetSpdMps)
+					: FString::Printf(TEXT("%.0f m/s"), TargetSpdMps);
+				const FLinearColor SpdCol = bMatched ? MatchCyan : TargetAccent;
+				DrawText(SpdLabel, TextShadowColor, X - HalfBox + 1.0f, Y + HalfBox + 7.0f * S + 1.0f, Font, 0.88f * S);
+				DrawText(SpdLabel, SpdCol, X - HalfBox, Y + HalfBox + 7.0f * S, Font, 0.88f * S);
+			}
+			else
+			{
+				const FString Label = FString::Printf(TEXT("%.0fm"), DistM);
+				DrawText(Label, TextShadowColor, X - HalfBox + 1.0f, Y + HalfBox + 4.0f * S + 1.0f, Font, 0.90f * S);
+				DrawText(Label, Color, X - HalfBox, Y + HalfBox + 4.0f * S, Font, 0.90f * S);
+			}
+
+			// Unified Ballistic Lead Pip + Missile Lock Diamond on selected or magnet-snapped hostile
+			const bool bSnappedToThisShip = (bAnySnappedToLead && Entity.Id == SnappedTargetId && !bFriendly);
+			if (bIsTarget || bSnappedToThisShip)
+			{
+				const bool bSnappedToLead = bSnappedToThisShip;
+				const FVector LeadWorld = Pawn->ComputeTargetLeadPosition(Disp.PositionCm, Disp.VelocityCm);
+				if (!LeadWorld.ContainsNaN() && FVector::DotProduct(CamForward, LeadWorld - CamLoc) > 100.0f)
 				{
 					const FVector LeadProj = Canvas->Project(LeadWorld);
-					const FLinearColor PipColor(0.22f, 1.0f, 0.45f, 0.95f);
+					const FLinearColor PipOutline(0.0f, 0.0f, 0.0f, 0.92f);
+					const FLinearColor PipColor = bSnappedToLead
+						? FLinearColor(0.55f, 1.0f, 0.30f, 1.0f)
+						: FLinearColor(0.32f, 1.0f, 0.42f, 0.98f);
+					const FLinearColor PipAmber = bSnappedToLead
+						? FLinearColor(1.0f, 0.94f, 0.32f, 1.0f)
+						: FLinearColor(1.0f, 0.82f, 0.24f, 0.96f);
 
-					// Dashed leader line from target box to lead pip
+					// Subtle leader line from target box to lead pip
 					const FVector2D Start2D(X, Y);
 					const FVector2D End2D(LeadProj.X, LeadProj.Y);
-					const FVector2D Delta2D = End2D - Start2D;
-					const float SegDist = Delta2D.Size();
+					const float SegDist = FVector2D::Distance(Start2D, End2D);
 					if (SegDist > 12.0f * S)
 					{
-						const int32 Dashes = FMath::Clamp(static_cast<int32>(SegDist / (10.0f * S)), 2, 16);
-						for (int32 d = 0; d < Dashes; d += 2)
-						{
-							const float T0 = static_cast<float>(d) / static_cast<float>(Dashes);
-							const float T1 = FMath::Min(1.0f, static_cast<float>(d + 1) / static_cast<float>(Dashes));
-							const FVector2D P0 = Start2D + Delta2D * T0;
-							const FVector2D P1 = Start2D + Delta2D * T1;
-							DrawLine(P0.X, P0.Y, P1.X, P1.Y, FLinearColor(0.22f, 1.0f, 0.45f, 0.55f), 1.3f * S);
-						}
+						DrawLine(Start2D.X, Start2D.Y, End2D.X, End2D.Y, FLinearColor(0.32f, 1.0f, 0.42f, 0.34f), 1.3f * S);
 					}
 
-					// Lead pip reticle circle/diamond
-					DrawEllipseOutline(LeadProj.X, LeadProj.Y, 9.0f * S, 9.0f * S, 12, PipColor, 1.8f * S);
-					DrawRect(PipColor, LeadProj.X - 1.5f * S, LeadProj.Y - 1.5f * S, 3.0f * S, 3.0f * S);
+					// High-contrast dark backing outline + crisp open ring & crosshair ticks
+					const float PipR = (bSnappedToLead ? 13.0f : 10.0f) * S;
+					const float TickIn = PipR + 2.0f * S;
+					const float TickOut = PipR + 6.0f * S;
+					DrawEllipseOutline(LeadProj.X, LeadProj.Y, PipR, PipR, 20, PipOutline, (bSnappedToLead ? 4.8f : 4.2f) * S);
+					DrawEllipseOutline(LeadProj.X, LeadProj.Y, PipR, PipR, 20, PipColor, (bSnappedToLead ? 2.6f : 2.0f) * S);
+					DrawLine(LeadProj.X - TickOut, LeadProj.Y, LeadProj.X - TickIn, LeadProj.Y, PipAmber, 1.8f * S);
+					DrawLine(LeadProj.X + TickIn, LeadProj.Y, LeadProj.X + TickOut, LeadProj.Y, PipAmber, 1.8f * S);
+					DrawLine(LeadProj.X, LeadProj.Y - TickOut, LeadProj.X, LeadProj.Y - TickIn, PipAmber, 1.8f * S);
+					DrawLine(LeadProj.X, LeadProj.Y + TickIn, LeadProj.X, LeadProj.Y + TickOut, PipAmber, 1.8f * S);
+					const float DotHalf = (bSnappedToLead ? 2.6f : 1.5f) * S;
+					DrawRect(PipOutline, LeadProj.X - (DotHalf + 1.0f * S), LeadProj.Y - (DotHalf + 1.0f * S), (DotHalf + 1.0f * S) * 2.0f, (DotHalf + 1.0f * S) * 2.0f);
+					DrawRect(PipAmber, LeadProj.X - DotHalf, LeadProj.Y - DotHalf, DotHalf * 2.0f, DotHalf * 2.0f);
 				}
 
 				// Missile lock diamond
-				const float LockProg = Pawn->GetMissileLockProgress();
 				if (LockProg > 0.02f)
 				{
-					if (LockProg >= 1.0f)
+					if (bHasLock)
 					{
 						const float Pulse = 1.0f + FMath::Sin(Time * 14.0f) * 0.10f;
-						const FLinearColor LockRed(1.0f, 0.18f, 0.18f, 0.98f);
 						DrawDiamond(X, Y, (HalfBox + 11.0f * S) * Pulse, LockRed, 2.4f * S);
 						DrawDiamond(X, Y, (HalfBox + 17.0f * S) * Pulse, FLinearColor(1.0f, 0.40f, 0.20f, 0.85f), 1.6f * S);
-						DrawText(TEXT("MISSILE LOCK"), LockRed, X - 44.0f * S, Y - HalfBox - 30.0f * S, Font, 0.95f * S);
+						DrawText(TEXT("MISSILE LOCK"), LockRed, X - 44.0f * S, Y - HalfBox - 46.0f * S, Font, 0.95f * S);
 					}
 					else
 					{
@@ -336,7 +395,7 @@ void ASpaceArenaHud::DrawTargetBracketsAndLeadPip(
 						DrawDiamond(X, Y, LockR, LockOrange, 2.0f * S);
 						DrawText(
 							FString::Printf(TEXT("LOCK %.0f%%"), LockProg * 100.0f),
-							LockOrange, X - 30.0f * S, Y - HalfBox - 30.0f * S, Font, 0.85f * S
+							LockOrange, X - 30.0f * S, Y - HalfBox - 46.0f * S, Font, 0.85f * S
 						);
 					}
 				}
@@ -367,10 +426,42 @@ void ASpaceArenaHud::DrawTargetBracketsAndLeadPip(
 			const FVector2D Left = EdgePos - Dir2D * (7.0f * S) + Perp * (8.0f * S);
 			const FVector2D Right = EdgePos - Dir2D * (7.0f * S) - Perp * (8.0f * S);
 
-			DrawLine(Tip.X, Tip.Y, Left.X, Left.Y, Color, 2.2f * S);
-			DrawLine(Tip.X, Tip.Y, Right.X, Right.Y, Color, 2.2f * S);
-			DrawLine(Left.X, Left.Y, Right.X, Right.Y, Color, 1.5f * S);
-			DrawText(FString::Printf(TEXT("%.0fm"), DistM), Color, EdgePos.X - 18.0f * S, EdgePos.Y + 11.0f * S, Font, 0.85f * S);
+			const FLinearColor ChevronCol = bIsTarget ? TargetAccent : Color;
+			DrawLine(Tip.X, Tip.Y, Left.X, Left.Y, ChevronCol, (bIsTarget ? 2.6f : 2.2f) * S);
+			DrawLine(Tip.X, Tip.Y, Right.X, Right.Y, ChevronCol, (bIsTarget ? 2.6f : 2.2f) * S);
+			DrawLine(Left.X, Left.Y, Right.X, Right.Y, ChevronCol, 1.6f * S);
+
+			if (bIsTarget)
+			{
+				if (bHasLock)
+				{
+					const float Pulse = 1.0f + FMath::Sin(Time * 14.0f) * 0.10f;
+					DrawDiamond(EdgePos.X, EdgePos.Y, 15.0f * S * Pulse, LockRed, 2.2f * S);
+				}
+				else
+				{
+					DrawDiamond(EdgePos.X, EdgePos.Y, 13.0f * S, FLinearColor(1.0f, 0.84f, 0.22f, 0.94f), 2.0f * S);
+				}
+
+				const FString EdgeLabel = bHasLock
+					? FString::Printf(TEXT("[LOCK] %s %.0fm"), *Pawn->GetRemoteShipDisplayName(Entity.Id), DistM)
+					: FString::Printf(TEXT("[TGT] %s %.0fm"), *Pawn->GetRemoteShipDisplayName(Entity.Id), DistM);
+				float TextW = 0.0f;
+				float TextH = 0.0f;
+				Canvas->StrLen(Font, EdgeLabel, TextW, TextH);
+				const float LabelScale = 0.85f * S;
+				const float ScaledW = TextW * LabelScale;
+				const float ScaledH = TextH * LabelScale;
+				const float TextX = FMath::Clamp(EdgePos.X - ScaledW * 0.5f, 14.0f * S, Canvas->SizeX - ScaledW - 14.0f * S);
+				const float TextY = FMath::Clamp(EdgePos.Y + 14.0f * S, 14.0f * S, Canvas->SizeY - ScaledH - 14.0f * S);
+				const FLinearColor LabelCol = bHasLock ? LockRed : FLinearColor(1.0f, 0.84f, 0.22f, 0.94f);
+				DrawText(EdgeLabel, TextShadowColor, TextX + 1.0f, TextY + 1.0f, Font, LabelScale);
+				DrawText(EdgeLabel, LabelCol, TextX, TextY, Font, LabelScale);
+			}
+			else
+			{
+				DrawText(FString::Printf(TEXT("%.0fm"), DistM), Color, EdgePos.X - 18.0f * S, EdgePos.Y + 11.0f * S, Font, 0.85f * S);
+			}
 		}
 	}
 }
@@ -414,12 +505,16 @@ void ASpaceArenaHud::DrawCockpitOverlay(
 	DrawRect(DashBg, 0.0f, DashTopY, W, H - DashTopY);
 	DrawLine(0.0f, DashTopY, W, DashTopY, StrutTrim, 2.2f * S);
 
-	FPopgunEntity LocalEntity;
-	const bool bHasLocal = Client->TryGetLocalEntity(LocalEntity);
-	const float ShieldRatio = bHasLocal ? FMath::Clamp(LocalEntity.Shield / 100.0f, 0.0f, 1.0f) : 1.0f;
-	const float HullRatio = bHasLocal ? FMath::Clamp(LocalEntity.Hp / 100.0f, 0.0f, 1.0f) : 1.0f;
+	const float ShieldRatio = FMath::Clamp(Pawn->GetDisplayedPlayerShield() / 100.0f, 0.0f, 1.0f);
+	const float HullRatio = FMath::Clamp(Pawn->GetDisplayedPlayerHp() / 100.0f, 0.0f, 1.0f);
 
-	// Left MFD Panel: THROTTLE / BOOST / HEAT / SPEED
+	auto DrawGaugeText = [&](const FString& Str, const FLinearColor& Col, float Tx, float Ty, float Scale)
+	{
+		DrawText(Str, TextShadowColor, Tx + 1.0f, Ty + 1.0f, Font, Scale);
+		DrawText(Str, Col, Tx, Ty, Font, Scale);
+	};
+
+	// Left MFD Panel: THROTTLE / BOOST / SPEED MATCH / TARGET
 	const float MfdW = 310.0f * S;
 	const float MfdH = H - DashTopY - 26.0f * S;
 	const float LeftMfdX = W * 0.5f - 490.0f * S + Sway.X;
@@ -431,33 +526,51 @@ void ASpaceArenaHud::DrawCockpitOverlay(
 	const float BarW = MfdW - Pad * 2.0f;
 	const float BarH = 14.0f * S;
 	const float SpeedMs = Pawn->GetLocalVelocityCm().Size() * 0.01f;
+	const bool bMatchingSpeed = Pawn->IsMatchingTargetSpeed();
+	const int64 LockedId = Pawn->GetLockedTargetId();
+	const float TargetSpdMps = Pawn->GetTargetSpeedMps();
 
-	DrawText(TEXT("PROPULSION / THERMAL"), FLinearColor(0.32f, 0.90f, 1.0f), LeftMfdX + Pad, MfdY + 8.0f * S, Font, 0.92f * S);
+	DrawGaugeText(TEXT("PROPULSION / TARGET"), FLinearColor(0.32f, 0.90f, 1.0f), LeftMfdX + Pad, MfdY + 8.0f * S, 0.92f * S);
 	DrawProgressBar(
 		LeftMfdX + Pad, MfdY + 32.0f * S, BarW, BarH,
 		FMath::Abs(Pawn->GetEffectiveThrottle()),
-		Pawn->IsBoosting() ? FLinearColor(1.0f, 0.42f, 0.82f) : FLinearColor(0.20f, 0.90f, 1.0f),
-		FLinearColor(0.08f, 0.14f, 0.22f, 0.95f), MfdBorder, S
+		Pawn->IsBoosting()
+			? FLinearColor(1.0f, 0.42f, 0.82f)
+			: (bMatchingSpeed ? FLinearColor(0.20f, 0.95f, 0.68f, 0.96f) : FLinearColor(0.20f, 0.90f, 1.0f)),
+		GaugeBackingColor, MfdBorder, S
 	);
-	DrawText(
-		FString::Printf(TEXT("THR %.0f%%  |  SPD %.0f m/s%s"), Pawn->GetEffectiveThrottle() * 100.0f, SpeedMs, Pawn->IsBoosting() ? TEXT("  [AB]") : TEXT("")),
-		FLinearColor::White, LeftMfdX + Pad, MfdY + 50.0f * S, Font, 0.88f * S
+	DrawGaugeText(
+		FString::Printf(
+			TEXT("THR %.0f%% | SPD %.0f m/s%s%s"),
+			Pawn->GetEffectiveThrottle() * 100.0f,
+			SpeedMs,
+			Pawn->IsBoosting() ? TEXT(" [AB]") : TEXT(""),
+			bMatchingSpeed ? TEXT(" [MATCH]") : TEXT("")
+		),
+		FLinearColor::White, LeftMfdX + Pad, MfdY + 50.0f * S, 0.84f * S
 	);
 
-	const FLinearColor HeatColor = Pawn->IsWeaponOverheated()
-		? FLinearColor(1.0f, 0.16f, 0.16f)
-		: (Pawn->GetWeaponHeat() > 0.72f ? FLinearColor(1.0f, 0.62f, 0.14f) : FLinearColor(0.24f, 0.96f, 0.68f));
+	float StatusFill = 0.0f;
+	FLinearColor StatusColor(0.56f, 0.68f, 0.78f, 0.86f);
+	FString StatusText = TEXT("TARGET [T]  NONE - PRESS [T]");
+	if (bMatchingSpeed)
+	{
+		StatusFill = 1.0f;
+		StatusColor = FLinearColor(0.20f, 0.95f, 0.68f, 0.96f);
+		StatusText = FString::Printf(TEXT("SPEED MATCH [M] ON (%.0f m/s) [W/S]"), FMath::Max(0.0f, TargetSpdMps));
+	}
+	else if (LockedId >= 0)
+	{
+		StatusFill = 0.55f;
+		StatusColor = FLinearColor(1.0f, 0.84f, 0.22f, 0.95f);
+		StatusText = FString::Printf(TEXT("TARGET [T] %s (%.0f m/s) [M] MATCH"), *Pawn->GetRemoteShipDisplayName(LockedId), FMath::Max(0.0f, TargetSpdMps));
+	}
 	DrawProgressBar(
 		LeftMfdX + Pad, MfdY + 78.0f * S, BarW, BarH,
-		Pawn->GetWeaponHeat(), HeatColor,
-		FLinearColor(0.08f, 0.14f, 0.22f, 0.95f), MfdBorder, S
+		StatusFill, StatusColor,
+		GaugeBackingColor, MfdBorder, S
 	);
-	DrawText(
-		Pawn->IsWeaponOverheated()
-			? TEXT("WEAPONS OVERHEATED")
-			: FString::Printf(TEXT("LASER HEAT  %.0f%%"), Pawn->GetWeaponHeat() * 100.0f),
-		HeatColor, LeftMfdX + Pad, MfdY + 96.0f * S, Font, 0.88f * S
-	);
+	DrawGaugeText(StatusText, StatusColor, LeftMfdX + Pad, MfdY + 96.0f * S, 0.80f * S);
 
 	// Center Console Housing framing 3D Holographic Gravidar
 	const float CenterW = 310.0f * S;
@@ -471,21 +584,21 @@ void ASpaceArenaHud::DrawCockpitOverlay(
 	DrawRect(MfdBg, RightMfdX, MfdY, MfdW, MfdH);
 	DrawBoxOutline(RightMfdX, MfdY, MfdW, MfdH, MfdBorder, 1.5f * S);
 
-	DrawText(TEXT("DEFENSE / ORDNANCE"), FLinearColor(0.32f, 0.90f, 1.0f), RightMfdX + Pad, MfdY + 8.0f * S, Font, 0.92f * S);
+	DrawGaugeText(TEXT("DEFENSE / ORDNANCE"), FLinearColor(0.32f, 0.90f, 1.0f), RightMfdX + Pad, MfdY + 8.0f * S, 0.92f * S);
 	DrawProgressBar(
 		RightMfdX + Pad, MfdY + 32.0f * S, BarW, BarH, ShieldRatio,
-		FLinearColor(0.18f, 0.82f, 1.0f), FLinearColor(0.08f, 0.14f, 0.22f, 0.95f), MfdBorder, S
+		FLinearColor(0.18f, 0.82f, 1.0f), GaugeBackingColor, MfdBorder, S
 	);
-	DrawText(FString::Printf(TEXT("SHLD %.0f%%"), ShieldRatio * 100.0f), FLinearColor::White, RightMfdX + Pad + 6.0f * S, MfdY + 31.0f * S, Font, 0.82f * S);
+	DrawGaugeText(FString::Printf(TEXT("SHLD %.0f%%"), ShieldRatio * 100.0f), FLinearColor::White, RightMfdX + Pad + 6.0f * S, MfdY + 31.0f * S, 0.82f * S);
 
 	const FLinearColor HullCol = HullRatio > 0.5f
 		? FLinearColor(0.22f, 0.92f, 0.54f)
 		: (HullRatio > 0.25f ? FLinearColor(1.0f, 0.72f, 0.16f) : FLinearColor(1.0f, 0.22f, 0.22f));
 	DrawProgressBar(
 		RightMfdX + Pad, MfdY + 54.0f * S, BarW, BarH, HullRatio,
-		HullCol, FLinearColor(0.08f, 0.14f, 0.22f, 0.95f), MfdBorder, S
+		HullCol, GaugeBackingColor, MfdBorder, S
 	);
-	DrawText(FString::Printf(TEXT("HULL %.0f%%"), HullRatio * 100.0f), FLinearColor::White, RightMfdX + Pad + 6.0f * S, MfdY + 53.0f * S, Font, 0.82f * S);
+	DrawGaugeText(FString::Printf(TEXT("HULL %.0f%%"), HullRatio * 100.0f), FLinearColor::White, RightMfdX + Pad + 6.0f * S, MfdY + 53.0f * S, 0.82f * S);
 
 	// 4 Missile Tubes
 	const int32 Ammo = Pawn->GetMissileAmmo();
@@ -499,7 +612,7 @@ void ASpaceArenaHud::DrawCockpitOverlay(
 		const bool bReady = (i < Ammo);
 		const float FillRatio = bReady ? 1.0f : ((i == Ammo) ? Pawn->GetMissileRegenProgress() : 0.0f);
 		const FLinearColor TubeCol = bReady ? FLinearColor(1.0f, 0.62f, 0.16f) : FLinearColor(0.55f, 0.36f, 0.14f, 0.75f);
-		DrawProgressBar(Tx, TubeY, TubeW, 12.0f * S, FillRatio, TubeCol, FLinearColor(0.08f, 0.12f, 0.18f, 0.95f), MfdBorder, S);
+		DrawProgressBar(Tx, TubeY, TubeW, 12.0f * S, FillRatio, TubeCol, GaugeBackingColor, MfdBorder, S);
 	}
 	const FString LockStr = Pawn->IsMissileLocked()
 		? TEXT("MISSILE LOCK READY [RMB]")
@@ -511,79 +624,142 @@ void ASpaceArenaHud::DrawCockpitOverlay(
 	);
 }
 
-void ASpaceArenaHud::DrawVJoyAndPitchLadder(const ASpaceArenaPawn* Pawn, UFont* Font, float S)
+void ASpaceArenaHud::DrawCenterReticle(
+	const ASpaceArenaPawn* Pawn,
+	APlayerController* PC,
+	const UPopgunClientComponent* Client
+)
 {
+	(void)Client;
+	if (!PC)
+	{
+		return;
+	}
+
+	FVector ViewLoc;
+	FRotator ViewRot;
+	PC->GetPlayerViewPoint(ViewLoc, ViewRot);
+	const FQuat ViewQuat = ViewRot.Quaternion();
+	const FVector CamFwd = ViewQuat.GetForwardVector();
+	const FVector CamRight = ViewQuat.GetRightVector();
+	const FVector CamUp = ViewQuat.GetUpVector();
+
 	const float Cx = Canvas->SizeX * 0.5f;
 	const float Cy = Canvas->SizeY * 0.5f;
-	const FLinearColor Cyan(0.22f, 0.95f, 1.0f, 0.85f);
-	const FLinearColor DimCyan(0.20f, 0.88f, 1.0f, 0.34f);
+	const float RingRadius = FMath::Clamp(Canvas->SizeY * 0.185f, 96.0f, 220.0f);
 
-	// Outer VJoy ring & deadzone ring
-	const float OuterR = 115.0f * S;
-	const float DeadR = 10.0f * S;
-	DrawEllipseOutline(Cx, Cy, OuterR, OuterR, 36, FLinearColor(0.20f, 0.88f, 1.0f, 0.18f), 1.2f * S);
-	DrawEllipseOutline(Cx, Cy, DeadR, DeadR, 16, DimCyan, 1.2f * S);
+	// 1. Subtle central tactical ring + 4 cardinal hair ticks
+	DrawEllipseOutline(Cx, Cy, RingRadius, RingRadius, 48, FLinearColor(0.70f, 0.88f, 1.0f, 0.16f), 1.1f);
+	const FLinearColor CardinalCol(0.70f, 0.88f, 1.0f, 0.22f);
+	DrawLine(Cx, Cy - RingRadius, Cx, Cy - RingRadius - 4.0f, CardinalCol, 1.1f);
+	DrawLine(Cx, Cy + RingRadius, Cx, Cy + RingRadius + 4.0f, CardinalCol, 1.1f);
+	DrawLine(Cx - RingRadius, Cy, Cx - RingRadius - 4.0f, Cy, CardinalCol, 1.1f);
+	DrawLine(Cx + RingRadius, Cy, Cx + RingRadius + 4.0f, Cy, CardinalCol, 1.1f);
 
-	// Center boresight cross
-	const float Gap = 6.0f * S;
-	const float Arm = 12.0f * S;
-	DrawLine(Cx - Gap - Arm, Cy, Cx - Gap, Cy, Cyan, 1.6f * S);
-	DrawLine(Cx + Gap, Cy, Cx + Gap + Arm, Cy, Cyan, 1.6f * S);
-	DrawLine(Cx, Cy - Gap - Arm, Cx, Cy - Gap, Cyan, 1.6f * S);
-	DrawLine(Cx, Cy + Gap, Cx, Cy + Gap + Arm, Cyan, 1.6f * S);
-	DrawRect(FLinearColor::White, Cx - 1.5f * S, Cy - 1.5f * S, 3.0f * S, 3.0f * S);
-
-	// Pitch ladder & bank ticks
-	const FRotator ShipRot = Pawn->GetShipQuat().Rotator();
-	const float BankRad = FMath::DegreesToRadians(-ShipRot.Roll - Pawn->GetVisualRollDeg() * 0.5f);
-	const float CosB = FMath::Cos(BankRad);
-	const float SinB = FMath::Sin(BankRad);
-	const float PitchOffsetPx = FMath::Clamp(ShipRot.Pitch * 3.2f, -90.0f, 90.0f) * S;
-
-	for (int32 Rung = -2; Rung <= 2; ++Rung)
+	// 2. Perimeter directional contact pips for off-ring / rear contacts
+	TArray<FSpaceArenaRadarContact> Contacts;
+	Pawn->GatherRadarContacts(Contacts);
+	for (const FSpaceArenaRadarContact& Contact : Contacts)
 	{
-		if (Rung == 0)
+		const FVector Delta = Contact.WorldLocation - ViewLoc;
+		if (Delta.SizeSquared() < 100.0f)
 		{
 			continue;
 		}
-		const float LocalY = static_cast<float>(Rung) * 34.0f * S + PitchOffsetPx * 0.35f;
-		const float InnerX = 52.0f * S;
-		const float OuterX = 76.0f * S;
 
-		auto RotPt = [&](float Lx, float Ly) -> FVector2D
+		const float Rx = FVector::DotProduct(Delta, CamRight);
+		const float Ry = -FVector::DotProduct(Delta, CamUp);
+		const float Rz = FVector::DotProduct(Delta, CamFwd);
+
+		if (Rz > 0.0f)
 		{
-			return FVector2D(Cx + Lx * CosB - Ly * SinB, Cy + Lx * SinB + Ly * CosB);
-		};
+			const FVector Proj = Canvas->Project(Contact.WorldLocation);
+			if (FVector2D::Distance(FVector2D(Proj.X, Proj.Y), FVector2D(Cx, Cy)) < RingRadius * 0.92f)
+			{
+				continue;
+			}
+		}
 
-		const FVector2D L0 = RotPt(-OuterX, LocalY);
-		const FVector2D L1 = RotPt(-InnerX, LocalY);
-		const FVector2D R0 = RotPt(InnerX, LocalY);
-		const FVector2D R1 = RotPt(OuterX, LocalY);
-		DrawLine(L0.X, L0.Y, L1.X, L1.Y, DimCyan, 1.3f * S);
-		DrawLine(R0.X, R0.Y, R1.X, R1.Y, DimCyan, 1.3f * S);
+		const float DirLen = FMath::Sqrt(Rx * Rx + Ry * Ry);
+		const float Ux = (DirLen > 1e-3f) ? (Rx / DirLen) : 0.0f;
+		const float Uy = (DirLen > 1e-3f) ? (Ry / DirLen) : -1.0f;
+		const float Px = Cx + Ux * RingRadius;
+		const float Py = Cy + Uy * RingRadius;
+
+		if (Contact.bIsLocked && !Contact.bIsFriendly)
+		{
+			const FLinearColor LockCol(1.0f, 0.62f, 0.16f, 0.95f);
+			const float Tx = -Uy;
+			const float Ty = Ux;
+			const float TipX = Px + Ux * 6.5f;
+			const float TipY = Py + Uy * 6.5f;
+			const float BaseX = Px - Ux * 1.0f;
+			const float BaseY = Py - Uy * 1.0f;
+			DrawLine(BaseX + Tx * 4.5f, BaseY + Ty * 4.5f, TipX, TipY, LockCol, 1.8f);
+			DrawLine(BaseX - Tx * 4.5f, BaseY - Ty * 4.5f, TipX, TipY, LockCol, 1.8f);
+			DrawLine(BaseX + Tx * 4.5f, BaseY + Ty * 4.5f, BaseX - Tx * 4.5f, BaseY - Ty * 4.5f, LockCol, 1.4f);
+		}
+		else if (!Contact.bIsFriendly)
+		{
+			DrawLine(Px, Py, Px + Ux * 5.0f, Py + Uy * 5.0f, FLinearColor(1.0f, 0.32f, 0.26f, 0.78f), 1.8f);
+		}
+		else
+		{
+			DrawLine(Px, Py, Px + Ux * 4.0f, Py + Uy * 4.0f, FLinearColor(0.28f, 0.92f, 0.68f, 0.60f), 1.5f);
+		}
 	}
 
-	// Virtual Joystick tether line + cursor dot
-	const FVector2D VJoy = Pawn->GetVirtualJoy();
-	if (VJoy.Size() > 0.01f)
+	// 3. Minimal center crosshair + deflecting virtual-stick ring + auto-convergence diamond
+	const float S = FMath::Clamp(Canvas->SizeY / 1080.0f, 0.75f, 2.4f);
+	bool bSnappedToLead = false;
+	const FVector ConvWorld = Pawn->GetAimConvergenceWorld(nullptr, &bSnappedToLead);
+	FVector2D ConvScreen(Cx, Cy);
+	if (!ConvWorld.ContainsNaN() && FVector::DotProduct(CamFwd, ConvWorld - ViewLoc) > 100.0f)
 	{
-		const float Jx = Cx + VJoy.X * OuterR;
-		const float Jy = Cy - VJoy.Y * OuterR; // +Y VJoy = pitch up = screen up (-Y)
-		DrawLine(Cx, Cy, Jx, Jy, FLinearColor(0.24f, 0.94f, 1.0f, 0.45f), 1.4f * S);
-		DrawEllipseOutline(Jx, Jy, 6.0f * S, 6.0f * S, 12, FLinearColor(0.35f, 1.0f, 0.92f, 0.95f), 1.8f * S);
+		const FVector Proj = Canvas->Project(ConvWorld);
+		ConvScreen = FVector2D(Proj.X, Proj.Y);
 	}
 
-	// Hitmarker X flash
+	const FLinearColor ReticleCol = bSnappedToLead
+		? FLinearColor(0.30f, 1.0f, 0.62f, 0.92f)
+		: FLinearColor(0.82f, 0.95f, 1.0f, 0.78f);
+	constexpr float Gap = 5.5f;
+	constexpr float Len = 5.0f;
+	DrawRect(ReticleCol, Cx - 1.0f, Cy - 1.0f, 2.0f, 2.0f);
+	DrawLine(Cx - Gap - Len, Cy, Cx - Gap, Cy, ReticleCol, 1.3f);
+	DrawLine(Cx + Gap, Cy, Cx + Gap + Len, Cy, ReticleCol, 1.3f);
+	DrawLine(Cx, Cy - Gap - Len, Cx, Cy - Gap, ReticleCol, 1.3f);
+	DrawLine(Cx, Cy + Gap, Cx, Cy + Gap + Len, ReticleCol, 1.3f);
+
+	// Small high-contrast hollow deflecting ring driven by the same virtual stick vector as steering
+	const FVector2D Stick = Pawn->GetVirtualSteerStick();
+	const float StickRingR = FMath::Clamp(13.0f * S, 11.0f, 22.0f);
+	const float MaxStickTravel = FMath::Max(0.0f, RingRadius - StickRingR - 4.0f * S);
+	const float StickCx = Cx + static_cast<float>(Stick.X) * MaxStickTravel;
+	const float StickCy = Cy - static_cast<float>(Stick.Y) * MaxStickTravel;
+	DrawEllipseOutline(StickCx, StickCy, StickRingR, StickRingR, 28, FLinearColor(0.02f, 0.04f, 0.08f, 0.85f), 4.2f * S);
+	DrawEllipseOutline(StickCx, StickCy, StickRingR, StickRingR, 28, FLinearColor(0.90f, 0.98f, 1.0f, 0.95f), 2.0f * S);
+
+	if (bSnappedToLead || FVector2D::Distance(ConvScreen, FVector2D(Cx, Cy)) > 4.5f)
+	{
+		const float DiamondR = bSnappedToLead ? 7.5f : 5.5f;
+		const FLinearColor ConvCol = bSnappedToLead
+			? FLinearColor(0.30f, 1.0f, 0.62f, 0.95f)
+			: FLinearColor(1.0f, 0.78f, 0.36f, 0.85f);
+		DrawDiamond(ConvScreen.X, ConvScreen.Y, DiamondR, ConvCol, 1.6f);
+	}
+
+	// 4. Hitmarker X flash anchored at gun convergence point
 	const float HitA = Pawn->GetHitmarkerAlpha();
 	if (HitA > 0.02f)
 	{
 		const FLinearColor HitCol(1.0f, 0.35f, 0.18f, HitA);
 		const float HIn = 7.0f * S;
 		const float HOut = 19.0f * S;
-		DrawLine(Cx - HOut, Cy - HOut, Cx - HIn, Cy - HIn, HitCol, 2.4f * S);
-		DrawLine(Cx + HOut, Cy - HOut, Cx + HIn, Cy - HIn, HitCol, 2.4f * S);
-		DrawLine(Cx - HOut, Cy + HOut, Cx - HIn, Cy + HIn, HitCol, 2.4f * S);
-		DrawLine(Cx + HOut, Cy + HOut, Cx + HIn, Cy + HIn, HitCol, 2.4f * S);
+		DrawLine(ConvScreen.X - HOut, ConvScreen.Y - HOut, ConvScreen.X - HIn, ConvScreen.Y - HIn, HitCol, 2.4f * S);
+		DrawLine(ConvScreen.X + HOut, ConvScreen.Y - HOut, ConvScreen.X + HIn, ConvScreen.Y - HIn, HitCol, 2.4f * S);
+		DrawLine(ConvScreen.X - HOut, ConvScreen.Y + HOut, ConvScreen.X - HIn, ConvScreen.Y + HIn, HitCol, 2.4f * S);
+		DrawLine(ConvScreen.X + HOut, ConvScreen.Y + HOut, ConvScreen.X + HIn, ConvScreen.Y + HIn, HitCol, 2.4f * S);
 	}
 }
 
@@ -594,10 +770,14 @@ void ASpaceArenaHud::DrawChaseGauges(
 	float S
 )
 {
-	FPopgunEntity LocalEntity;
-	const bool bHasLocal = Client->TryGetLocalEntity(LocalEntity);
-	const float ShieldRatio = bHasLocal ? FMath::Clamp(LocalEntity.Shield / 100.0f, 0.0f, 1.0f) : 1.0f;
-	const float HullRatio = bHasLocal ? FMath::Clamp(LocalEntity.Hp / 100.0f, 0.0f, 1.0f) : 1.0f;
+	const float ShieldRatio = FMath::Clamp(Pawn->GetDisplayedPlayerShield() / 100.0f, 0.0f, 1.0f);
+	const float HullRatio = FMath::Clamp(Pawn->GetDisplayedPlayerHp() / 100.0f, 0.0f, 1.0f);
+
+	auto DrawGaugeText = [&](const FString& Str, const FLinearColor& Col, float Tx, float Ty, float Scale)
+	{
+		DrawText(Str, TextShadowColor, Tx + 1.0f, Ty + 1.0f, Font, Scale);
+		DrawText(Str, Col, Tx, Ty, Font, Scale);
+	};
 
 	const float PanelW = 290.0f * S;
 	const float PanelH = 128.0f * S;
@@ -605,7 +785,6 @@ void ASpaceArenaHud::DrawChaseGauges(
 	const float PanelY = Canvas->SizeY - PanelH - 42.0f * S;
 	const FLinearColor Bg(0.03f, 0.05f, 0.11f, 0.84f);
 	const FLinearColor Border(0.18f, 0.88f, 1.0f, 0.65f);
-	const FLinearColor TrackBg(0.09f, 0.14f, 0.22f, 0.92f);
 
 	DrawRect(Bg, PanelX, PanelY, PanelW, PanelH);
 	DrawBoxOutline(PanelX, PanelY, PanelW, PanelH, Border, 1.4f * S);
@@ -615,32 +794,54 @@ void ASpaceArenaHud::DrawChaseGauges(
 	const float BarH = 14.0f * S;
 
 	// SHLD
-	DrawProgressBar(PanelX + Pad, PanelY + 12.0f * S, BarW, BarH, ShieldRatio, FLinearColor(0.18f, 0.80f, 1.0f), TrackBg, Border, S);
-	DrawText(FString::Printf(TEXT("SHLD  %.0f%%"), ShieldRatio * 100.0f), FLinearColor::White, PanelX + Pad + 6.0f * S, PanelY + 11.0f * S, Font, 0.86f * S);
+	DrawProgressBar(PanelX + Pad, PanelY + 12.0f * S, BarW, BarH, ShieldRatio, FLinearColor(0.18f, 0.80f, 1.0f), GaugeBackingColor, Border, S);
+	DrawGaugeText(FString::Printf(TEXT("SHLD  %.0f%%"), ShieldRatio * 100.0f), FLinearColor::White, PanelX + Pad + 6.0f * S, PanelY + 11.0f * S, 0.86f * S);
 
 	// HULL
 	const FLinearColor HullCol = HullRatio > 0.5f
 		? FLinearColor(0.22f, 0.90f, 0.52f)
 		: (HullRatio > 0.25f ? FLinearColor(0.98f, 0.72f, 0.16f) : FLinearColor(0.98f, 0.24f, 0.22f));
-	DrawProgressBar(PanelX + Pad, PanelY + 34.0f * S, BarW, BarH, HullRatio, HullCol, TrackBg, Border, S);
-	DrawText(FString::Printf(TEXT("HULL  %.0f%%"), HullRatio * 100.0f), FLinearColor::White, PanelX + Pad + 6.0f * S, PanelY + 33.0f * S, Font, 0.86f * S);
+	DrawProgressBar(PanelX + Pad, PanelY + 34.0f * S, BarW, BarH, HullRatio, HullCol, GaugeBackingColor, Border, S);
+	DrawGaugeText(FString::Printf(TEXT("HULL  %.0f%%"), HullRatio * 100.0f), FLinearColor::White, PanelX + Pad + 6.0f * S, PanelY + 33.0f * S, 0.86f * S);
 
 	// THROTTLE + SPEED
 	const float SpeedMs = Pawn->GetLocalVelocityCm().Size() * 0.01f;
-	const FLinearColor ThrCol = Pawn->IsBoosting() ? FLinearColor(1.0f, 0.35f, 0.78f) : FLinearColor(0.24f, 0.92f, 1.0f);
-	DrawProgressBar(PanelX + Pad, PanelY + 56.0f * S, BarW, BarH, FMath::Abs(Pawn->GetEffectiveThrottle()), ThrCol, TrackBg, Border, S);
-	DrawText(
-		FString::Printf(TEXT("THR %.0f%%  |  %.0f m/s%s"), Pawn->GetEffectiveThrottle() * 100.0f, SpeedMs, Pawn->IsBoosting() ? TEXT(" [BOOST]") : TEXT("")),
-		FLinearColor::White, PanelX + Pad + 6.0f * S, PanelY + 55.0f * S, Font, 0.84f * S
+	const bool bMatchingSpeed = Pawn->IsMatchingTargetSpeed();
+	const int64 LockedId = Pawn->GetLockedTargetId();
+	const float TargetSpdMps = Pawn->GetTargetSpeedMps();
+	const FLinearColor ThrCol = Pawn->IsBoosting()
+		? FLinearColor(1.0f, 0.35f, 0.78f)
+		: (bMatchingSpeed ? FLinearColor(0.20f, 0.95f, 0.68f, 0.96f) : FLinearColor(0.24f, 0.92f, 1.0f));
+	DrawProgressBar(PanelX + Pad, PanelY + 56.0f * S, BarW, BarH, FMath::Abs(Pawn->GetEffectiveThrottle()), ThrCol, GaugeBackingColor, Border, S);
+	DrawGaugeText(
+		FString::Printf(
+			TEXT("THR %.0f%% | %.0f m/s%s%s"),
+			Pawn->GetEffectiveThrottle() * 100.0f,
+			SpeedMs,
+			Pawn->IsBoosting() ? TEXT(" [BOOST]") : TEXT(""),
+			bMatchingSpeed ? TEXT(" [MATCH]") : TEXT("")
+		),
+		FLinearColor::White, PanelX + Pad + 6.0f * S, PanelY + 55.0f * S, 0.80f * S
 	);
 
-	// WEAPON HEAT
-	const FLinearColor HeatCol = Pawn->IsWeaponOverheated() ? FLinearColor(1.0f, 0.18f, 0.18f) : FLinearColor(0.24f, 0.96f, 0.70f);
-	DrawProgressBar(PanelX + Pad, PanelY + 78.0f * S, BarW, BarH, Pawn->GetWeaponHeat(), HeatCol, TrackBg, Border, S);
-	DrawText(
-		Pawn->IsWeaponOverheated() ? TEXT("OVERHEAT") : FString::Printf(TEXT("HEAT  %.0f%%"), Pawn->GetWeaponHeat() * 100.0f),
-		FLinearColor::White, PanelX + Pad + 6.0f * S, PanelY + 77.0f * S, Font, 0.84f * S
-	);
+	// SPEED MATCH [M] / TARGET [T]
+	float MatchFill = 0.0f;
+	FLinearColor MatchCol(0.56f, 0.68f, 0.78f, 0.86f);
+	FString MatchText = TEXT("TARGET [T]  NONE - PRESS [T]");
+	if (bMatchingSpeed)
+	{
+		MatchFill = 1.0f;
+		MatchCol = FLinearColor(0.20f, 0.95f, 0.68f, 0.96f);
+		MatchText = FString::Printf(TEXT("MATCH [M] ON (%.0f m/s) [W/S]"), FMath::Max(0.0f, TargetSpdMps));
+	}
+	else if (LockedId >= 0)
+	{
+		MatchFill = 0.55f;
+		MatchCol = FLinearColor(1.0f, 0.84f, 0.22f, 0.95f);
+		MatchText = FString::Printf(TEXT("TGT [T] %s (%.0f m/s) [M] MATCH"), *Pawn->GetRemoteShipDisplayName(LockedId), FMath::Max(0.0f, TargetSpdMps));
+	}
+	DrawProgressBar(PanelX + Pad, PanelY + 78.0f * S, BarW, BarH, MatchFill, MatchCol, GaugeBackingColor, Border, S);
+	DrawGaugeText(MatchText, FLinearColor::White, PanelX + Pad + 6.0f * S, PanelY + 77.0f * S, 0.78f * S);
 
 	// 4 MISSILE RACK TUBES
 	const int32 Ammo = Pawn->GetMissileAmmo();
@@ -652,17 +853,24 @@ void ASpaceArenaHud::DrawChaseGauges(
 		const float Tx = PanelX + Pad + static_cast<float>(i) * (TubeW + Gap);
 		const bool bReady = (i < Ammo);
 		const float Ratio = bReady ? 1.0f : ((i == Ammo) ? Pawn->GetMissileRegenProgress() : 0.0f);
-		DrawProgressBar(Tx, PanelY + 102.0f * S, TubeW, 12.0f * S, Ratio, bReady ? FLinearColor(1.0f, 0.62f, 0.16f) : FLinearColor(0.55f, 0.34f, 0.12f), TrackBg, Border, S);
+		DrawProgressBar(Tx, PanelY + 102.0f * S, TubeW, 12.0f * S, Ratio, bReady ? FLinearColor(1.0f, 0.62f, 0.16f) : FLinearColor(0.55f, 0.34f, 0.12f), GaugeBackingColor, Border, S);
 	}
 
 	// Bottom controls strip
-	const FString Hint = TEXT("Mouse VJoy | W/S/Wheel Throttle | X Stop | Shift Boost | Q/E Roll | LMB Laser | RMB/G Missile | T/Tab Target | V Cockpit | F3 Net | Esc Menu");
-	const float HintW = 940.0f * S;
+	const bool bInvertY = Pawn->IsMouseYInverted();
+	const FString Hint = bInvertY
+		? TEXT("W/S Throttle | A/D Roll | T Target | M Match Speed | Shift Boost | LMB Lasers | RMB Missile | [I] Invert Y: ON | V View | Esc Menu")
+		: TEXT("W/S Throttle | A/D Roll | T Target | M Match Speed | Shift Boost | LMB Lasers | RMB Missile | [I] Invert Y | V View | Esc Menu");
+	const float HintW = FMath::Min(980.0f * S, Canvas->SizeX - 40.0f * S);
 	const float HintH = 22.0f * S;
 	const float HintX = (Canvas->SizeX - HintW) * 0.5f;
 	const float HintY = Canvas->SizeY - HintH - 10.0f * S;
-	DrawRect(FLinearColor(0.02f, 0.04f, 0.09f, 0.70f), HintX, HintY, HintW, HintH);
-	DrawText(Hint, FLinearColor(0.72f, 0.82f, 0.92f), HintX + 14.0f * S, HintY + 4.0f * S, Font, 0.86f * S);
+	DrawRect(FLinearColor(0.02f, 0.04f, 0.09f, 0.78f), HintX, HintY, HintW, HintH);
+	DrawGaugeText(
+		Hint,
+		bInvertY ? FLinearColor(1.0f, 0.88f, 0.55f) : FLinearColor(0.78f, 0.88f, 0.96f),
+		HintX + 16.0f * S, HintY + 4.0f * S, 0.86f * S
+	);
 }
 
 void ASpaceArenaHud::DrawTopBar(
@@ -672,7 +880,8 @@ void ASpaceArenaHud::DrawTopBar(
 	float S
 )
 {
-	const float BarW = 680.0f * S;
+	const bool bInvertY = Pawn->IsMouseYInverted();
+	const float BarW = (bInvertY ? 780.0f : 680.0f) * S;
 	const float BarH = 30.0f * S;
 	const float BarX = (Canvas->SizeX - BarW) * 0.5f;
 	const float BarY = 14.0f * S;
@@ -687,12 +896,13 @@ void ASpaceArenaHud::DrawTopBar(
 
 	const int32 OnlineShips = Client->GetEntities().Num();
 	const FString Info = FString::Printf(
-		TEXT("K/D %d-%d  |  SHIPS %d  |  BOTS %d  |  [V] %s  |  [F3] NET  |  [ESC] MENU"),
+		TEXT("K/D %d-%d  |  SHIPS %d  |  BOTS %d  |  [V] %s%s  |  [F3] NET  |  [ESC] MENU"),
 		Pawn->GetKills(),
 		Pawn->GetDeaths(),
 		OnlineShips,
 		Client->GetBotCount(),
-		Pawn->IsCockpitView() ? TEXT("COCKPIT") : TEXT("CHASE")
+		Pawn->IsCockpitView() ? TEXT("COCKPIT") : TEXT("CHASE"),
+		bInvertY ? TEXT("  |  [I] INV-Y") : TEXT("")
 	);
 	DrawText(Info, FLinearColor(0.88f, 0.96f, 1.0f), BarX + 28.0f * S, BarY + 7.0f * S, Font, 0.98f * S);
 }
@@ -768,15 +978,19 @@ void ASpaceArenaHud::DrawGravidar(
 	const int64 LockedId = Pawn->GetLockedTargetId();
 	for (const FPopgunEntity& Entity : Client->GetEntities())
 	{
-		if (Entity.bIsOwn || !Entity.bAlive)
+		if (Entity.bIsOwn)
 		{
 			continue;
 		}
-		const bool bFriendly = Pawn->IsRemoteShipFriendly(Entity.Id);
-		const FLinearColor Col = bFriendly
+		FDisplayedRemoteShip Disp;
+		if (!Pawn->TryGetDisplayedRemoteShip(Entity.Id, Disp) || !Disp.bAlive)
+		{
+			continue;
+		}
+		const FLinearColor Col = Disp.bIsFriendly
 			? FLinearColor(0.22f, 1.0f, 0.56f, 0.95f)
 			: FLinearColor(1.0f, 0.24f, 0.24f, 0.98f);
-		PlotBlip(Entity.PositionCm, Col, 5.0f * S, Entity.Id == LockedId);
+		PlotBlip(Disp.PositionCm, Col, 5.0f * S, Entity.Id == LockedId);
 	}
 
 	DrawText(TEXT("GRAVIDAR 600M"), FLinearColor(0.45f, 0.86f, 0.98f, 0.80f), CenterX - 44.0f * S, CenterY + Ry + 4.0f * S, Font, 0.78f * S);
@@ -859,8 +1073,8 @@ void ASpaceArenaHud::DrawTelemetry(
 		TrackTitle = Audio->GetTrackTitle(Audio->GetCurrentTrackIndex());
 	}
 
-	const float PanelW = 300.0f * S;
-	const float PanelH = 216.0f * S;
+	const float PanelW = 360.0f * S;
+	const float PanelH = 236.0f * S;
 	const float PanelX = 24.0f * S;
 	const float PanelY = 72.0f * S;
 
@@ -882,5 +1096,18 @@ void ASpaceArenaHud::DrawTelemetry(
 	DrawText(FString::Printf(TEXT("Pos (m): %.1f, %.1f, %.1f"), PosM.X, PosM.Y, PosM.Z), LabelColor, X, Y, Font, Ts); Y += LineH;
 	DrawText(FString::Printf(TEXT("Speed: %.1f m/s"), SpeedMs), LabelColor, X, Y, Font, Ts); Y += LineH;
 	DrawText(FString::Printf(TEXT("Ship: %s"), *Archetype.DisplayName), LabelColor, X, Y, Font, Ts); Y += LineH;
-	DrawText(FString::Printf(TEXT("Audio: %s"), *TrackTitle), FLinearColor(0.56f, 0.88f, 1.0f), X, Y, Font, Ts);
+	DrawText(FString::Printf(TEXT("Audio: %s"), *TrackTitle), FLinearColor(0.56f, 0.88f, 1.0f), X, Y, Font, Ts); Y += LineH;
+	const FVector2D LastMouse = Pawn->GetLastConsumedMouseDelta();
+	DrawText(
+		FString::Printf(
+			TEXT("Mouse: cap=%d ev=%llu last=(%.3f, %.3f) sens=%.2f invY=%d"),
+			Pawn->IsMouseCaptured() ? 1 : 0,
+			static_cast<unsigned long long>(Pawn->GetMacMouseEventCount()),
+			LastMouse.X,
+			LastMouse.Y,
+			Pawn->GetMouseSensitivity(),
+			Pawn->IsMouseYInverted() ? 1 : 0
+		),
+		LabelColor, X, Y, Font, Ts
+	);
 }

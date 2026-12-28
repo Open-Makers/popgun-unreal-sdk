@@ -7,28 +7,6 @@
 #include "Materials/MaterialInterface.h"
 #include "Misc/PackageName.h"
 #include "UObject/ConstructorHelpers.h"
-#include "UObject/StrongObjectPtr.h"
-
-namespace
-{
-	TMap<FString, TStrongObjectPtr<UStaticMesh>>& GetStaticMeshCache()
-	{
-		static TMap<FString, TStrongObjectPtr<UStaticMesh>> Cache;
-		return Cache;
-	}
-
-	TMap<FString, TStrongObjectPtr<UMaterialInterface>>& GetMaterialCache()
-	{
-		static TMap<FString, TStrongObjectPtr<UMaterialInterface>> Cache;
-		return Cache;
-	}
-
-	TSet<FString>& GetMissingPackageCache()
-	{
-		static TSet<FString> Missing;
-		return Missing;
-	}
-}
 
 USpaceArenaVisualAssets::USpaceArenaVisualAssets()
 {
@@ -67,6 +45,14 @@ USpaceArenaVisualAssets::USpaceArenaVisualAssets()
 	{
 		BasicMaterial = MaterialFinder.Object;
 	}
+}
+
+void USpaceArenaVisualAssets::BeginDestroy()
+{
+	MeshCache.Empty();
+	MaterialCache.Empty();
+	MissingPackages.Empty();
+	Super::BeginDestroy();
 }
 
 FVector USpaceArenaVisualAssets::ServerPosToUe(double Sx, double Sy, double Sz)
@@ -224,34 +210,43 @@ UStaticMesh* USpaceArenaVisualAssets::LoadStaticMeshLazy(
 	UStaticMesh* Fallback
 )
 {
-	TMap<FString, TStrongObjectPtr<UStaticMesh>>& Cache = GetStaticMeshCache();
-	if (const TStrongObjectPtr<UStaticMesh>* Found = Cache.Find(ObjectPath))
+	if (IsEngineExitRequested() || !UObjectInitialized())
 	{
-		if (Found->IsValid())
+		return nullptr;
+	}
+
+	USpaceArenaVisualAssets* Assets = GetMutableDefault<USpaceArenaVisualAssets>();
+	if (!Assets)
+	{
+		return Fallback;
+	}
+
+	if (const TObjectPtr<UStaticMesh>* Found = Assets->MeshCache.Find(ObjectPath))
+	{
+		if (IsValid(Found->Get()))
 		{
 			return Found->Get();
 		}
 	}
 
-	TSet<FString>& Missing = GetMissingPackageCache();
-	if (Missing.Contains(PackagePath))
+	if (Assets->MissingPackages.Contains(PackagePath))
 	{
 		return Fallback;
 	}
 
 	if (!FPackageName::DoesPackageExist(PackagePath))
 	{
-		Missing.Add(PackagePath);
+		Assets->MissingPackages.Add(PackagePath);
 		return Fallback;
 	}
 
 	if (UStaticMesh* Loaded = LoadObject<UStaticMesh>(nullptr, *ObjectPath))
 	{
-		Cache.Add(ObjectPath, TStrongObjectPtr<UStaticMesh>(Loaded));
+		Assets->MeshCache.Add(ObjectPath, Loaded);
 		return Loaded;
 	}
 
-	Missing.Add(PackagePath);
+	Assets->MissingPackages.Add(PackagePath);
 	return Fallback;
 }
 
@@ -260,31 +255,39 @@ UMaterialInterface* USpaceArenaVisualAssets::LoadMaterialLazy(
 	const FString& ObjectPath
 )
 {
-	TMap<FString, TStrongObjectPtr<UMaterialInterface>>& Cache = GetMaterialCache();
-	if (const TStrongObjectPtr<UMaterialInterface>* Found = Cache.Find(ObjectPath))
+	if (IsEngineExitRequested() || !UObjectInitialized())
 	{
-		if (Found->IsValid())
+		return nullptr;
+	}
+
+	USpaceArenaVisualAssets* Assets = GetMutableDefault<USpaceArenaVisualAssets>();
+	if (!Assets)
+	{
+		return nullptr;
+	}
+
+	if (const TObjectPtr<UMaterialInterface>* Found = Assets->MaterialCache.Find(ObjectPath))
+	{
+		if (IsValid(Found->Get()))
 		{
 			return Found->Get();
 		}
 	}
 
-	TSet<FString>& Missing = GetMissingPackageCache();
-	if (!Missing.Contains(PackagePath))
+	if (!Assets->MissingPackages.Contains(PackagePath))
 	{
 		if (FPackageName::DoesPackageExist(PackagePath))
 		{
 			if (UMaterialInterface* Loaded = LoadObject<UMaterialInterface>(nullptr, *ObjectPath))
 			{
-				Cache.Add(ObjectPath, TStrongObjectPtr<UMaterialInterface>(Loaded));
+				Assets->MaterialCache.Add(ObjectPath, Loaded);
 				return Loaded;
 			}
 		}
-		Missing.Add(PackagePath);
+		Assets->MissingPackages.Add(PackagePath);
 	}
 
-	const USpaceArenaVisualAssets* Assets = GetDefault<USpaceArenaVisualAssets>();
-	return Assets ? Assets->BasicMaterial.Get() : nullptr;
+	return Assets->BasicMaterial.Get();
 }
 
 UStaticMesh* USpaceArenaVisualAssets::LoadShipStaticMesh(
@@ -294,6 +297,11 @@ UStaticMesh* USpaceArenaVisualAssets::LoadShipStaticMesh(
 	int64 EntityId
 )
 {
+	if (IsEngineExitRequested() || !UObjectInitialized())
+	{
+		return nullptr;
+	}
+
 	static const TCHAR* PlayerModels[4] = {
 		TEXT("vanguard_viper"),
 		TEXT("vanguard_nova"),
@@ -308,19 +316,16 @@ UStaticMesh* USpaceArenaVisualAssets::LoadShipStaticMesh(
 	};
 
 	const TCHAR* ModelName = PlayerModels[ShipId % 4];
-	if (bIsBot)
+	if (!bFriendlyBot)
 	{
-		if (bFriendlyBot)
-		{
-			ModelName = TEXT("vanguard_ally");
-		}
-		else
-		{
-			const uint32 BotIdx = (EntityId != 0)
-				? static_cast<uint32>(FMath::Abs(EntityId) % 4)
-				: static_cast<uint32>(ShipId % 4);
-			ModelName = SyndicateModels[BotIdx];
-		}
+		const uint32 EnemyIdx = (EntityId != 0)
+			? static_cast<uint32>(FMath::Abs(EntityId) % 4)
+			: static_cast<uint32>(ShipId % 4);
+		ModelName = SyndicateModels[EnemyIdx];
+	}
+	else if (bIsBot)
+	{
+		ModelName = TEXT("vanguard_ally");
 	}
 
 	const FString PackagePath = FString::Printf(TEXT("/Game/Models/Ships/SM_%s"), ModelName);
@@ -331,6 +336,11 @@ UStaticMesh* USpaceArenaVisualAssets::LoadShipStaticMesh(
 
 UStaticMesh* USpaceArenaVisualAssets::LoadArenaStaticMesh(const FString& AssetBaseName)
 {
+	if (IsEngineExitRequested() || !UObjectInitialized())
+	{
+		return nullptr;
+	}
+
 	const FString PackagePath = FString::Printf(TEXT("/Game/Models/Arena/SM_%s"), *AssetBaseName);
 	const FString ObjectPath = FString::Printf(TEXT("%s.SM_%s"), *PackagePath, *AssetBaseName);
 	const USpaceArenaVisualAssets* Assets = GetDefault<USpaceArenaVisualAssets>();

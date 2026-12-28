@@ -4,6 +4,7 @@
 #include "GameFramework/HUD.h"
 #include "SpaceArenaHud.generated.h"
 
+class APlayerController;
 class ASpaceArenaPawn;
 class UFont;
 class UPopgunClientComponent;
@@ -20,7 +21,7 @@ private:
 	void DrawScreenVignettes(const ASpaceArenaPawn* Pawn, float S);
 	void DrawTargetBracketsAndLeadPip(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float S);
 	void DrawCockpitOverlay(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float S);
-	void DrawVJoyAndPitchLadder(const ASpaceArenaPawn* Pawn, UFont* Font, float S);
+	void DrawCenterReticle(const ASpaceArenaPawn* Pawn, APlayerController* PC, const UPopgunClientComponent* Client);
 	void DrawChaseGauges(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float S);
 	void DrawTopBar(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float S);
 	void DrawGravidar(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float CenterX, float CenterY, float S);

@@ -12,6 +12,29 @@ class UPopgunClientComponent;
 class USceneComponent;
 class USpringArmComponent;
 class UStaticMeshComponent;
+#if PLATFORM_MAC
+class FSpaceArenaMacMouse;
+#endif
+
+struct FDisplayedRemoteShip
+{
+	int64 EntityId = 0;
+	FVector PositionCm = FVector::ZeroVector;
+	FVector VelocityCm = FVector::ZeroVector;
+	float Shield = 100.0f;
+	float Hp = 100.0f;
+	bool bAlive = true;
+	bool bIsBot = false;
+	bool bIsFriendly = false;
+	uint8 ShipId = 0;
+};
+
+struct FSpaceArenaRadarContact
+{
+	FVector WorldLocation = FVector::ZeroVector;
+	bool bIsFriendly = false;
+	bool bIsLocked = false;
+};
 
 UCLASS()
 class SPACEARENA_API ASpaceArenaPawn : public APawn
@@ -20,12 +43,16 @@ class SPACEARENA_API ASpaceArenaPawn : public APawn
 
 public:
 	ASpaceArenaPawn();
+	ASpaceArenaPawn(FVTableHelper& Helper);
+	virtual ~ASpaceArenaPawn() override;
 
 	UPopgunClientComponent* GetPopgunClient() const { return PopgunClient; }
 	const FString& GetServerAddress() const { return ConfiguredServerAddress; }
 	const FString& GetPilotName() const { return PilotName; }
 	bool IsTelemetryVisible() const { return bShowTelemetry; }
 	bool IsMouseCaptured() const { return bMouseCaptured; }
+	uint64 GetMacMouseEventCount() const;
+	FVector2D GetLastConsumedMouseDelta() const { return LastConsumedMouseDelta; }
 	bool IsCockpitCamera() const { return bCockpitView; }
 	bool IsCockpitView() const { return bCockpitView; }
 	bool IsMenuVisible() const { return bMenuVisible; }
@@ -34,21 +61,41 @@ public:
 	int32 GetBotDifficulty() const { return BotDifficultyIndex; }
 	int32 GetShipClass() const { return ShipClassIndex; }
 
-	// Flight & VJoy state for HUD
-	FVector2D GetVirtualJoy() const { return VirtualJoy; }
+	// Flight & aim state for HUD
+	static constexpr float BaseMaxTurnDeg = 135.0f;
+	static constexpr float GimbalConeDeg = 24.0f;
+	static constexpr float MinMouseSensitivity = 0.20f;
+	static constexpr float MaxMouseSensitivity = 3.00f;
+	static FVector SafeUnitDir(const FVector& V, const FVector& Fallback = FVector::ForwardVector);
+
+	float GetMouseSensitivity() const { return MouseSensitivity; }
+	void SetMouseSensitivity(float InSensitivity, bool bSave = true);
+	bool IsMouseYInverted() const { return bInvertMouseY; }
+	void SetInvertMouseY(bool bInvert, bool bSave = true);
+	bool IsMouseXInverted() const { return bInvertMouseX; }
+	void SetInvertMouseX(bool bInvert, bool bSave = true);
+
+	void GetViewAimRay(FVector& OutOrigin, FVector& OutDir) const;
+	FVector GetAimDirWorld() const;
+	FVector GetGimbalAimDirWorld() const;
+	FVector GetMuzzleOriginWorld() const;
+	FVector ComputeTargetLeadPosition(const FVector& TargetPosCm, const FVector& TargetVelCm) const;
+	FVector GetAimConvergenceWorld(float* OutAimRangeCm = nullptr, bool* bOutSnappedToLead = nullptr, int64* OutSnappedTargetId = nullptr) const;
+	void GatherRadarContacts(TArray<FSpaceArenaRadarContact>& OutContacts) const;
 	float GetCruiseThrottle() const { return CruiseThrottle; }
 	float GetEffectiveThrottle() const { return EffectiveThrottle; }
 	float GetThrottleRatio() const { return EffectiveThrottle; }
 	bool IsBoosting() const { return bBoosting; }
+	bool IsMatchingTargetSpeed() const { return bMatchTargetSpeed; }
+	float GetTargetSpeedMps() const;
+	void ToggleMatchTargetSpeed();
 	const FQuat& GetShipQuat() const { return ShipQuat; }
-	float GetVisualRollDeg() const { return VisualBankDeg; }
 	FVector GetLocalVelocityCm() const { return LocalVelocityCm; }
 	FVector2D GetCockpitSwayPx() const { return CockpitSwayPx; }
+	FVector2D GetVirtualSteerStick() const;
 	bool IsOutOfBounds() const { return bOutOfBounds; }
 
 	// Combat, weapons, damage & missile state for HUD
-	float GetWeaponHeat() const { return WeaponHeat; }
-	bool IsWeaponOverheated() const { return bWeaponOverheated; }
 	float GetWeaponFlashAlpha() const { return WeaponFlashAlpha; }
 	float GetHitmarkerAlpha() const { return HitmarkerAlpha; }
 	float GetDamageFlashAlpha() const { return DamageFlashAlpha; }
@@ -64,10 +111,15 @@ public:
 	int32 GetMaxMissiles() const { return MaxMissiles; }
 	float GetMissileRegenProgress() const { return MissileRegenProgress; }
 	float GetMissileLockProgress() const { return MissileLockProgress; }
-	bool IsMissileLocked() const { return MissileLockProgress >= 1.0f && LockedTargetId != 0; }
+	bool IsMissileLocked() const { return MissileLockProgress >= 1.0f && LockedTargetId >= 0; }
 	int64 GetLockedTargetId() const { return LockedTargetId; }
 	float GetMissileWarningTimer() const { return MissileWarningTimer; }
 	const FString& GetMissileWarningText() const { return MissileWarningText; }
+
+	bool TryGetDisplayedRemoteShip(int64 EntityId, FDisplayedRemoteShip& OutShip) const;
+	float GetDisplayedPlayerShield() const;
+	float GetDisplayedPlayerHp() const;
+	float GetEffectiveLaserSpeedCm() const;
 
 	bool TryGetRemoteShipVelocity(int64 EntityId, FVector& OutVelCm) const;
 	bool IsRemoteShipFriendly(int64 EntityId) const;
@@ -85,24 +137,43 @@ public:
 
 protected:
 	virtual void BeginPlay() override;
+	virtual void PawnClientRestart() override;
 	virtual void Tick(float DeltaSeconds) override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
 private:
+	struct FPredictionSample
+	{
+		double TimeSec = 0.0;
+		FVector PosCm = FVector::ZeroVector;
+	};
+
 	struct FRemoteShipState
 	{
 		TWeakObjectPtr<AActor> Actor;
 		TArray<TWeakObjectPtr<UStaticMeshComponent>> ThrusterPlumes;
 		TArray<TWeakObjectPtr<UMaterialInstanceDynamic>> ThrusterMats;
-		FVector LastTargetPos = FVector::ZeroVector;
-		FVector SmoothedVelocity = FVector::ZeroVector;
+		TArray<FVector> ExhaustBaseOffsets;
+		FVector CurrSnapPosCm = FVector::ZeroVector;
+		FVector SnapVelocityCm = FVector::ZeroVector;
 		FQuat SmoothedQuat = FQuat::Identity;
+		float TimeSinceSnap = 0.0f;
+		float VisualBankDeg = 0.0f;
+		uint32 LastUpdatedTick = 0;
+		bool bHasSnap = false;
 		float NextBotFireTime = 0.0f;
-		float LastHp = -1.0f;
-		bool bWasAlive = true;
+		float ClientShield = 100.0f;
+		float ClientHp = 100.0f;
+		float PendingClientDmg = 0.0f;
+		float ShieldRegenTimer = 0.0f;
+		float DeadTimer = 0.0f;
+		float LastSrvShield = 100.0f;
+		float LastSrvHp = 100.0f;
+		bool bClientAlive = true;
 		bool bIsBot = false;
 		bool bIsFriendly = false;
 		bool bHitByPlayer = false;
+		bool bKillCountedThisLife = false;
 		uint8 ShipId = 0;
 	};
 
@@ -113,6 +184,7 @@ private:
 		FVector VelocityCm = FVector::ZeroVector;
 		FLinearColor Color = FLinearColor(0.20f, 0.95f, 1.0f);
 		int64 OwnerEntityId = 0;
+		float Damage = 18.0f;
 		bool bFromPlayer = false;
 		float RemainingTime = 0.0f;
 	};
@@ -124,7 +196,6 @@ private:
 		FVector VelocityCm = FVector::ZeroVector;
 		int64 TargetEntityId = 0;
 		float RemainingTime = 0.0f;
-		float TrailAccum = 0.0f;
 	};
 
 	struct FSparkParticleState
@@ -151,28 +222,45 @@ private:
 	void MountMenuWidget();
 	void UnmountMenuWidget();
 	void ApplyMouseCapture(bool bCapture);
+	void ResetSteeringAndCameraState(bool bSnapChaseCam = true);
 	void ApplyCameraMode(float DeltaSeconds);
 	void ApplyBotSettings();
 	void RebuildOwnShipVisual();
 	void UpdateLocalThrusterPlumes();
 	void CycleBotCount();
-	void CycleTarget(bool bNearestUnderReticle);
+	void CycleTarget(bool bNearestUnderReticle, bool bPlayAudio = true);
+	void RecordPredictionSample(double TimeSec, const FVector& PosCm);
+	FVector SamplePredictionHistory(double TargetTimeSec) const;
+	void ClearAndSeedPredictionHistory(double TimeSec, const FVector& PosCm);
+	void ShiftPredictionHistory(const FVector& DeltaCm);
+	void EnsureCombatMaterials();
 	void FirePlayerLaserVolley();
 	void SpawnLaserBolt(
 		const FVector& OriginCm,
 		const FVector& VelocityCm,
 		int64 OwnerEntityId,
 		const FLinearColor& Color,
-		bool bFromPlayer
+		bool bFromPlayer,
+		float Damage = 18.0f
 	);
 	void UpdateLaserBolts(float DeltaSeconds);
 	void StepBotVisualFire(float DeltaSeconds);
+	void DamageRemoteShip(
+		int64 EntityId,
+		FRemoteShipState& State,
+		float Damage,
+		const FVector& HitPosCm,
+		bool bByPlayer,
+		bool bIsServerReconcile = false
+	);
+	void DamageLocalPlayer(float Damage, const FVector& HitPosCm, bool bIsServerReconcile = false);
+	void TriggerLocalDeath(const FVector& ExplosionPosCm);
+	void ResetMissileLock(int64 NewTargetId = -1);
 	void UpdateMissileLockAndRack(float DeltaSeconds);
 	void TryFireHomingMissile();
 	void UpdateHomingMissiles(float DeltaSeconds);
 	void SpawnHitSparks(const FVector& LocationCm, const FLinearColor& Color, int32 Count = 8);
 	void SpawnExplosionVfx(const FVector& LocationCm, const FLinearColor& CoreColor);
-	void SpawnTrailPuff(const FVector& LocationCm, const FLinearColor& Color, float Scale, float Lifetime);
 	void UpdateTransientVfx(float DeltaSeconds);
 	void ReconcileEntities(float DeltaSeconds);
 	AActor* SpawnRemoteShipActor(
@@ -181,7 +269,8 @@ private:
 		bool bIsFriendly,
 		const FVector& SpawnLocation,
 		TArray<TWeakObjectPtr<UStaticMeshComponent>>& OutPlumes,
-		TArray<TWeakObjectPtr<UMaterialInstanceDynamic>>& OutPlumeMats
+		TArray<TWeakObjectPtr<UMaterialInstanceDynamic>>& OutPlumeMats,
+		TArray<FVector>& OutExhaustBaseOffsets
 	);
 
 	UPROPERTY(VisibleAnywhere)
@@ -202,8 +291,27 @@ private:
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<UStaticMeshComponent>> HullMeshes;
 
+	UPROPERTY(Transient)
+	TObjectPtr<UMaterialInstanceDynamic> PlayerBoltMat;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UMaterialInstanceDynamic> OverdriveBoltMat;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UMaterialInstanceDynamic> EnemyBoltMat;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UMaterialInstanceDynamic> MissileBodyMat;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UMaterialInstanceDynamic> ShieldSparkMat;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UMaterialInstanceDynamic> HullSparkMat;
+
 	TArray<TWeakObjectPtr<UStaticMeshComponent>> LocalThrusterPlumes;
 	TArray<TWeakObjectPtr<UMaterialInstanceDynamic>> LocalThrusterMats;
+	TArray<FVector> LocalThrusterBaseOffsets;
 
 	TSharedPtr<SWidget> MenuWidget;
 	TMap<int64, FRemoteShipState> RemoteShips;
@@ -212,24 +320,40 @@ private:
 	TArray<FSparkParticleState> ActiveSparks;
 	TArray<FShockwaveState> ActiveShockwaves;
 
-	// Flight kinematics
+	static constexpr int32 PredictionHistoryCapacity = 64;
+	static constexpr int32 MaxActiveBolts = 64;
+	static constexpr int32 MaxActiveSparks = 48;
+	static constexpr int32 MaxActiveShockwaves = 8;
+
+	// Flight kinematics & RTT-aware prediction
 	FQuat ShipQuat = FQuat::Identity;
-	FVector2D VirtualJoy = FVector2D::ZeroVector;
+	FQuat ChaseCamQuat = FQuat::Identity;
+	FVector2D VirtualSteerStick = FVector2D::ZeroVector;
+	mutable bool bAimMagnetLatched = false;
+	mutable int64 AimMagnetTargetId = 0;
 	FVector2D CockpitSwayPx = FVector2D::ZeroVector;
-	FVector LastLocalPosCm = FVector::ZeroVector;
+	FVector SimPositionCm = FVector::ZeroVector;
+	FVector VisualCorrectionOffsetCm = FVector::ZeroVector;
 	FVector LocalVelocityCm = FVector::ZeroVector;
+	FPredictionSample PredictionHistory[PredictionHistoryCapacity];
+	int32 PredictionHistoryHead = 0;
+	int32 PredictionHistoryCount = 0;
+	uint32 LastLocalReconciledSnapTick = 0;
+	float SmoothedPitchRateDeg = 0.0f;
+	float SmoothedYawRateDeg = 0.0f;
+	float SmoothedRollRateDeg = 0.0f;
 	float CruiseThrottle = 0.0f;
 	float EffectiveThrottle = 0.0f;
 	float VisualBankDeg = 0.0f;
+	float PlayerVisualRollDeg = 0.0f;
 	float CameraShake = 0.0f;
 	float MenuOrbitAngleDeg = 0.0f;
 	bool bBoosting = false;
+	bool bMatchTargetSpeed = false;
 	bool bOutOfBounds = false;
 
 	// Weapons & combat
 	float LaserFireCooldown = 0.0f;
-	float WeaponHeat = 0.0f;
-	bool bWeaponOverheated = false;
 	float WeaponFlashAlpha = 0.0f;
 	float HitmarkerAlpha = 0.0f;
 	float DamageFlashAlpha = 0.0f;
@@ -239,6 +363,13 @@ private:
 	float RespawnTimer = 0.0f;
 	float LastLocalHp = -1.0f;
 	float LastLocalShield = -1.0f;
+	float ClientPlayerShield = 100.0f;
+	float ClientPlayerHp = 100.0f;
+	float PlayerShieldRegenTimer = 0.0f;
+	float PlayerHitIframeTimer = 0.0f;
+	float PlayerSpawnInvulnTimer = 1.8f;
+	float PendingLocalDamage = 0.0f;
+	int32 BotDifficultyCached = 1;
 	int64 LocalEntityId = 0;
 	int32 LocalTeam = 0;
 	int32 Kills = 0;
@@ -252,7 +383,7 @@ private:
 	float MissileRegenTimer = 0.0f;
 	float MissileRegenProgress = 0.0f;
 	float MissileCooldown = 0.0f;
-	int64 LockedTargetId = 0;
+	int64 LockedTargetId = -1;
 	float MissileLockProgress = 0.0f;
 	float LockBeepTimer = 0.0f;
 	bool bLockAcquiredPlayed = false;
@@ -265,15 +396,24 @@ private:
 	FString PendingScreenshotPath;
 	float PendingScreenshotTimer = -1.0f;
 	float PendingScreenshotExitTimer = -1.0f;
+	float MouseSensitivity = 1.0f;
 	int32 ShipClassIndex = 0;
 	int32 DesiredBotCount = 4;
 	int32 BotDifficultyIndex = 1;
 	int32 MouseCaptureWarmupTicks = 0;
+	bool bInvertMouseY = false;
+	bool bInvertMouseX = false;
 	bool bBotsEnabled = true;
 	bool bMouseCaptured = false;
+	bool bWasAppForeground = true;
 	bool bCockpitView = false;
 	bool bShowTelemetry = false;
 	bool bMenuVisible = true;
 	bool bHasLocalPosition = false;
 	bool bWasConnected = false;
+
+	FVector2D LastConsumedMouseDelta = FVector2D::ZeroVector;
+#if PLATFORM_MAC
+	TUniquePtr<FSpaceArenaMacMouse> MacMouse;
+#endif
 };
