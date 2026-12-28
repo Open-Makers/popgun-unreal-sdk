@@ -1,9 +1,10 @@
 use crate::bot_steering::{
     BotDifficulty, BotManeuver, DifficultyProfile, MAX_EST_SPEED, MIN_CMD_SPEED, RULE_MAX_SPEED,
     SteeringContext, TELEPORT_SPEED_FACTOR, compute_arena_pull, compute_goal_direction_and_speed,
-    compute_obstacle_avoidance, compute_separation, deterministic_aim_error, hash_u32,
-    hash_unit_f32, lateral_axis, patrol_initial_heading, step_heading_smooth, v_add, v_clamp_len,
-    v_dot, v_len, v_lerp, v_norm, v_scale, v_sub, velocity_to_thrust,
+    compute_obstacle_avoidance, compute_outer_arena_pull, compute_separation,
+    deterministic_aim_error, hash_u32, hash_unit_f32, lateral_axis, patrol_initial_heading,
+    step_heading_smooth, v_add, v_clamp_len, v_dot, v_len, v_lerp, v_norm, v_scale, v_sub,
+    velocity_to_thrust,
 };
 use crate::genre::{BTN_BOOST, BTN_FIRE, BasicInput, DecodedEntity};
 use crate::session::axis_to_i8;
@@ -206,7 +207,14 @@ impl SpaceBotAi {
             compute_goal_direction_and_speed(&steering_ctx, me_pos, target, profile);
 
         let sep = compute_separation(me, entities);
-        let bound = compute_arena_pull(me_pos, profile.arena_soft_radius);
+        let bound = if let Some(t) = target {
+            let rel = v_sub(me_pos, [t.x, t.y, t.z]);
+            let engagement_pull = compute_arena_pull(rel, profile.arena_soft_radius + 70.0);
+            let outer_arena_pull = compute_outer_arena_pull(me_pos, 2500.0);
+            v_add(v_scale(engagement_pull, 0.9), outer_arena_pull)
+        } else {
+            compute_arena_pull(me_pos, profile.arena_soft_radius)
+        };
         let obs_push = compute_obstacle_avoidance(&self.obstacles, me_pos);
         goal_dir = v_add(goal_dir, v_scale(sep, 0.8));
         goal_dir = v_add(goal_dir, v_scale(bound, 1.8));
@@ -435,12 +443,12 @@ impl SpaceBotAi {
             let is_human = Some(e.owner) == own_player_id;
             let mut score = if is_human {
                 if primary_hunter {
-                    dist * 0.22
+                    dist * 0.05
                 } else {
                     dist * 0.65
                 }
             } else if primary_hunter && own_player_id.is_some() {
-                dist + 240.0
+                dist + 400.0
             } else {
                 dist + 45.0
             };
@@ -532,10 +540,10 @@ impl SpaceBotAi {
             && self.evade_cooldown <= 0.0
             && !in_defensive
         {
-            let dur = if self.difficulty == BotDifficulty::Easy {
-                1.8
-            } else {
-                2.1
+            let dur = match self.difficulty {
+                BotDifficulty::Easy => 2.2,
+                BotDifficulty::Normal => 2.8,
+                BotDifficulty::Hard => 2.9,
             };
             self.enter_defensive(BotManeuver::Evade, me_pos, t_pos, dur, profile);
             return false;
@@ -550,20 +558,20 @@ impl SpaceBotAi {
             let (maneuver, dur) = match self.difficulty {
                 BotDifficulty::Easy => {
                     if roll < 0.55 {
-                        (BotManeuver::ContinuousTurn, 2.4 + dur_roll * 0.5)
+                        (BotManeuver::ContinuousTurn, 2.6 + dur_roll * 0.5)
                     } else {
-                        (BotManeuver::Evade, 1.9)
+                        (BotManeuver::Evade, 2.3)
                     }
                 }
                 BotDifficulty::Normal => match seq % 3 {
-                    0 => (BotManeuver::GetAway, 2.0 + dur_roll * 0.4),
-                    1 => (BotManeuver::Evade, 2.1),
-                    _ => (BotManeuver::ContinuousTurn, 1.9),
+                    0 => (BotManeuver::GetAway, 2.6 + dur_roll * 0.4),
+                    1 => (BotManeuver::Evade, 2.9),
+                    _ => (BotManeuver::ContinuousTurn, 2.6),
                 },
                 BotDifficulty::Hard => match seq % 4 {
-                    0 | 2 => (BotManeuver::Evade, 2.1),
-                    1 => (BotManeuver::GetAway, 1.8 + dur_roll * 0.4),
-                    _ => (BotManeuver::ContinuousTurn, 1.7),
+                    0 | 2 => (BotManeuver::Evade, 3.0),
+                    1 => (BotManeuver::GetAway, 2.5 + dur_roll * 0.4),
+                    _ => (BotManeuver::ContinuousTurn, 2.6),
                 },
             };
             self.enter_defensive(maneuver, me_pos, t_pos, dur, profile);
@@ -582,24 +590,24 @@ impl SpaceBotAi {
             || evade_head_on_ram;
         if (close_merge || collision_risk || tail_ram_risk) && can_break_close {
             let dur = match self.difficulty {
-                BotDifficulty::Easy => 1.9 + dur_roll * 0.3,
-                BotDifficulty::Normal => 1.75 + dur_roll * 0.3,
-                BotDifficulty::Hard => 1.45 + dur_roll * 0.25,
+                BotDifficulty::Easy => 3.3 + dur_roll * 0.4,
+                BotDifficulty::Normal => 2.8 + dur_roll * 0.4,
+                BotDifficulty::Hard => 4.7 + dur_roll * 0.4,
             };
             self.enter_defensive(BotManeuver::GetAway, me_pos, t_pos, dur, profile);
             return false;
         }
 
-        // End GetAway early once real separation is achieved so bots turn back in and re-engage
-        // instead of flying out to the arena edge.
+        // End GetAway early only after a real committed extension so passes are legible and
+        // trackable before the bot turns back in for a counter-attack.
         if self.maneuver == BotManeuver::GetAway {
             let elapsed = self.state_duration - self.state_timer;
-            let exit_dist = match self.difficulty {
-                BotDifficulty::Easy => 170.0,
-                BotDifficulty::Normal => 165.0,
-                BotDifficulty::Hard => 175.0,
+            let (min_elapsed, exit_dist) = match self.difficulty {
+                BotDifficulty::Easy => (2.8, 280.0),
+                BotDifficulty::Normal => (2.5, 295.0),
+                BotDifficulty::Hard => (3.3, 330.0),
             };
-            if elapsed >= 0.85 && dist > exit_dist {
+            if elapsed >= min_elapsed && dist > exit_dist {
                 self.state_timer = 0.0;
             }
         }
@@ -614,9 +622,9 @@ impl SpaceBotAi {
 
         if self.stalemate_timer >= profile.stalemate_secs && !in_defensive {
             let dur = match self.difficulty {
-                BotDifficulty::Easy => 2.2,
-                BotDifficulty::Normal => 2.0,
-                BotDifficulty::Hard => 1.8,
+                BotDifficulty::Easy => 2.6,
+                BotDifficulty::Normal => 2.5,
+                BotDifficulty::Hard => 2.4,
             };
             self.enter_defensive(BotManeuver::GetAway, me_pos, t_pos, dur, profile);
             return false;
@@ -635,19 +643,24 @@ impl SpaceBotAi {
             self.cutback_dir = None;
         }
 
-        // Reserve GetBehind for flank/rear geometry — never preempt head-on Attack passes.
+        // Reserve GetBehind for true rear-hemisphere pursuit — never preempt head-on or abeam Attack passes.
         if self.difficulty != BotDifficulty::Easy
             && target_speed > 25.0
-            && dist < 210.0
-            && in_target_front < 0.20
+            && (110.0..240.0).contains(&dist)
+            && in_target_front < 0.0
         {
             self.maneuver = BotManeuver::GetBehind;
-            self.state_timer = 1.8;
-            self.state_duration = 1.8;
+            self.state_timer = 2.0;
+            self.state_duration = 2.0;
         } else {
             self.maneuver = BotManeuver::Attack;
-            self.state_timer = 1.5;
-            self.state_duration = 1.5;
+            let attack_dur = match self.difficulty {
+                BotDifficulty::Easy => 2.4,
+                BotDifficulty::Normal => 2.0,
+                BotDifficulty::Hard => 1.8,
+            };
+            self.state_timer = attack_dur;
+            self.state_duration = attack_dur;
         }
         tail_holding
     }
@@ -715,10 +728,10 @@ impl SpaceBotAi {
         0.0
     }
 
-    fn vertical_sign(&self, my_pos: [f32; 3]) -> f32 {
-        if my_pos[1] > 30.0 {
+    fn vertical_sign(&self, rel_y: f32) -> f32 {
+        if rel_y > 30.0 {
             -1.0
-        } else if my_pos[1] < -30.0 || self.alt_bias >= 0.0 {
+        } else if rel_y < -30.0 || self.alt_bias >= 0.0 {
             1.0
         } else {
             -1.0
@@ -736,9 +749,15 @@ impl SpaceBotAi {
         self.maneuver_seq = self.maneuver_seq.wrapping_add(1);
         let away = v_norm(v_sub(my_pos, target_pos));
         let side = lateral_axis(away);
-        let v_sign = self.vertical_sign(my_pos);
+        let v_sign = self.vertical_sign(my_pos[1] - target_pos[1]);
         self.alt_bias = -self.alt_bias;
-        let pull = compute_arena_pull(my_pos, profile.arena_soft_radius);
+        let pull = v_add(
+            v_scale(
+                compute_arena_pull(v_sub(my_pos, target_pos), profile.arena_soft_radius + 70.0),
+                0.7,
+            ),
+            compute_outer_arena_pull(my_pos, 2500.0),
+        );
         let orbit = self.orbit_sign;
         let make_dir = |(fwd, lat, vert): (f32, f32, f32)| {
             let raw = v_add(
@@ -754,10 +773,10 @@ impl SpaceBotAi {
                 let close_now = v_len(v_sub(my_pos, target_pos)) < profile.close_pass_dist;
                 let pick = seq % 4;
                 let w = match (self.difficulty, pick) {
-                    (BotDifficulty::Easy, 0 | 1) if !close_now => (0.72, 0.52, 0.12),
-                    (BotDifficulty::Easy, 0..=2) | (_, 1) => (0.48, 0.82, profile.close_pass_climb),
-                    (_, 0) => (0.72, 0.52, 0.12),
-                    _ => (0.50, 0.68, profile.close_pass_climb + 0.12),
+                    (BotDifficulty::Easy, 0 | 1) if !close_now => (0.88, 0.36, 0.12),
+                    (BotDifficulty::Easy, 0..=2) | (_, 1) => (0.76, 0.54, profile.close_pass_climb),
+                    (_, 0) => (0.86, 0.40, 0.14),
+                    _ => (0.78, 0.48, profile.close_pass_climb + 0.10),
                 };
                 (w, None)
             }
@@ -767,17 +786,17 @@ impl SpaceBotAi {
                 let is_feint = (self.difficulty == BotDifficulty::Normal && pick == 0)
                     || (self.difficulty == BotDifficulty::Hard && pick != 2);
                 if is_feint {
-                    ((0.55, sw, 0.32), Some((0.45, -sw * 1.15, -0.36)))
+                    ((0.68, sw, 0.24), Some((0.76, -sw * 0.85, -0.22)))
                 } else if (self.difficulty == BotDifficulty::Easy && pick != 0)
                     || (self.difficulty == BotDifficulty::Normal && pick == 1)
                     || self.difficulty == BotDifficulty::Hard
                 {
-                    ((0.58, sw * 0.78, 0.42), None)
+                    ((0.78, sw * 0.72, 0.30), None)
                 } else {
-                    ((1.0 - 0.45 * sw, sw, 0.25), None)
+                    ((0.84, sw * 0.65, 0.20), None)
                 }
             }
-            _ => ((0.35, 0.85, 0.40), None),
+            _ => ((0.68, 0.58, 0.28), None),
         };
 
         self.break_dir = make_dir(weights);

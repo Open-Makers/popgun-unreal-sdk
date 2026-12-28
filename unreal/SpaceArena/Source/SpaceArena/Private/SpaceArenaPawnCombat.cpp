@@ -2,11 +2,15 @@
 #include "Camera/CameraComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/World.h"
+#include "GameFramework/PlayerController.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "PopgunClientComponent.h"
 #include "SpaceArenaAudio.h"
 #include "SpaceArenaGameMode.h"
 #include "SpaceArenaVisuals.h"
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+#endif
 
 namespace
 {
@@ -25,15 +29,144 @@ namespace
 	constexpr float MissileSpeedCm = 42000.0f;         // 420 m/s
 	constexpr float MissileLifetimeSec = 6.0f;
 	constexpr float MissileLockTimeSec = 1.15f;
-	constexpr float MissileLockRangeCm = 65000.0f;     // 650 m acquisition range
-	constexpr float MissileSensorRangeCm = 180000.0f;  // 1800 m latched missile range
-	constexpr float MissileLockCos = 0.9510565f;       // cos(18 deg)
+	constexpr float MissileLockWindowSec = 3.0f;       // Fixed firing opportunity window once locked
+	constexpr float MissileLockMinRangeCm = 400.0f;    // > 4 m minimum lock distance
+	constexpr float MissileLockMaxRangeCm = 40000.0f;  // <= 400 m matching default rules-space guidance search
+	constexpr float MissileLockCos = 0.9510565f;       // cos(18 deg) ship-forward half-angle
 	constexpr float MissileCooldownSec = 0.90f;
 	constexpr float MissileRegenSec = 8.0f;
 	constexpr float MissileDetonateCm = 900.0f;
 	constexpr float MissileDamage = 80.0f;
 
 	constexpr float BotFireConeCos = 0.9271838f;       // cos(22 deg)
+
+	struct FMissileLockState
+	{
+		float Progress = 0.0f;
+		float RemainingSec = 0.0f;
+		bool bLockAcquired = false;
+	};
+
+	enum class EMissileLockStepResult : uint8
+	{
+		Cleared,
+		Acquiring,
+		JustLocked,
+		Locked,
+		Expired
+	};
+
+	bool IsFiniteVector(const FVector& V)
+	{
+		return FMath::IsFinite(V.X) && FMath::IsFinite(V.Y) && FMath::IsFinite(V.Z);
+	}
+
+	bool IsPointInCameraFrustum(
+		const FVector& CamLoc,
+		const FRotator& CamRot,
+		float HorizFovDeg,
+		float AspectRatio,
+		const FVector& TargetPosCm
+	)
+	{
+		if (!IsFiniteVector(CamLoc) || !IsFiniteVector(TargetPosCm) || CamRot.ContainsNaN()
+			|| !FMath::IsFinite(HorizFovDeg) || HorizFovDeg <= 1.0f || HorizFovDeg >= 179.0f
+			|| !FMath::IsFinite(AspectRatio) || AspectRatio <= KINDA_SMALL_NUMBER)
+		{
+			return false;
+		}
+
+		const FRotationMatrix CamMat(CamRot);
+		const FVector CamFwd = CamMat.GetUnitAxis(EAxis::X);
+		const FVector CamRight = CamMat.GetUnitAxis(EAxis::Y);
+		const FVector CamUp = CamMat.GetUnitAxis(EAxis::Z);
+
+		const FVector ToTarget = TargetPosCm - CamLoc;
+		const double Depth = FVector::DotProduct(ToTarget, CamFwd);
+		if (!FMath::IsFinite(Depth) || Depth <= 0.0)
+		{
+			return false;
+		}
+
+		const double TanHalfHoriz = FMath::Tan(FMath::DegreesToRadians(static_cast<double>(HorizFovDeg) * 0.5));
+		const double TanHalfVert = TanHalfHoriz / static_cast<double>(AspectRatio);
+		const double Right = FVector::DotProduct(ToTarget, CamRight);
+		const double Up = FVector::DotProduct(ToTarget, CamUp);
+		return FMath::IsFinite(Right) && FMath::IsFinite(Up)
+			&& FMath::Abs(Right) <= Depth * TanHalfHoriz
+			&& FMath::Abs(Up) <= Depth * TanHalfVert;
+	}
+
+	bool EvaluateMissileLockGeometry(const FVector& LocalPosCm, const FVector& ShipFwd, const FVector& TargetPosCm)
+	{
+		if (!IsFiniteVector(LocalPosCm) || !IsFiniteVector(ShipFwd) || !IsFiniteVector(TargetPosCm))
+		{
+			return false;
+		}
+
+		const FVector UnitFwd = ShipFwd.GetSafeNormal();
+		if (UnitFwd.IsNearlyZero() || !IsFiniteVector(UnitFwd))
+		{
+			return false;
+		}
+
+		const FVector ToTarget = TargetPosCm - LocalPosCm;
+		const float DistCm = ToTarget.Size();
+		if (!FMath::IsFinite(DistCm) || DistCm <= MissileLockMinRangeCm || DistCm > MissileLockMaxRangeCm)
+		{
+			return false;
+		}
+
+		const FVector DirToTarget = ToTarget / DistCm;
+		const float Dot = FVector::DotProduct(UnitFwd, DirToTarget);
+		return FMath::IsFinite(Dot) && Dot >= MissileLockCos;
+	}
+
+	EMissileLockStepResult StepMissileLockState(
+		FMissileLockState& State,
+		bool bEligible,
+		float AcquireDeltaSeconds,
+		float WindowDeltaSeconds = -1.0f
+	)
+	{
+		if (!bEligible)
+		{
+			State.Progress = 0.0f;
+			State.RemainingSec = 0.0f;
+			State.bLockAcquired = false;
+			return EMissileLockStepResult::Cleared;
+		}
+
+		const float SafeAcquireDt = (FMath::IsFinite(AcquireDeltaSeconds) && AcquireDeltaSeconds > 0.0f) ? AcquireDeltaSeconds : 0.0f;
+		const float SafeWindowDt = (WindowDeltaSeconds >= 0.0f && FMath::IsFinite(WindowDeltaSeconds))
+			? FMath::Max(SafeAcquireDt, WindowDeltaSeconds)
+			: SafeAcquireDt;
+		if (State.bLockAcquired)
+		{
+			State.RemainingSec -= SafeWindowDt;
+			if (State.RemainingSec <= 0.0f)
+			{
+				State.Progress = 0.0f;
+				State.RemainingSec = 0.0f;
+				State.bLockAcquired = false;
+				return EMissileLockStepResult::Expired;
+			}
+			State.Progress = 1.0f;
+			return EMissileLockStepResult::Locked;
+		}
+
+		State.Progress += SafeAcquireDt / MissileLockTimeSec;
+		if (State.Progress >= 1.0f)
+		{
+			State.Progress = 1.0f;
+			State.RemainingSec = MissileLockWindowSec;
+			State.bLockAcquired = true;
+			return EMissileLockStepResult::JustLocked;
+		}
+
+		State.RemainingSec = 0.0f;
+		return EMissileLockStepResult::Acquiring;
+	}
 
 	float PointToSegmentDistanceCm(const FVector& Point, const FVector& SegStart, const FVector& SegEnd, FVector& OutClosest)
 	{
@@ -958,6 +1091,13 @@ void ASpaceArenaPawn::StepBotVisualFire(float DeltaSeconds)
 	}
 }
 
+void ASpaceArenaPawn::ClearMissileLockProgress()
+{
+	MissileLockProgress = 0.0f;
+	MissileLockRemainingSec = 0.0f;
+	LockBeepTimer = 0.0f;
+}
+
 void ASpaceArenaPawn::ResetMissileLock(int64 NewTargetId)
 {
 	LockedTargetId = NewTargetId;
@@ -965,17 +1105,164 @@ void ASpaceArenaPawn::ResetMissileLock(int64 NewTargetId)
 	{
 		bMatchTargetSpeed = false;
 	}
-	MissileLockProgress = 0.0f;
-	bLockAcquiredPlayed = false;
-	LockBeepTimer = 0.0f;
+	ClearMissileLockProgress();
+}
+
+bool ASpaceArenaPawn::IsMissileGameplayActive() const
+{
+	if (bMenuVisible || bLocalDead || !bHasLocalPosition)
+	{
+		return false;
+	}
+	if (PopgunClient && !PopgunClient->IsConnected())
+	{
+		return false;
+	}
+	if (const UWorld* World = GetWorld())
+	{
+		if (World->IsPaused())
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+bool ASpaceArenaPawn::HasContinuousMissileLockTick() const
+{
+	if (LastMissileLockUpdateFrame == MAX_uint64)
+	{
+		return false;
+	}
+	return GFrameCounter == LastMissileLockUpdateFrame || GFrameCounter == LastMissileLockUpdateFrame + 1;
+}
+
+bool ASpaceArenaPawn::IsTargetInCameraViewport(const FVector& TargetPosCm) const
+{
+	if (!IsFiniteVector(TargetPosCm))
+	{
+		return false;
+	}
+
+	if (const APlayerController* PC = Cast<APlayerController>(GetController()))
+	{
+		int32 ViewW = 0;
+		int32 ViewH = 0;
+		PC->GetViewportSize(ViewW, ViewH);
+		if (PC->GetLocalPlayer() != nullptr && ViewW > 0 && ViewH > 0)
+		{
+			FVector2D ScreenPos = FVector2D::ZeroVector;
+			if (!PC->ProjectWorldLocationToScreen(TargetPosCm, ScreenPos, true))
+			{
+				return false;
+			}
+			return FMath::IsFinite(ScreenPos.X) && FMath::IsFinite(ScreenPos.Y)
+				&& ScreenPos.X >= 0.0 && ScreenPos.X <= static_cast<double>(ViewW)
+				&& ScreenPos.Y >= 0.0 && ScreenPos.Y <= static_cast<double>(ViewH);
+		}
+	}
+
+	if (Camera != nullptr)
+	{
+		const float Aspect = (Camera->AspectRatio > KINDA_SMALL_NUMBER) ? Camera->AspectRatio : (16.0f / 9.0f);
+		return IsPointInCameraFrustum(
+			Camera->GetComponentLocation(),
+			Camera->GetComponentRotation(),
+			Camera->FieldOfView,
+			Aspect,
+			TargetPosCm
+		);
+	}
+
+	return false;
+}
+
+bool ASpaceArenaPawn::IsSelectedTargetMissileLockEligible() const
+{
+	if (!IsMissileGameplayActive() || LockedTargetId < 0 || ShipQuat.ContainsNaN())
+	{
+		return false;
+	}
+
+	const FRemoteShipState* TargetState = RemoteShips.Find(LockedTargetId);
+	if (!TargetState || !TargetState->bClientAlive || TargetState->bIsFriendly || !TargetState->Actor.IsValid())
+	{
+		return false;
+	}
+
+	const FVector LocalPos = GetActorLocation();
+	const FVector TargetPos = TargetState->Actor->GetActorLocation();
+	if (!EvaluateMissileLockGeometry(LocalPos, ShipQuat.GetForwardVector(), TargetPos))
+	{
+		return false;
+	}
+
+	if (!IsTargetInCameraViewport(TargetPos))
+	{
+		return false;
+	}
+
+	if (const UWorld* World = GetWorld())
+	{
+		if (const ASpaceArenaGameMode* GameMode = Cast<ASpaceArenaGameMode>(World->GetAuthGameMode()))
+		{
+			FVector DummyHit = FVector::ZeroVector;
+			if (GameMode->RaycastObstacle(LocalPos, TargetPos, DummyHit))
+			{
+				return false;
+			}
+		}
+	}
+
+	return true;
 }
 
 void ASpaceArenaPawn::UpdateMissileLockAndRack(float DeltaSeconds)
 {
+	if (!IsMissileGameplayActive())
+	{
+		LastMissileLockUpdateFrame = MAX_uint64;
+		LastMissileLockWorldTimeSec = -1.0;
+		if (bLocalDead)
+		{
+			ResetMissileLock(-1);
+		}
+		else
+		{
+			ClearMissileLockProgress();
+		}
+		return;
+	}
+
+	const bool bContinuous = HasContinuousMissileLockTick();
+	if (!bContinuous)
+	{
+		ClearMissileLockProgress();
+	}
+
+	UWorld* World = GetWorld();
+	const float SafeDt = (FMath::IsFinite(DeltaSeconds) && DeltaSeconds > 0.0f) ? DeltaSeconds : 0.0f;
+	const float RawWorldDt = (World && FMath::IsFinite(World->GetDeltaSeconds()) && World->GetDeltaSeconds() > 0.0f)
+		? World->GetDeltaSeconds()
+		: 0.0f;
+	double WorldTimeDelta = 0.0;
+	if (World && bContinuous && LastMissileLockWorldTimeSec >= 0.0)
+	{
+		const double NowSec = World->GetTimeSeconds();
+		if (FMath::IsFinite(NowSec) && NowSec > LastMissileLockWorldTimeSec)
+		{
+			WorldTimeDelta = NowSec - LastMissileLockWorldTimeSec;
+		}
+	}
+	const float WindowDt = FMath::Max3(SafeDt, RawWorldDt, static_cast<float>(WorldTimeDelta));
+
+	LastMissileLockUpdateFrame = GFrameCounter;
+	LastMissileLockWorldTimeSec = (World && FMath::IsFinite(World->GetTimeSeconds())) ? World->GetTimeSeconds() : -1.0;
+
 	// Regenerate missile rack (8s per round up to 4)
 	if (MissileAmmo < MaxMissiles)
 	{
-		MissileRegenTimer += DeltaSeconds;
+		MissileRegenTimer += SafeDt;
 		MissileRegenProgress = FMath::Clamp(MissileRegenTimer / MissileRegenSec, 0.0f, 1.0f);
 		if (MissileRegenTimer >= MissileRegenSec)
 		{
@@ -1002,10 +1289,10 @@ void ASpaceArenaPawn::UpdateMissileLockAndRack(float DeltaSeconds)
 			|| !TargetState->bClientAlive
 			|| TargetState->bIsFriendly
 			|| !TargetState->Actor.IsValid();
-		if (!bShouldClear && bHasLocalPosition && !LocalPos.ContainsNaN())
+		if (!bShouldClear && bHasLocalPosition && IsFiniteVector(LocalPos))
 		{
 			const FVector TargetPos = TargetState->Actor->GetActorLocation();
-			if (!TargetPos.ContainsNaN() && FVector::Dist(LocalPos, TargetPos) > TargetSensorRangeCm)
+			if (IsFiniteVector(TargetPos) && FVector::Dist(LocalPos, TargetPos) > TargetSensorRangeCm)
 			{
 				bShouldClear = true;
 			}
@@ -1018,7 +1305,7 @@ void ASpaceArenaPawn::UpdateMissileLockAndRack(float DeltaSeconds)
 	}
 
 	// Auto-select initial target ONLY when no target is currently selected
-	if (LockedTargetId < 0 && !bLocalDead && bHasLocalPosition && !LocalPos.ContainsNaN())
+	if (LockedTargetId < 0 && !bLocalDead && bHasLocalPosition && IsFiniteVector(LocalPos))
 	{
 		int64 BestFrontId = -1;
 		float BestFrontScore = -FLT_MAX;
@@ -1031,7 +1318,7 @@ void ASpaceArenaPawn::UpdateMissileLockAndRack(float DeltaSeconds)
 				continue;
 			}
 			const FVector EnemyPos = Entry.Value.Actor->GetActorLocation();
-			if (EnemyPos.ContainsNaN())
+			if (!IsFiniteVector(EnemyPos))
 			{
 				continue;
 			}
@@ -1066,96 +1353,92 @@ void ASpaceArenaPawn::UpdateMissileLockAndRack(float DeltaSeconds)
 		}
 	}
 
-	UWorld* World = GetWorld();
-	const ASpaceArenaGameMode* GameMode = World ? Cast<ASpaceArenaGameMode>(World->GetAuthGameMode()) : nullptr;
 	USpaceArenaAudioSubsystem* Audio = World ? USpaceArenaAudioSubsystem::Get(World) : nullptr;
 
-	if (bLocalDead || !bHasLocalPosition || !TargetState || !TargetState->bClientAlive || !TargetState->Actor.IsValid())
+	const bool bEligible = IsSelectedTargetMissileLockEligible();
+	FMissileLockState LockState;
+	LockState.Progress = MissileLockProgress;
+	LockState.RemainingSec = MissileLockRemainingSec;
+	LockState.bLockAcquired = (MissileLockProgress >= 1.0f && MissileLockRemainingSec > 0.0f);
+
+	const EMissileLockStepResult StepResult = StepMissileLockState(LockState, bEligible, SafeDt, WindowDt);
+	MissileLockProgress = LockState.Progress;
+	MissileLockRemainingSec = LockState.RemainingSec;
+
+	switch (StepResult)
 	{
-		return;
-	}
-
-	const FVector TargetPos = TargetState->Actor->GetActorLocation();
-	const bool bValidPositions = !LocalPos.ContainsNaN() && !TargetPos.ContainsNaN();
-	const FVector ToTarget = bValidPositions ? (TargetPos - LocalPos) : FVector::ZeroVector;
-	const float Dist = bValidPositions ? ToTarget.Size() : FLT_MAX;
-
-	// Case A: Already locked — LATCH IT within MissileSensorRangeCm; decay lock (without dropping target) beyond it
-	if (MissileLockProgress >= 1.0f)
-	{
-		if (bValidPositions && Dist <= MissileSensorRangeCm)
+	case EMissileLockStepResult::JustLocked:
+		LockBeepTimer = 0.0f;
+		if (Audio)
 		{
-			MissileLockProgress = 1.0f;
-			if (!bLockAcquiredPlayed)
-			{
-				bLockAcquiredPlayed = true;
-				if (Audio)
-				{
-					Audio->PlayLockAcquired(World);
-				}
-			}
-			LockBeepTimer = 0.0f;
+			Audio->PlayLockAcquired(World);
 		}
-		else
+		break;
+	case EMissileLockStepResult::Locked:
+		LockBeepTimer = 0.0f;
+		break;
+	case EMissileLockStepResult::Acquiring:
+		LockBeepTimer -= SafeDt;
+		if (LockBeepTimer <= 0.0f)
 		{
-			MissileLockProgress = FMath::Max(0.0f, MissileLockProgress - 0.85f * DeltaSeconds);
-			bLockAcquiredPlayed = false;
-			LockBeepTimer = 0.0f;
-		}
-		return;
-	}
-
-	// Case B: Still acquiring — requires target in center aiming cone, within acquisition range, and LOS
-	bool bInAcquireCone = false;
-	if (bValidPositions && Dist > 400.0f && Dist <= MissileLockRangeCm)
-	{
-		const FVector DirToTarget = ToTarget / Dist;
-		const float Dot = FMath::Max(FVector::DotProduct(ShipFwd, DirToTarget), FVector::DotProduct(GimbalDir, DirToTarget));
-		if (Dot >= MissileLockCos)
-		{
-			FVector DummyHit = FVector::ZeroVector;
-			const bool bBlocked = GameMode && GameMode->RaycastObstacle(LocalPos, TargetPos, DummyHit);
-			bInAcquireCone = !bBlocked;
-		}
-	}
-
-	if (bInAcquireCone)
-	{
-		const float PrevProgress = MissileLockProgress;
-		MissileLockProgress = FMath::Min(1.0f, MissileLockProgress + DeltaSeconds / MissileLockTimeSec);
-
-		if (MissileLockProgress < 1.0f)
-		{
-			LockBeepTimer -= DeltaSeconds;
-			if (LockBeepTimer <= 0.0f)
-			{
-				LockBeepTimer = 0.28f;
-				if (Audio)
-				{
-					Audio->PlayLockBeep(World, MissileLockProgress);
-				}
-			}
-		}
-		else if (!bLockAcquiredPlayed && PrevProgress < 1.0f)
-		{
-			bLockAcquiredPlayed = true;
+			LockBeepTimer = 0.28f;
 			if (Audio)
 			{
-				Audio->PlayLockAcquired(World);
+				Audio->PlayLockBeep(World, MissileLockProgress);
 			}
 		}
-	}
-	else
-	{
-		MissileLockProgress = FMath::Max(0.0f, MissileLockProgress - 0.85f * DeltaSeconds);
+		break;
+	case EMissileLockStepResult::Cleared:
+	case EMissileLockStepResult::Expired:
 		LockBeepTimer = 0.0f;
+		break;
 	}
 }
 
 void ASpaceArenaPawn::TryFireHomingMissile()
 {
+	if (!IsMissileGameplayActive())
+	{
+		ClearMissileLockProgress();
+		LastMissileLockUpdateFrame = MAX_uint64;
+		LastMissileLockWorldTimeSec = -1.0;
+		return;
+	}
+
 	UWorld* World = GetWorld();
 	USpaceArenaAudioSubsystem* Audio = World ? USpaceArenaAudioSubsystem::Get(World) : nullptr;
+
+	// Re-check continuity, live eligibility, and unclamped window expiry because Tick invokes TryFireHomingMissile before UpdateMissileLockAndRack
+	const bool bContinuous = HasContinuousMissileLockTick();
+	const bool bEligible = bContinuous && IsSelectedTargetMissileLockEligible();
+	float PendingDt = 0.0f;
+	if (World && bContinuous && LastMissileLockUpdateFrame != GFrameCounter)
+	{
+		const float RawWorldDt = (FMath::IsFinite(World->GetDeltaSeconds()) && World->GetDeltaSeconds() > 0.0f)
+			? World->GetDeltaSeconds()
+			: 0.0f;
+		double WorldTimeDelta = 0.0;
+		if (LastMissileLockWorldTimeSec >= 0.0)
+		{
+			const double NowSec = World->GetTimeSeconds();
+			if (FMath::IsFinite(NowSec) && NowSec > LastMissileLockWorldTimeSec)
+			{
+				WorldTimeDelta = NowSec - LastMissileLockWorldTimeSec;
+			}
+		}
+		PendingDt = FMath::Max(RawWorldDt, static_cast<float>(WorldTimeDelta));
+	}
+	const float EffectiveRemainingSec = MissileLockRemainingSec - PendingDt;
+	const bool bHasValidLock = bEligible && (MissileLockProgress >= 1.0f) && (EffectiveRemainingSec > 0.0f);
+	if (!bEligible || (MissileLockProgress >= 1.0f && EffectiveRemainingSec <= 0.0f))
+	{
+		ClearMissileLockProgress();
+		if (!bContinuous)
+		{
+			LastMissileLockUpdateFrame = MAX_uint64;
+			LastMissileLockWorldTimeSec = -1.0;
+		}
+	}
 
 	if (MissileAmmo <= 0)
 	{
@@ -1168,7 +1451,7 @@ void ASpaceArenaPawn::TryFireHomingMissile()
 		return;
 	}
 
-	if (MissileCooldown > 0.0f || MissileLockProgress < 1.0f || LockedTargetId < 0)
+	if (MissileCooldown > 0.0f || !bHasValidLock)
 	{
 		MissileWarningText = (MissileCooldown > 0.0f) ? TEXT("CYCLING TUBE") : TEXT("NO MISSILE LOCK");
 		MissileWarningTimer = 1.2f;
@@ -1185,44 +1468,23 @@ void ASpaceArenaPawn::TryFireHomingMissile()
 		return;
 	}
 
+	const FVector Fwd = SafeUnitDir(ShipQuat.GetForwardVector());
+	const FVector Up = SafeUnitDir(ShipQuat.GetUpVector(), FVector::UpVector);
+	const FVector SpawnPos = GetActorLocation() + Fwd * 160.0f - Up * 35.0f;
+	const FVector LaunchDir = Fwd;
+	const FQuat DirQuat = (FRotationMatrix::MakeFromX(LaunchDir).ToQuat() * FQuat(FRotator(-90.0f, 0.0f, 0.0f))).GetNormalized();
+	if (!IsFiniteVector(SpawnPos) || DirQuat.ContainsNaN())
+	{
+		return;
+	}
+
 	EnsureCombatMaterials();
 
 	MissileAmmo = FMath::Max(0, MissileAmmo - 1);
 	MissileCooldown = MissileCooldownSec;
 	bMissileQueuedThisTick = true;
 
-	const FVector Fwd = SafeUnitDir(ShipQuat.GetForwardVector());
-	const FVector Up = SafeUnitDir(ShipQuat.GetUpVector(), FVector::UpVector);
-	const FVector SpawnPos = GetActorLocation() + Fwd * 160.0f - Up * 35.0f;
-	if (SpawnPos.ContainsNaN())
-	{
-		return;
-	}
-
-	// Off-boresight gimbal launch: blend 35% toward latched target when forward hemisphere Dot > 0.15
-	FVector LaunchDir = Fwd;
-	if (const FRemoteShipState* Target = RemoteShips.Find(LockedTargetId))
-	{
-		if (Target->bClientAlive && Target->Actor.IsValid())
-		{
-			const FVector TargetPos = Target->Actor->GetActorLocation();
-			if (!TargetPos.ContainsNaN())
-			{
-				const FVector ToTargetDir = SafeUnitDir(TargetPos - SpawnPos, Fwd);
-				if (FVector::DotProduct(Fwd, ToTargetDir) > 0.15f)
-				{
-					LaunchDir = SafeUnitDir(FMath::Lerp(Fwd, ToTargetDir, 0.35f), Fwd);
-				}
-			}
-		}
-	}
-
 	const FVector InitVel = LaunchDir * MissileSpeedCm;
-	const FQuat DirQuat = (FRotationMatrix::MakeFromX(LaunchDir).ToQuat() * FQuat(FRotator(-90.0f, 0.0f, 0.0f))).GetNormalized();
-	if (DirQuat.ContainsNaN())
-	{
-		return;
-	}
 
 	FActorSpawnParameters Params;
 	Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
@@ -1632,3 +1894,270 @@ void ASpaceArenaPawn::UpdateTransientVfx(float DeltaSeconds)
 		}
 	}
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+
+struct FSpaceArenaMissileLockTestAccess
+{
+	static void ConfigureGameplay(ASpaceArenaPawn* Pawn, AActor* TargetActor, int64 TargetId)
+	{
+		Pawn->PopgunClient = nullptr;
+		Pawn->bMenuVisible = false;
+		Pawn->bLocalDead = false;
+		Pawn->bHasLocalPosition = true;
+		Pawn->ShipQuat = FQuat::Identity;
+		Pawn->bMatchTargetSpeed = true;
+		Pawn->MissileAmmo = ASpaceArenaPawn::MaxMissiles;
+		Pawn->MissileCooldown = 0.0f;
+		Pawn->bMissileQueuedThisTick = false;
+
+		ASpaceArenaPawn::FRemoteShipState State;
+		State.Actor = TargetActor;
+		State.bClientAlive = true;
+		State.bIsFriendly = false;
+		Pawn->RemoteShips.Add(TargetId, State);
+		Pawn->ResetMissileLock(TargetId);
+	}
+
+	static void SetCameraPose(ASpaceArenaPawn* Pawn, bool bCockpit, const FVector& CamLoc, const FRotator& CamRot, float FovDeg)
+	{
+		Pawn->bCockpitView = bCockpit;
+		if (Pawn->Camera)
+		{
+			Pawn->Camera->SetWorldLocationAndRotation(CamLoc, CamRot);
+			Pawn->Camera->SetFieldOfView(FovDeg);
+			Pawn->Camera->AspectRatio = 16.0f / 9.0f;
+		}
+	}
+
+	static void SetShipQuat(ASpaceArenaPawn* Pawn, const FQuat& Quat) { Pawn->ShipQuat = Quat; }
+	static void SetMenuVisible(ASpaceArenaPawn* Pawn, bool bVisible) { Pawn->bMenuVisible = bVisible; }
+	static void SetMissileCooldown(ASpaceArenaPawn* Pawn, float Sec) { Pawn->MissileCooldown = Sec; }
+	static void ClearQueuedInput(ASpaceArenaPawn* Pawn) { Pawn->bMissileQueuedThisTick = false; }
+	static bool IsMissileQueued(const ASpaceArenaPawn* Pawn) { return Pawn->bMissileQueuedThisTick; }
+	static bool IsMatchSpeed(const ASpaceArenaPawn* Pawn) { return Pawn->bMatchTargetSpeed; }
+	static int32 ActiveMissileCount(const ASpaceArenaPawn* Pawn) { return Pawn->ActiveMissiles.Num(); }
+	static FVector LastMissileVel(const ASpaceArenaPawn* Pawn)
+	{
+		return Pawn->ActiveMissiles.Num() > 0 ? Pawn->ActiveMissiles.Last().VelocityCm : FVector::ZeroVector;
+	}
+	static void SetRemainingAndStaleFrame(ASpaceArenaPawn* Pawn, float RemainingSec)
+	{
+		Pawn->MissileLockRemainingSec = RemainingSec;
+		Pawn->LastMissileLockUpdateFrame = (GFrameCounter > 0) ? (GFrameCounter - 1) : MAX_uint64;
+	}
+	static void SimulateSkippedFrames(ASpaceArenaPawn* Pawn, uint64 SkippedFrames)
+	{
+		Pawn->LastMissileLockUpdateFrame = (GFrameCounter >= SkippedFrames) ? (GFrameCounter - SkippedFrames) : MAX_uint64;
+	}
+	static void StepRack(ASpaceArenaPawn* Pawn, float Dt) { Pawn->UpdateMissileLockAndRack(Dt); }
+	static void Fire(ASpaceArenaPawn* Pawn) { Pawn->TryFireHomingMissile(); }
+};
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FSpaceArenaMissileLockRulesTest,
+	"SpaceArena.Combat.MissileLockRules",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter
+)
+
+bool FSpaceArenaMissileLockRulesTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	const FVector Origin = FVector::ZeroVector;
+	const FVector Fwd = FVector::ForwardVector;
+
+	// Range and angle boundaries: >4 m (400 cm), <=400 m (40000 cm), <=18 deg ship-forward cone
+	TestFalse(TEXT("Rejects distance at 4m lower bound"), EvaluateMissileLockGeometry(Origin, Fwd, FVector(400.0, 0.0, 0.0)));
+	TestTrue(TEXT("Accepts distance just above 4m"), EvaluateMissileLockGeometry(Origin, Fwd, FVector(401.0, 0.0, 0.0)));
+	TestTrue(TEXT("Accepts distance at 400m upper bound"), EvaluateMissileLockGeometry(Origin, Fwd, FVector(40000.0, 0.0, 0.0)));
+	TestFalse(TEXT("Rejects distance beyond 400m"), EvaluateMissileLockGeometry(Origin, Fwd, FVector(40001.0, 0.0, 0.0)));
+
+	const FVector InsideCone = FRotator(0.0, 17.0, 0.0).RotateVector(Fwd) * 20000.0;
+	const FVector SideTarget = FRotator(0.0, 20.0, 0.0).RotateVector(Fwd) * 20000.0;
+	const FVector FlankTarget = FVector(0.0, 20000.0, 0.0);
+	const FVector RearTarget = FVector(-20000.0, 0.0, 0.0);
+	TestTrue(TEXT("Accepts target inside 18-deg forward cone"), EvaluateMissileLockGeometry(Origin, Fwd, InsideCone));
+	TestFalse(TEXT("Rejects side target outside 18-deg cone"), EvaluateMissileLockGeometry(Origin, Fwd, SideTarget));
+	TestFalse(TEXT("Rejects 90-deg flank target"), EvaluateMissileLockGeometry(Origin, Fwd, FlankTarget));
+	TestFalse(TEXT("Rejects rear target"), EvaluateMissileLockGeometry(Origin, Fwd, RearTarget));
+
+	const double NaNVal = static_cast<double>(NAN);
+	const double InfVal = static_cast<double>(INFINITY);
+	TestFalse(TEXT("Rejects NaN target position"), EvaluateMissileLockGeometry(Origin, Fwd, FVector(NaNVal, 0.0, 0.0)));
+	TestFalse(TEXT("Rejects Inf target position"), EvaluateMissileLockGeometry(Origin, Fwd, FVector(InfVal, 0.0, 0.0)));
+	TestFalse(TEXT("Rejects NaN local position"), EvaluateMissileLockGeometry(FVector(NaNVal, 0.0, 0.0), Fwd, FVector(10000.0, 0.0, 0.0)));
+
+	// Camera frustum checks (cockpit and chase)
+	TestTrue(TEXT("Cockpit frustum accepts centered target"), IsPointInCameraFrustum(FVector(40.0, 0.0, 42.0), FRotator::ZeroRotator, 86.0f, 16.0f / 9.0f, FVector(20000.0, 0.0, 0.0)));
+	TestFalse(TEXT("Cockpit frustum rejects behind-camera target"), IsPointInCameraFrustum(FVector(40.0, 0.0, 42.0), FRotator::ZeroRotator, 86.0f, 16.0f / 9.0f, FVector(-5000.0, 0.0, 0.0)));
+	TestFalse(TEXT("Chase frustum rejects target outside viewport"), IsPointInCameraFrustum(FVector(-540.0, 0.0, 212.0), FRotator(-3.2, 55.0, 0.0), 76.0f, 16.0f / 9.0f, FVector(20000.0, 0.0, 0.0)));
+
+	// Timed 1.15s continuous acquisition -> fixed 3.0s window
+	FMissileLockState State;
+	TestEqual(TEXT("Acquiring at 1.10s"), StepMissileLockState(State, true, 1.10f), EMissileLockStepResult::Acquiring);
+	TestFalse(TEXT("Not yet locked at 1.10s"), State.bLockAcquired);
+	TestEqual(TEXT("Locks at 1.15s"), StepMissileLockState(State, true, 0.06f), EMissileLockStepResult::JustLocked);
+	TestTrue(TEXT("Lock acquired flag set"), State.bLockAcquired);
+	TestTrue(TEXT("Fixed 3.0s window granted"), FMath::IsNearlyEqual(State.RemainingSec, MissileLockWindowSec, 1e-4f));
+
+	// Immediate loss on leaving field (no decay) and full fresh 1.15s reacquisition
+	TestEqual(TEXT("Immediate loss when ineligible"), StepMissileLockState(State, false, 0.016f), EMissileLockStepResult::Cleared);
+	TestFalse(TEXT("Lock cleared immediately"), State.bLockAcquired);
+	TestTrue(TEXT("Progress reset to 0"), FMath::IsNearlyZero(State.Progress));
+	TestTrue(TEXT("Remaining reset to 0"), FMath::IsNearlyZero(State.RemainingSec));
+
+	TestEqual(TEXT("Partial reacquisition at 0.8s"), StepMissileLockState(State, true, 0.80f), EMissileLockStepResult::Acquiring);
+	TestEqual(TEXT("Ineligible during acquisition resets immediately"), StepMissileLockState(State, false, 0.016f), EMissileLockStepResult::Cleared);
+	TestTrue(TEXT("No lingering progress after loss"), FMath::IsNearlyZero(State.Progress));
+
+	TestEqual(TEXT("Needs full 1.15s again (1.0s insufficient)"), StepMissileLockState(State, true, 1.00f), EMissileLockStepResult::Acquiring);
+	TestEqual(TEXT("Locks on completing fresh 1.15s"), StepMissileLockState(State, true, 0.16f), EMissileLockStepResult::JustLocked);
+
+	// Expiry edge: staying on target does not refresh the 3.0s window
+	TestEqual(TEXT("Still locked after 2.95s"), StepMissileLockState(State, true, 2.95f), EMissileLockStepResult::Locked);
+	TestTrue(TEXT("Remaining time decremented to 0.05s"), FMath::IsNearlyEqual(State.RemainingSec, 0.05f, 1e-3f));
+	TestEqual(TEXT("Expires at 3.00s boundary"), StepMissileLockState(State, true, 0.05f), EMissileLockStepResult::Expired);
+	TestFalse(TEXT("Lock cleared on expiry"), State.bLockAcquired);
+	TestTrue(TEXT("Progress zeroed on expiry"), FMath::IsNearlyZero(State.Progress));
+	TestTrue(TEXT("Remaining zeroed on expiry"), FMath::IsNearlyZero(State.RemainingSec));
+	TestEqual(TEXT("Fresh acquisition starts from 0 after expiry"), StepMissileLockState(State, true, 0.50f), EMissileLockStepResult::Acquiring);
+	TestFalse(TEXT("Not locked at 0.50s after expiry"), State.bLockAcquired);
+
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FSpaceArenaMissileLockPawnStaleFireTest,
+	"SpaceArena.Combat.MissileLockStaleFire",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter
+)
+
+bool FSpaceArenaMissileLockPawnStaleFireTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	UWorld* TestWorld = UWorld::CreateWorld(EWorldType::Game, false);
+	if (!TestNotNull(TEXT("Transient UWorld created"), TestWorld))
+	{
+		return false;
+	}
+
+	FActorSpawnParameters Params;
+	Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+	ASpaceArenaPawn* Pawn = TestWorld->SpawnActor<ASpaceArenaPawn>(ASpaceArenaPawn::StaticClass(), FVector::ZeroVector, FRotator::ZeroRotator, Params);
+	AActor* Target = TestWorld->SpawnActor<AActor>(AActor::StaticClass(), FVector(20000.0, 0.0, 0.0), FRotator::ZeroRotator, Params);
+	if (!TestNotNull(TEXT("Pawn spawned"), Pawn) || !TestNotNull(TEXT("Target spawned"), Target))
+	{
+		TestWorld->DestroyWorld(false);
+		return false;
+	}
+
+	USceneComponent* TargetRoot = NewObject<USceneComponent>(Target);
+	TargetRoot->SetMobility(EComponentMobility::Movable);
+	Target->SetRootComponent(TargetRoot);
+	TargetRoot->RegisterComponent();
+	Target->SetActorLocation(FVector(20000.0, 0.0, 0.0));
+
+	constexpr int64 HostileId = 42;
+	FSpaceArenaMissileLockTestAccess::ConfigureGameplay(Pawn, Target, HostileId);
+	FSpaceArenaMissileLockTestAccess::SetCameraPose(Pawn, false, FVector(-540.0, 0.0, 212.0), FRotator(-3.2, 0.0, 0.0), 76.0f);
+
+	// Acquire lock over 1.15s
+	FSpaceArenaMissileLockTestAccess::StepRack(Pawn, 0.60f);
+	TestFalse(TEXT("Not locked at 0.60s"), Pawn->IsMissileLocked());
+	FSpaceArenaMissileLockTestAccess::StepRack(Pawn, 0.56f);
+	TestTrue(TEXT("Locked at 1.16s"), Pawn->IsMissileLocked());
+	TestTrue(TEXT("Window starts at 3.0s"), FMath::IsNearlyEqual(Pawn->GetMissileLockRemainingSeconds(), MissileLockWindowSec, 1e-3f));
+
+	// Stale fire: target leaves cone BEFORE UpdateMissileLockAndRack runs
+	FSpaceArenaMissileLockTestAccess::SetShipQuat(Pawn, FRotator(0.0, 35.0, 0.0).Quaternion());
+	FSpaceArenaMissileLockTestAccess::ClearQueuedInput(Pawn);
+	const int32 AmmoBeforeStale = Pawn->GetMissileAmmo();
+	FSpaceArenaMissileLockTestAccess::Fire(Pawn);
+	TestEqual(TEXT("Stale fire does not consume ammo"), Pawn->GetMissileAmmo(), AmmoBeforeStale);
+	TestFalse(TEXT("Stale fire does not queue network input"), FSpaceArenaMissileLockTestAccess::IsMissileQueued(Pawn));
+	TestEqual(TEXT("Stale fire does not spawn local missile"), FSpaceArenaMissileLockTestAccess::ActiveMissileCount(Pawn), 0);
+	TestFalse(TEXT("Stale fire clears lock immediately"), Pawn->IsMissileLocked());
+	TestEqual(TEXT("Stale fire preserves navigation selection"), Pawn->GetLockedTargetId(), HostileId);
+	TestTrue(TEXT("Stale fire preserves speed match"), FSpaceArenaMissileLockTestAccess::IsMatchSpeed(Pawn));
+
+	// Reacquire with target 10 deg off-boresight in cockpit view; verify forward launch and no window refresh
+	FSpaceArenaMissileLockTestAccess::SetShipQuat(Pawn, FQuat::Identity);
+	FSpaceArenaMissileLockTestAccess::SetCameraPose(Pawn, true, FVector(40.0, 0.0, 42.0), FRotator::ZeroRotator, 86.0f);
+	Target->SetActorLocation(FRotator(0.0, 10.0, 0.0).RotateVector(FVector::ForwardVector) * 20000.0);
+	FSpaceArenaMissileLockTestAccess::StepRack(Pawn, 1.16f);
+	TestTrue(TEXT("Reacquired lock in cockpit view"), Pawn->IsMissileLocked());
+	FSpaceArenaMissileLockTestAccess::StepRack(Pawn, 1.00f);
+	const float RemainingBeforeFire = Pawn->GetMissileLockRemainingSeconds();
+	TestTrue(TEXT("Window counted down to 2.0s"), FMath::IsNearlyEqual(RemainingBeforeFire, 2.0f, 1e-2f));
+
+	FSpaceArenaMissileLockTestAccess::ClearQueuedInput(Pawn);
+	FSpaceArenaMissileLockTestAccess::Fire(Pawn);
+	TestEqual(TEXT("Valid fire consumes 1 missile"), Pawn->GetMissileAmmo(), AmmoBeforeStale - 1);
+	TestTrue(TEXT("Valid fire queues network input"), FSpaceArenaMissileLockTestAccess::IsMissileQueued(Pawn));
+	TestTrue(TEXT("Valid fire does not refresh lock window"), FMath::IsNearlyEqual(Pawn->GetMissileLockRemainingSeconds(), RemainingBeforeFire, 1e-3f));
+	if (TestEqual(TEXT("Valid fire spawns 1 local missile"), FSpaceArenaMissileLockTestAccess::ActiveMissileCount(Pawn), 1))
+	{
+		const FVector LaunchUnit = FSpaceArenaMissileLockTestAccess::LastMissileVel(Pawn).GetSafeNormal();
+		TestTrue(TEXT("Missile launches straight forward"), FVector::DotProduct(LaunchUnit, FVector::ForwardVector) > 0.999f);
+	}
+
+	// Cooldown blocks immediate second shot inside window
+	FSpaceArenaMissileLockTestAccess::ClearQueuedInput(Pawn);
+	FSpaceArenaMissileLockTestAccess::Fire(Pawn);
+	TestEqual(TEXT("Cooldown prevents second shot"), Pawn->GetMissileAmmo(), AmmoBeforeStale - 1);
+	TestFalse(TEXT("Cooldown prevents queued input"), FSpaceArenaMissileLockTestAccess::IsMissileQueued(Pawn));
+
+	// Clamped 0.1s simulation step cannot extend the 3.0s deadline during a long hitch
+	TestWorld->DeltaTimeSeconds = 1.5f;
+	FSpaceArenaMissileLockTestAccess::StepRack(Pawn, 0.1f);
+	TestTrue(TEXT("Hitch decrements window by full unclamped delta"), FMath::IsNearlyEqual(Pawn->GetMissileLockRemainingSeconds(), 0.5f, 1e-2f));
+
+	// Expired fire on a hitched next frame before UpdateMissileLockAndRack runs
+	TestWorld->DeltaTimeSeconds = 0.6f;
+	FSpaceArenaMissileLockTestAccess::SetMissileCooldown(Pawn, 0.0f);
+	FSpaceArenaMissileLockTestAccess::SetRemainingAndStaleFrame(Pawn, 0.5f);
+	FSpaceArenaMissileLockTestAccess::ClearQueuedInput(Pawn);
+	FSpaceArenaMissileLockTestAccess::Fire(Pawn);
+	TestEqual(TEXT("Hitch-expired fire does not consume ammo"), Pawn->GetMissileAmmo(), AmmoBeforeStale - 1);
+	TestFalse(TEXT("Hitch-expired fire does not queue input"), FSpaceArenaMissileLockTestAccess::IsMissileQueued(Pawn));
+	TestEqual(TEXT("Hitch-expired fire does not spawn local missile"), FSpaceArenaMissileLockTestAccess::ActiveMissileCount(Pawn), 1);
+	TestFalse(TEXT("Hitch-expired fire clears lock"), Pawn->IsMissileLocked());
+	TestEqual(TEXT("Hitch-expired fire preserves navigation selection"), Pawn->GetLockedTargetId(), HostileId);
+
+	// Skipped interval (e.g. multiplayer hangar menu returning before rack tick) followed by immediate fire
+	TestWorld->DeltaTimeSeconds = 0.016f;
+	FSpaceArenaMissileLockTestAccess::StepRack(Pawn, 1.16f);
+	TestTrue(TEXT("Acquired lock before skipped interval"), Pawn->IsMissileLocked());
+	FSpaceArenaMissileLockTestAccess::SimulateSkippedFrames(Pawn, 3);
+	FSpaceArenaMissileLockTestAccess::ClearQueuedInput(Pawn);
+	FSpaceArenaMissileLockTestAccess::Fire(Pawn);
+	TestEqual(TEXT("Skipped-interval fire does not consume ammo"), Pawn->GetMissileAmmo(), AmmoBeforeStale - 1);
+	TestFalse(TEXT("Skipped-interval fire does not queue input"), FSpaceArenaMissileLockTestAccess::IsMissileQueued(Pawn));
+	TestEqual(TEXT("Skipped-interval fire does not spawn local missile"), FSpaceArenaMissileLockTestAccess::ActiveMissileCount(Pawn), 1);
+	TestFalse(TEXT("Skipped-interval fire clears lock"), Pawn->IsMissileLocked());
+	TestTrue(TEXT("Skipped-interval fire clears progress"), FMath::IsNearlyZero(Pawn->GetMissileLockProgress()));
+	TestEqual(TEXT("Skipped-interval fire preserves navigation selection"), Pawn->GetLockedTargetId(), HostileId);
+	TestTrue(TEXT("Skipped-interval fire preserves speed match"), FSpaceArenaMissileLockTestAccess::IsMatchSpeed(Pawn));
+
+	// Full reacquisition required after skipped interval (partial charge also invalidated on resume)
+	FSpaceArenaMissileLockTestAccess::StepRack(Pawn, 1.00f);
+	TestFalse(TEXT("1.00s is insufficient after skipped interval"), Pawn->IsMissileLocked());
+	FSpaceArenaMissileLockTestAccess::SimulateSkippedFrames(Pawn, 3);
+	FSpaceArenaMissileLockTestAccess::StepRack(Pawn, 0.30f);
+	TestFalse(TEXT("Skipped interval invalidates partial acquisition before update resumes"), Pawn->IsMissileLocked());
+	TestTrue(TEXT("Fresh acquisition starts from 0 on resumed tick"), Pawn->GetMissileLockProgress() < 0.35f);
+	FSpaceArenaMissileLockTestAccess::StepRack(Pawn, 0.90f);
+	TestTrue(TEXT("Completing full fresh 1.15s acquires lock"), Pawn->IsMissileLocked());
+
+	// Menu invalidates active lock while preserving navigation selection
+	FSpaceArenaMissileLockTestAccess::SetMenuVisible(Pawn, true);
+	FSpaceArenaMissileLockTestAccess::StepRack(Pawn, 0.016f);
+	TestFalse(TEXT("Menu clears active lock"), Pawn->IsMissileLocked());
+	TestTrue(TEXT("Menu clears lock remaining time"), FMath::IsNearlyZero(Pawn->GetMissileLockRemainingSeconds()));
+	TestEqual(TEXT("Menu preserves navigation selection"), Pawn->GetLockedTargetId(), HostileId);
+
+	TestWorld->DestroyWorld(false);
+	return true;
+}
+
+#endif

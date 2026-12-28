@@ -1,16 +1,297 @@
+use std::collections::VecDeque;
+#[cfg(not(target_arch = "wasm32"))]
 use std::net::{SocketAddr, ToSocketAddrs};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
 
 use crate::genre::{BasicInput, FpsControlInput, GenreCodec, InputBuffer, lookup_genre};
+#[cfg(not(target_arch = "wasm32"))]
 use net::{Channel, DEV_PRIVATE_KEY, DEV_PROTOCOL_ID, LinkStats, NetClient};
 use protocol::{CORE_VERSION, Control, FullSnapshot, Hello, Tick};
 
 pub(crate) const DEFAULT_RULES_NAME: &str = "space";
+#[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_PORT: u16 = 7777;
-const TELEMETRY_WINDOW: Duration = Duration::from_millis(500);
+const TELEMETRY_WINDOW_SECS: f64 = 0.5;
 const TELEMETRY_EMA_ALPHA: f64 = 0.35;
 
+/// Shared wire/FFI channel contract for native and WASM/WebTransport hosts:
+/// `0 = ReliableOrdered`, `1 = Unreliable`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum ChannelKind {
+    ReliableOrdered = 0,
+    Unreliable = 1,
+}
+
+impl TryFrom<u8> for ChannelKind {
+    type Error = String;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::ReliableOrdered),
+            1 => Ok(Self::Unreliable),
+            other => Err(format!("invalid channel id: {other}")),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<ChannelKind> for Channel {
+    fn from(kind: ChannelKind) -> Self {
+        match kind {
+            ChannelKind::ReliableOrdered => Self::ReliableOrdered,
+            ChannelKind::Unreliable => Self::Unreliable,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LinkMetrics {
+    pub rtt_secs: f32,
+    pub packet_loss: f32,
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<LinkStats> for LinkMetrics {
+    fn from(stats: LinkStats) -> Self {
+        Self {
+            rtt_secs: stats.rtt.as_secs_f32(),
+            packet_loss: stats.packet_loss as f32,
+            bytes_sent: stats.bytes_sent,
+            bytes_received: stats.bytes_received,
+        }
+    }
+}
+
+const MAX_QUEUE_LEN: usize = 256;
+const MAX_PACKET_BYTES: usize = 1 << 20;
+const PING_INTERVAL_SECS: f64 = 1.0;
+
+pub(crate) struct PacketPump {
+    rx_reliable: VecDeque<Vec<u8>>,
+    rx_unreliable: VecDeque<Vec<u8>>,
+    tx_reliable: VecDeque<Vec<u8>>,
+    tx_unreliable: VecDeque<Vec<u8>>,
+    connected: bool,
+    disconnected: bool,
+    clock_secs: f64,
+    next_ping_at_secs: f64,
+    rtt_secs: f32,
+    bytes_sent: u64,
+    bytes_received: u64,
+}
+
+impl PacketPump {
+    pub(crate) fn new() -> Self {
+        Self {
+            rx_reliable: VecDeque::new(),
+            rx_unreliable: VecDeque::new(),
+            tx_reliable: VecDeque::new(),
+            tx_unreliable: VecDeque::new(),
+            connected: true,
+            disconnected: false,
+            clock_secs: 0.0,
+            next_ping_at_secs: PING_INTERVAL_SECS,
+            rtt_secs: 0.0,
+            bytes_sent: 0,
+            bytes_received: 0,
+        }
+    }
+
+    pub(crate) fn push_rx(&mut self, channel: ChannelKind, data: &[u8]) -> Result<(), String> {
+        if self.disconnected {
+            return Err("pump is disconnected".into());
+        }
+        if data.is_empty() {
+            return Err("empty packet".into());
+        }
+        if data.len() > MAX_PACKET_BYTES {
+            if channel == ChannelKind::ReliableOrdered {
+                self.disconnected = true;
+            }
+            return Err(format!("packet exceeds max size ({} bytes)", data.len()));
+        }
+        self.bytes_received = self.bytes_received.saturating_add(data.len() as u64);
+        match channel {
+            ChannelKind::ReliableOrdered => {
+                if self.rx_reliable.len() >= MAX_QUEUE_LEN {
+                    self.disconnected = true;
+                    return Err("reliable rx queue overflow".into());
+                }
+                self.rx_reliable.push_back(data.to_vec());
+            }
+            ChannelKind::Unreliable => {
+                // Drop oldest unreliable frame so the newest snapshot wins under backpressure.
+                if self.rx_unreliable.len() >= MAX_QUEUE_LEN {
+                    self.rx_unreliable.pop_front();
+                }
+                self.rx_unreliable.push_back(data.to_vec());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn queue_tx(&mut self, channel: ChannelKind, bytes: Vec<u8>) {
+        if self.disconnected {
+            return;
+        }
+        match channel {
+            ChannelKind::ReliableOrdered => {
+                if self.tx_reliable.len() >= MAX_QUEUE_LEN {
+                    self.disconnected = true;
+                } else {
+                    self.tx_reliable.push_back(bytes);
+                }
+            }
+            ChannelKind::Unreliable => {
+                if self.tx_unreliable.len() >= MAX_QUEUE_LEN {
+                    self.tx_unreliable.pop_front();
+                }
+                self.tx_unreliable.push_back(bytes);
+            }
+        }
+    }
+
+    pub(crate) fn pop_tx(&mut self, out_channel: &mut u8, out_buf: &mut [u8]) -> i32 {
+        // Reliable control frames take priority over unreliable inputs.
+        let (channel, front_len) = if let Some(front) = self.tx_reliable.front() {
+            (ChannelKind::ReliableOrdered, front.len())
+        } else if let Some(front) = self.tx_unreliable.front() {
+            (ChannelKind::Unreliable, front.len())
+        } else {
+            return 0;
+        };
+
+        if front_len > out_buf.len() {
+            return -(front_len as i32);
+        }
+
+        let pkt = match channel {
+            ChannelKind::ReliableOrdered => self.tx_reliable.pop_front(),
+            ChannelKind::Unreliable => self.tx_unreliable.pop_front(),
+        };
+        let Some(pkt) = pkt else {
+            return 0;
+        };
+        *out_channel = channel as u8;
+        out_buf[..pkt.len()].copy_from_slice(&pkt);
+        self.bytes_sent = self.bytes_sent.saturating_add(pkt.len() as u64);
+        pkt.len() as i32
+    }
+}
+
+pub(crate) enum Transport {
+    #[cfg(not(target_arch = "wasm32"))]
+    Udp(Box<NetClient>),
+    Pump(PacketPump),
+}
+
+impl Transport {
+    pub(crate) fn pump(&self) -> Option<&PacketPump> {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Udp(_) => None,
+            Self::Pump(pump) => Some(pump),
+        }
+    }
+
+    pub(crate) fn pump_mut(&mut self) -> Option<&mut PacketPump> {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Udp(_) => None,
+            Self::Pump(pump) => Some(pump),
+        }
+    }
+
+    pub(crate) fn update(&mut self, dt_secs: f64) -> Result<(), String> {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Udp(net) => net
+                .update(Duration::from_secs_f64(dt_secs))
+                .map_err(|e| e.to_string()),
+            Self::Pump(pump) => {
+                pump.clock_secs += dt_secs;
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn is_connected(&self) -> bool {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Udp(net) => net.is_connected(),
+            Self::Pump(pump) => pump.connected && !pump.disconnected,
+        }
+    }
+
+    pub(crate) fn is_disconnected(&self) -> bool {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Udp(net) => net.is_disconnected(),
+            Self::Pump(pump) => pump.disconnected,
+        }
+    }
+
+    pub(crate) fn send(&mut self, ch: ChannelKind, bytes: Vec<u8>) {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Udp(net) => net.send(ch.into(), bytes),
+            Self::Pump(pump) => pump.queue_tx(ch, bytes),
+        }
+    }
+
+    pub(crate) fn receive(&mut self, ch: ChannelKind) -> Option<Vec<u8>> {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Udp(net) => net.receive(ch.into()),
+            Self::Pump(pump) => match ch {
+                ChannelKind::ReliableOrdered => pump.rx_reliable.pop_front(),
+                ChannelKind::Unreliable => pump.rx_unreliable.pop_front(),
+            },
+        }
+    }
+
+    pub(crate) fn flush(&mut self) {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Udp(net) => {
+                let _ = net.flush();
+            }
+            Self::Pump(_) => {}
+        }
+    }
+
+    pub(crate) fn disconnect(&mut self) {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Udp(net) => net.disconnect(),
+            Self::Pump(pump) => {
+                pump.connected = false;
+                pump.disconnected = true;
+            }
+        }
+    }
+
+    pub(crate) fn link_metrics(&self) -> LinkMetrics {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Udp(net) => LinkMetrics::from(net.link_stats()),
+            Self::Pump(pump) => LinkMetrics {
+                rtt_secs: pump.rtt_secs,
+                packet_loss: 0.0,
+                bytes_sent: pump.bytes_sent,
+                bytes_received: pump.bytes_received,
+            },
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn resolve_server_addr(addr: &str) -> Result<SocketAddr, String> {
     let trimmed = addr.trim();
     if trimmed.is_empty() {
@@ -48,8 +329,10 @@ pub(crate) fn resolve_server_addr(addr: &str) -> Result<SocketAddr, String> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(not(target_arch = "wasm32"))]
 fn next_client_id() -> u64 {
     let seq = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
     let pid = u64::from(std::process::id());
@@ -78,11 +361,13 @@ pub struct NetStatsSnapshot {
 }
 
 pub(crate) struct NetTelemetry {
-    window_start: Instant,
+    window_elapsed_secs: f64,
     prev_bytes_sent: u64,
     prev_bytes_received: u64,
     snapshots_in_window: u32,
     inputs_in_window: u32,
+    pub(crate) rtt_ms: f64,
+    pub(crate) packet_loss: f64,
     pub(crate) kb_in_per_sec: f64,
     pub(crate) kb_out_per_sec: f64,
     pub(crate) snapshots_per_sec: f64,
@@ -91,13 +376,15 @@ pub(crate) struct NetTelemetry {
 }
 
 impl NetTelemetry {
-    pub(crate) fn new(now: Instant) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            window_start: now,
+            window_elapsed_secs: 0.0,
             prev_bytes_sent: 0,
             prev_bytes_received: 0,
             snapshots_in_window: 0,
             inputs_in_window: 0,
+            rtt_ms: 0.0,
+            packet_loss: 0.0,
             kb_in_per_sec: 0.0,
             kb_out_per_sec: 0.0,
             snapshots_per_sec: 0.0,
@@ -114,14 +401,18 @@ impl NetTelemetry {
         self.inputs_in_window = self.inputs_in_window.saturating_add(1);
     }
 
-    pub(crate) fn sample(&mut self, now: Instant, link: LinkStats) {
-        let elapsed = now.saturating_duration_since(self.window_start);
-        if elapsed < TELEMETRY_WINDOW {
+    pub(crate) fn sample(&mut self, dt_secs: f64, stats: LinkMetrics) {
+        self.rtt_ms = f64::from(stats.rtt_secs) * 1_000.0;
+        self.packet_loss = f64::from(stats.packet_loss);
+        self.window_elapsed_secs += dt_secs;
+        if self.window_elapsed_secs < TELEMETRY_WINDOW_SECS {
             return;
         }
-        let secs = elapsed.as_secs_f64();
-        let bytes_in = link.bytes_received.saturating_sub(self.prev_bytes_received);
-        let bytes_out = link.bytes_sent.saturating_sub(self.prev_bytes_sent);
+        let secs = self.window_elapsed_secs;
+        let bytes_in = stats
+            .bytes_received
+            .saturating_sub(self.prev_bytes_received);
+        let bytes_out = stats.bytes_sent.saturating_sub(self.prev_bytes_sent);
         let raw_kb_in = (bytes_in as f64) / 1024.0 / secs;
         let raw_kb_out = (bytes_out as f64) / 1024.0 / secs;
         let raw_snaps = f64::from(self.snapshots_in_window) / secs;
@@ -141,16 +432,16 @@ impl NetTelemetry {
             self.inputs_per_sec = self.inputs_per_sec * (1.0 - a) + raw_inputs * a;
         }
 
-        self.window_start = now;
-        self.prev_bytes_sent = link.bytes_sent;
-        self.prev_bytes_received = link.bytes_received;
+        self.window_elapsed_secs = 0.0;
+        self.prev_bytes_sent = stats.bytes_sent;
+        self.prev_bytes_received = stats.bytes_received;
         self.snapshots_in_window = 0;
         self.inputs_in_window = 0;
     }
 }
 
 pub(crate) struct Session {
-    pub(crate) net: NetClient,
+    pub(crate) net: Transport,
     pub(crate) rules_name: String,
     pub(crate) player_name: String,
     pub(crate) codec: &'static dyn GenreCodec,
@@ -170,6 +461,7 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn connect(
         addr: SocketAddr,
         rules_name: &str,
@@ -186,7 +478,7 @@ impl Session {
         let net = NetClient::connect_dev(addr, DEV_PROTOCOL_ID, client_id, &DEV_PRIVATE_KEY)
             .map_err(|e| e.to_string())?;
         Ok(Self {
-            net,
+            net: Transport::Udp(Box::new(net)),
             rules_name: resolved.to_owned(),
             player_name: player_name.trim().to_owned(),
             codec,
@@ -202,22 +494,51 @@ impl Session {
             map_epoch: 0,
             recent_inputs: codec.make_input_buffer(),
             send_accumulator: 0.0,
-            telemetry: NetTelemetry::new(Instant::now()),
+            telemetry: NetTelemetry::new(),
+        })
+    }
+
+    pub(crate) fn connect_pump(rules_name: &str, player_name: &str) -> Result<Self, String> {
+        let trimmed = rules_name.trim();
+        let resolved = if trimmed.is_empty() {
+            DEFAULT_RULES_NAME
+        } else {
+            trimmed
+        };
+        let codec = lookup_genre(resolved)?;
+        Ok(Self {
+            net: Transport::Pump(PacketPump::new()),
+            rules_name: resolved.to_owned(),
+            player_name: player_name.trim().to_owned(),
+            codec,
+            hello_sent: false,
+            welcomed: false,
+            rejected: None,
+            player_id: None,
+            tick_hz: 30,
+            tick: 0,
+            last_snapshot_tick: 0,
+            map_name: String::new(),
+            map_hash: 0,
+            map_epoch: 0,
+            recent_inputs: codec.make_input_buffer(),
+            send_accumulator: 0.0,
+            telemetry: NetTelemetry::new(),
         })
     }
 
     pub(crate) fn disconnect(&mut self) {
         if self.hello_sent {
             self.send_control(&Control::Leave);
-            let _ = self.net.flush();
+            self.net.flush();
         }
         self.net.disconnect();
-        let _ = self.net.flush();
+        self.net.flush();
     }
 
     pub(crate) fn send_control(&mut self, msg: &Control) {
         self.net
-            .send(Channel::ReliableOrdered, protocol::encode(msg));
+            .send(ChannelKind::ReliableOrdered, protocol::encode(msg));
     }
 
     pub(crate) fn send_hello(&mut self) {
@@ -233,8 +554,22 @@ impl Session {
         }));
     }
 
+    pub(crate) fn maybe_send_pump_ping(&mut self) {
+        let client_time = if let Some(pump) = self.net.pump_mut()
+            && pump.clock_secs >= pump.next_ping_at_secs
+        {
+            pump.next_ping_at_secs = pump.clock_secs + PING_INTERVAL_SECS;
+            Some((pump.clock_secs * 1000.0) as u64 as u32)
+        } else {
+            None
+        };
+        if let Some(client_time) = client_time {
+            self.send_control(&Control::Ping { client_time });
+        }
+    }
+
     pub(crate) fn handle_controls(&mut self) {
-        while let Some(bytes) = self.net.receive(Channel::ReliableOrdered) {
+        while let Some(bytes) = self.net.receive(ChannelKind::ReliableOrdered) {
             match protocol::decode::<Control>(&bytes) {
                 Ok(Control::Welcome(w)) => {
                     self.welcomed = true;
@@ -257,6 +592,13 @@ impl Session {
                     self.tick = start_tick;
                     self.last_snapshot_tick = 0;
                 }
+                Ok(Control::Pong { client_time, .. }) => {
+                    if let Some(pump) = self.net.pump_mut() {
+                        let now_ms = (pump.clock_secs * 1000.0) as u64 as u32;
+                        let rtt_ms = now_ms.wrapping_sub(client_time);
+                        pump.rtt_secs = (rtt_ms as f32) * 0.001;
+                    }
+                }
                 Ok(Control::Reject { reason }) => {
                     self.rejected = Some(format!("{reason:?}"));
                 }
@@ -268,7 +610,7 @@ impl Session {
     pub(crate) fn drain_latest_snapshot(&mut self) -> (Option<FullSnapshot>, u32) {
         let mut latest: Option<FullSnapshot> = None;
         let mut received = 0u32;
-        while let Some(bytes) = self.net.receive(Channel::Unreliable) {
+        while let Some(bytes) = self.net.receive(ChannelKind::Unreliable) {
             if let Ok(snap) = protocol::decode::<FullSnapshot>(&bytes)
                 && snap.map_epoch == self.map_epoch
             {
@@ -287,7 +629,7 @@ impl Session {
         let payload =
             self.recent_inputs
                 .push_basic(self.tick, self.last_snapshot_tick, input, vertical);
-        self.net.send(Channel::Unreliable, payload);
+        self.net.send(ChannelKind::Unreliable, payload);
         self.telemetry.record_input();
     }
 
@@ -297,7 +639,7 @@ impl Session {
             self.recent_inputs
                 .push_fps(self.tick, self.last_snapshot_tick, input)
         {
-            self.net.send(Channel::Unreliable, payload);
+            self.net.send(ChannelKind::Unreliable, payload);
             self.telemetry.record_input();
         }
     }

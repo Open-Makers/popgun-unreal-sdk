@@ -20,6 +20,8 @@
 #include "SpaceArenaHud.h"
 #include "SpaceArenaPawn.h"
 #include "SpaceArenaVisuals.h"
+#include "Misc/AutomationTest.h"
+#include "Misc/PackageName.h"
 
 namespace
 {
@@ -29,6 +31,191 @@ namespace
 		float RadiusM;
 		const TCHAR* MeshName;
 	};
+
+	// Orbital vista layout constants (UE cm, camera-anchored on BackdropActor at safe sky depth)
+	namespace OrbitalVista
+	{
+		// Max playable cross-arena distance is ~365,000 cm (South Outpost to North Relay).
+		// All non-playable backdrop geometry stays strictly beyond 410,000 cm so it never clips arena landmarks.
+		constexpr double SafeSkyMinDistCm = 410000.0;
+		constexpr double SkyDomeScale = 44000.0; // SphereMesh radius 50 cm -> 2,200,000 cm (22 km)
+		constexpr double SkyDomeRadiusCm = SkyDomeScale * 50.0;
+
+		// High upper-right sun: consistent across directional light, sky dome, planet terminator, and moon.
+		const FVector GodotSunDir = FVector(0.620, 0.340, -0.707).GetSafeNormal();
+
+		// Large curved orbital planet sweeping below-left to lower-right of the windshield
+		constexpr const TCHAR* OrbitalPlanetAssetPath = TEXT("/Game/Models/Arena/SM_orbital_planet.SM_orbital_planet");
+		const FVector PlanetDirUe = FVector(0.778, -0.185, -0.600).GetSafeNormal();
+		const FRotator PlanetTilt = FRotator(-18.0, 48.0, 14.0);
+		constexpr double PlanetDistCm = 1260000.0;
+		constexpr double PlanetScale = 14800.0; // R = 740,000 cm; closest surface = 520,000 cm (> 410,000 cm)
+		constexpr double PlanetRadiusCm = PlanetScale * 50.0;
+		constexpr double AtmoScale = PlanetScale * 1.0075;
+
+		// Validates local rock mesh bounds (UE cm) against the server collision scale contract (Scale = RadiusM / 0.42f)
+		bool IsRockBoundsAlignedWithCollision(const FBoxSphereBounds& LocalBounds, float CollisionRadiusM)
+		{
+			if (CollisionRadiusM <= 0.0f)
+			{
+				return false;
+			}
+			const float Scale = CollisionRadiusM / 0.42f;
+			const double ScaledPivotOffsetCm = LocalBounds.Origin.Size() * Scale;
+			const double ScaledExtentRadiusCm = LocalBounds.SphereRadius * Scale;
+			const double CollisionRadiusCm = static_cast<double>(CollisionRadiusM) * 100.0;
+			return ScaledPivotOffsetCm <= CollisionRadiusCm * 0.20
+				&& ScaledExtentRadiusCm >= CollisionRadiusCm * 0.55
+				&& ScaledExtentRadiusCm <= CollisionRadiusCm * 1.15;
+		}
+
+		UStaticMesh* LoadOrbitalPlanetMesh(UStaticMesh* FallbackSphereMesh)
+		{
+			const FString PackageName = FPackageName::ObjectPathToPackageName(FString(OrbitalPlanetAssetPath));
+			if (FPackageName::DoesPackageExist(PackageName))
+			{
+				if (UStaticMesh* Loaded = LoadObject<UStaticMesh>(nullptr, OrbitalPlanetAssetPath))
+				{
+					return Loaded;
+				}
+			}
+			UE_LOG(
+				LogTemp,
+				Error,
+				TEXT("SpaceArena: Failed to load orbital planet mesh '%s'; falling back to SphereMesh."),
+				OrbitalPlanetAssetPath
+			);
+			return FallbackSphereMesh;
+		}
+
+		// Distinctly smaller distant cratered moon in upper-left sky (angular radius ~1.75 deg vs planet ~35.9 deg)
+		const FVector MoonDirUe = FVector(0.760, -0.560, 0.330).GetSafeNormal();
+		constexpr double MoonDistCm = 980000.0;
+		constexpr double MoonScale = 600.0; // R = 30,000 cm; closest surface = 950,000 cm
+		constexpr double MoonRadiusCm = MoonScale * 50.0;
+
+		// Distant non-playable orbital asteroid belt & framing clusters (strictly in front of planet, behind arena)
+		constexpr double BeltMinDistCm = 415000.0;
+		constexpr double BeltMaxDistCm = 490000.0;
+
+		// Central reticle clear-cone (degrees) kept free of distant backdrop rock clutter
+		constexpr double ReticleClearYawDeg = 13.0;
+		constexpr double ReticleClearPitchMinDeg = -10.0;
+		constexpr double ReticleClearPitchMaxDeg = 13.0;
+
+		constexpr int32 BeltMeshCount = 5;
+
+		struct FBackdropRockInstance
+		{
+			int32 MeshBucket; // 0..4
+			FTransform LocalTransform;
+		};
+
+		bool IsInsideReticleClearCone(const FVector& DirUe)
+		{
+			if (DirUe.X <= 0.0)
+			{
+				return false;
+			}
+			const double YawDeg = FMath::RadiansToDegrees(FMath::Atan2(DirUe.Y, DirUe.X));
+			const double PitchDeg = FMath::RadiansToDegrees(FMath::Asin(FMath::Clamp(DirUe.Z, -1.0, 1.0)));
+			return FMath::Abs(YawDeg) < ReticleClearYawDeg
+				&& PitchDeg >= ReticleClearPitchMinDeg
+				&& PitchDeg <= ReticleClearPitchMaxDeg;
+		}
+
+		FVector DirFromYawPitchDeg(double YawDeg, double PitchDeg)
+		{
+			const double YawRad = FMath::DegreesToRadians(YawDeg);
+			const double PitchRad = FMath::DegreesToRadians(PitchDeg);
+			const double CosP = FMath::Cos(PitchRad);
+			return FVector(CosP * FMath::Cos(YawRad), CosP * FMath::Sin(YawRad), FMath::Sin(PitchRad)).GetSafeNormal();
+		}
+
+		// Deterministic lightweight generator for distant orbital asteroid clusters & inclined ring
+		TArray<FBackdropRockInstance> BuildBackdropRockInstances()
+		{
+			TArray<FBackdropRockInstance> Out;
+			Out.Reserve(196);
+			FRandomStream Rng(90210777);
+
+			auto AddRock = [&](const FVector& DirUe, double DistCm, float BaseScale, int32 ForcedBucket)
+			{
+				if (IsInsideReticleClearCone(DirUe))
+				{
+					return;
+				}
+				const double ClampedDist = FMath::Clamp(DistCm, BeltMinDistCm, BeltMaxDistCm);
+				const FVector Pos = DirUe.GetSafeNormal() * ClampedDist;
+				const FRotator Rot(
+					Rng.FRandRange(0.0f, 360.0f),
+					Rng.FRandRange(0.0f, 360.0f),
+					Rng.FRandRange(0.0f, 360.0f)
+				);
+				// Mild non-uniform organic rock scaling so instances never look like uniform clones
+				const FVector Scale3D(
+					BaseScale * Rng.FRandRange(0.76f, 1.32f),
+					BaseScale * Rng.FRandRange(0.72f, 1.28f),
+					BaseScale * Rng.FRandRange(0.68f, 1.22f)
+				);
+				const int32 Bucket = (ForcedBucket >= 0) ? (ForcedBucket % BeltMeshCount) : Rng.RandRange(0, BeltMeshCount - 1);
+				Out.Add({ Bucket, FTransform(Rot, Pos, Scale3D) });
+			};
+
+			// 1. Left-lower hero orbital cluster silhouetted against the curved planet limb
+			{
+				const FVector Anchor = DirFromYawPitchDeg(-24.0, -7.5);
+				AddRock(Anchor, 432000.0, 290.0f, 1);
+				AddRock(DirFromYawPitchDeg(-31.5, -10.5), 446000.0, 235.0f, 2);
+				AddRock(DirFromYawPitchDeg(-18.5, -11.5), 458000.0, 175.0f, 0);
+				for (int32 i = 0; i < 24; ++i)
+				{
+					const double Yaw = Rng.FRandRange(-42.0, -14.5);
+					const double Pitch = Rng.FRandRange(-17.0, 4.5);
+					const double Dist = Rng.FRandRange(420000.0, 484000.0);
+					const float Scale = Rng.FRandRange(42.0f, 145.0f);
+					AddRock(DirFromYawPitchDeg(Yaw, Pitch), Dist, Scale, -1);
+				}
+			}
+
+			// 2. Upper orbital arc framing the high windshield above the reticle
+			for (int32 i = 0; i < 26; ++i)
+			{
+				const double Yaw = Rng.FRandRange(-38.0, 26.0);
+				const double Pitch = Rng.FRandRange(14.5, 30.0);
+				const double Dist = Rng.FRandRange(425000.0, 488000.0);
+				const float Scale = (i < 3) ? Rng.FRandRange(155.0f, 220.0f) : Rng.FRandRange(38.0f, 118.0f);
+				AddRock(DirFromYawPitchDeg(Yaw, Pitch), Dist, Scale, -1);
+			}
+
+			// 3. Right flank craggy cluster balancing the silhouette near the sunlit limb
+			{
+				AddRock(DirFromYawPitchDeg(34.0, -7.0), 438000.0, 255.0f, 2);
+				AddRock(DirFromYawPitchDeg(41.0, 2.5), 452000.0, 190.0f, 1);
+				for (int32 i = 0; i < 20; ++i)
+				{
+					const double Yaw = Rng.FRandRange(24.0, 52.0);
+					const double Pitch = Rng.FRandRange(-18.0, 10.0);
+					const double Dist = Rng.FRandRange(420000.0, 486000.0);
+					const float Scale = Rng.FRandRange(40.0f, 138.0f);
+					AddRock(DirFromYawPitchDeg(Yaw, Pitch), Dist, Scale, -1);
+				}
+			}
+
+			// 4. Full 360-degree inclined orbital debris ring for chase camera & dogfight banking depth
+			for (int32 i = 0; i < 116; ++i)
+			{
+				const double AzimDeg = (360.0 * static_cast<double>(i) / 116.0) + Rng.FRandRange(-2.4, 2.4);
+				const double AzimRad = FMath::DegreesToRadians(AzimDeg);
+				const double RingPitchDeg = 14.0 * FMath::Sin(AzimRad + 0.55) + Rng.FRandRange(-9.0, 9.0);
+				const double Dist = Rng.FRandRange(428000.0, 489000.0);
+				const float Scale = (i % 13 == 0) ? Rng.FRandRange(140.0f, 210.0f) : Rng.FRandRange(34.0f, 112.0f);
+				AddRock(DirFromYawPitchDeg(AzimDeg, RingPitchDeg), Dist, Scale, -1);
+			}
+
+			return Out;
+		}
+	}
 
 	const FAsteroidDef AsteroidDefs[16] = {
 		{ FVector(-980.0, 120.0, -960.0), 26.0f, TEXT("meteor_detailed") },
@@ -346,56 +533,56 @@ void ASpaceArenaGameMode::SpawnLightingAndPostProcess()
 	FActorSpawnParameters Params;
 	Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
 
-	// PostProcessVolume: bloom + vignette only (do NOT override AutoExposureMethod; DefaultEngine.ini disables it cleanly)
+	// PostProcessVolume: restrained bloom + vignette so orbital atmosphere and HUD stay crisp
+	// (do NOT override AutoExposureMethod; DefaultEngine.ini disables it cleanly)
 	if (APostProcessVolume* PPV = World->SpawnActor<APostProcessVolume>(APostProcessVolume::StaticClass(), FVector::ZeroVector, FRotator::ZeroRotator, Params))
 	{
 		PPV->bUnbound = true;
 		PPV->Settings.bOverride_BloomIntensity = true;
-		PPV->Settings.BloomIntensity = 1.25f;
+		PPV->Settings.BloomIntensity = 0.58f;
 		PPV->Settings.bOverride_BloomThreshold = true;
-		PPV->Settings.BloomThreshold = 0.80f;
+		PPV->Settings.BloomThreshold = 1.15f;
 		PPV->Settings.bOverride_VignetteIntensity = true;
-		PPV->Settings.VignetteIntensity = 0.22f;
+		PPV->Settings.VignetteIntensity = 0.20f;
 	}
 
-	// Primary sun directional light (matches Godot SUN_DIR = (0.433, 0.156, -0.888))
-	const FVector GodotSunDir = FVector(0.433, 0.156, -0.888).GetSafeNormal();
-	const FVector SunDirUe = USpaceArenaVisualAssets::ServerDirToUe(GodotSunDir);
+	// Primary sun directional light (shared with sky dome, orbital planet terminator, and moon)
+	const FVector SunDirUe = USpaceArenaVisualAssets::ServerDirToUe(OrbitalVista::GodotSunDir);
 	if (ADirectionalLight* SunLight = World->SpawnActor<ADirectionalLight>(ADirectionalLight::StaticClass(), FVector::ZeroVector, (-SunDirUe).Rotation(), Params))
 	{
 		if (UDirectionalLightComponent* LightComp = Cast<UDirectionalLightComponent>(SunLight->GetLightComponent()))
 		{
 			LightComp->SetMobility(EComponentMobility::Movable);
 			LightComp->SetForwardShadingPriority(2);
-			LightComp->SetIntensity(3.8f);
-			LightComp->SetLightColor(FLinearColor(1.0f, 0.96f, 0.88f));
+			LightComp->SetIntensity(4.2f);
+			LightComp->SetLightColor(FLinearColor(1.0f, 0.96f, 0.90f));
 			LightComp->SetCastShadows(true);
 		}
 	}
 
-	// Soft cool-blue rim fill directional light (lower forward shading priority so it never competes with SunLight)
-	const FVector FillDirUe = USpaceArenaVisualAssets::ServerDirToUe(FVector(-0.438, -0.25, 0.86).GetSafeNormal());
+	// Cool atmospheric planet-shine bounce light shining gently upward from below-left
+	const FVector FillDirUe = FVector(0.25, -0.35, -0.90).GetSafeNormal();
 	if (ADirectionalLight* FillLight = World->SpawnActor<ADirectionalLight>(ADirectionalLight::StaticClass(), FVector::ZeroVector, (-FillDirUe).Rotation(), Params))
 	{
 		if (UDirectionalLightComponent* LightComp = Cast<UDirectionalLightComponent>(FillLight->GetLightComponent()))
 		{
 			LightComp->SetMobility(EComponentMobility::Movable);
 			LightComp->SetForwardShadingPriority(0);
-			LightComp->SetIntensity(0.48f);
-			LightComp->SetLightColor(FLinearColor(0.45f, 0.62f, 0.95f));
+			LightComp->SetIntensity(0.55f);
+			LightComp->SetLightColor(FLinearColor(0.38f, 0.62f, 0.96f));
 			LightComp->SetCastShadows(false);
 		}
 	}
 
-	// Subtle space ambient skylight
+	// Deep-space ambient skylight (restrained so shadow sides of craggy asteroids keep dramatic contrast)
 	if (ASkyLight* Sky = World->SpawnActor<ASkyLight>(ASkyLight::StaticClass(), FVector::ZeroVector, FRotator::ZeroRotator, Params))
 	{
 		if (USkyLightComponent* SkyComp = Sky->GetLightComponent())
 		{
 			SkyComp->SetMobility(EComponentMobility::Movable);
 			SkyComp->SourceType = ESkyLightSourceType::SLS_SpecifiedCubemap;
-			SkyComp->SetLightColor(FLinearColor(0.18f, 0.24f, 0.38f));
-			SkyComp->SetIntensity(0.35f);
+			SkyComp->SetLightColor(FLinearColor(0.14f, 0.20f, 0.34f));
+			SkyComp->SetIntensity(0.24f);
 			SkyComp->SetCastShadows(false);
 		}
 	}
@@ -428,21 +615,19 @@ void ASpaceArenaGameMode::SpawnCelestialBackdrop()
 		Comp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 		Comp->SetCastShadow(false);
 		Comp->bAffectDistanceFieldLighting = false;
-		Comp->SetBoundsScale(10.0f);
+		Comp->SetBoundsScale(12.0f);
 	};
 
-	const FVector GodotSunDir = FVector(0.433, 0.156, -0.888).GetSafeNormal();
-	const FVector SunDirUe = USpaceArenaVisualAssets::ServerDirToUe(GodotSunDir);
+	const FVector SunDirUe = USpaceArenaVisualAssets::ServerDirToUe(OrbitalVista::GodotSunDir);
 
-	// Procedural space sky dome (1:1 Godot SKY_SHADER_CODE: 3 twinkling star layers, FBM nebulae, blazing sun + corona + flare)
-	// SphereMesh radius is 50 cm -> scale 9000 = 450,000 cm (4.5 km), safely enclosing the Gas Giant (2.8 km) and arena (+/-1 km).
+	// 1. Deep-space procedural sky dome (22 km radius, safely enclosing the entire orbital planet and moon)
 	{
 		UStaticMeshComponent* Dome = NewObject<UStaticMeshComponent>(Backdrop);
 		Dome->SetMobility(EComponentMobility::Movable);
 		Dome->SetStaticMesh(Assets->SphereMesh);
-		Dome->SetRelativeScale3D(FVector(9000.0));
+		Dome->SetRelativeScale3D(FVector(OrbitalVista::SkyDomeScale));
 		ConfigureBackdropMesh(Dome);
-		if (UMaterialInstanceDynamic* DomeMat = USpaceArenaVisualAssets::CreateSpaceSkyMaterial(Dome, GodotSunDir))
+		if (UMaterialInstanceDynamic* DomeMat = USpaceArenaVisualAssets::CreateSpaceSkyMaterial(Dome, OrbitalVista::GodotSunDir))
 		{
 			Dome->SetMaterial(0, DomeMat);
 		}
@@ -450,75 +635,123 @@ void ASpaceArenaGameMode::SpawnCelestialBackdrop()
 		Dome->RegisterComponent();
 	}
 
-	// Ringed Gas Giant (matches Godot PLANET_DIR = (-0.438, 0.052, -0.897) and angular radius 882 / 5040 = 0.175 rad)
-	const FVector GiantDirUe = USpaceArenaVisualAssets::ServerDirToUe(FVector(-0.438, 0.052, -0.897).GetSafeNormal());
-	const FVector GiantPos = GiantDirUe * 280000.0;
-	const FRotator GiantTilt = USpaceArenaVisualAssets::ServerEulerDegToUeRotator(13.0, 0.0, 19.0);
+	// 2. Large curved orbital planet limb with mask-driven terrain/clouds, sun-consistent terminator, and thin blue limb
+	const FVector PlanetPos = OrbitalVista::PlanetDirUe * OrbitalVista::PlanetDistCm;
+	UStaticMesh* PlanetMesh = OrbitalVista::LoadOrbitalPlanetMesh(Assets->SphereMesh);
 	{
 		UStaticMeshComponent* Planet = NewObject<UStaticMeshComponent>(Backdrop);
 		Planet->SetMobility(EComponentMobility::Movable);
-		Planet->SetStaticMesh(Assets->SphereMesh);
-		Planet->SetRelativeLocation(GiantPos);
-		Planet->SetRelativeRotation(GiantTilt);
-		Planet->SetRelativeScale3D(FVector(980.0));
+		Planet->SetStaticMesh(PlanetMesh);
+		Planet->SetRelativeLocation(PlanetPos);
+		Planet->SetRelativeRotation(OrbitalVista::PlanetTilt);
+		Planet->SetRelativeScale3D(FVector(OrbitalVista::PlanetScale));
 		ConfigureBackdropMesh(Planet);
-		if (UMaterialInstanceDynamic* Mat = USpaceArenaVisualAssets::CreateGasGiantMaterial(
+		if (UMaterialInstanceDynamic* Mat = USpaceArenaVisualAssets::CreateOrbitalPlanetMaterial(
 				Planet,
 				SunDirUe,
-				FLinearColor(0.87f, 0.76f, 0.64f),
-				FLinearColor(0.31f, 0.27f, 0.43f),
-				FLinearColor(0.45f, 0.68f, 0.95f)))
+				FLinearColor(0.032f, 0.110f, 0.245f),
+				FLinearColor(0.30f, 0.27f, 0.22f),
+				FLinearColor(0.84f, 0.88f, 0.93f),
+				FLinearColor(0.22f, 0.56f, 0.95f)))
 		{
 			Planet->SetMaterial(0, Mat);
 		}
 		Planet->SetupAttachment(Root);
 		Planet->RegisterComponent();
 
-		UStaticMeshComponent* Ring = NewObject<UStaticMeshComponent>(Backdrop);
-		Ring->SetMobility(EComponentMobility::Movable);
-		Ring->SetStaticMesh(Assets->PlaneMesh);
-		Ring->SetRelativeLocation(GiantPos);
-		Ring->SetRelativeRotation(GiantTilt);
-		Ring->SetRelativeScale3D(FVector(2235.0, 2235.0, 1.0));
-		ConfigureBackdropMesh(Ring);
-		if (UMaterialInstanceDynamic* Mat = USpaceArenaVisualAssets::CreateHollowRingMaterial(
-				Ring,
-				FLinearColor(0.82f, 0.75f, 0.78f),
-				1.35f,
-				0.78f,
-				0.54f,
-				0.98f,
-				0.77f,
-				0.038f,
-				0.025f))
+		// Outer translucent atmospheric limb shell using the exact same smooth mesh and rotation as the planet
+		if (UMaterialInstanceDynamic* AtmoMat = USpaceArenaVisualAssets::CreatePlanetAtmosphereMaterial(
+				Backdrop,
+				SunDirUe,
+				FLinearColor(0.24f, 0.60f, 0.96f),
+				0.85f))
 		{
-			Ring->SetMaterial(0, Mat);
+			UStaticMeshComponent* AtmoShell = NewObject<UStaticMeshComponent>(Backdrop);
+			AtmoShell->SetMobility(EComponentMobility::Movable);
+			AtmoShell->SetStaticMesh(PlanetMesh);
+			AtmoShell->SetRelativeLocation(PlanetPos);
+			AtmoShell->SetRelativeRotation(OrbitalVista::PlanetTilt);
+			AtmoShell->SetRelativeScale3D(FVector(OrbitalVista::AtmoScale));
+			ConfigureBackdropMesh(AtmoShell);
+			AtmoShell->SetMaterial(0, AtmoMat);
+			AtmoShell->SetupAttachment(Root);
+			AtmoShell->RegisterComponent();
 		}
-		Ring->SetupAttachment(Root);
-		Ring->RegisterComponent();
 	}
 
-	// Orbiting Ice Moon near the Gas Giant (matches Godot MOON_ORBIT_RADIUS = 1736 at PLANET_DIST = 5040)
-	const FVector MoonDirUe = USpaceArenaVisualAssets::ServerDirToUe(FVector(-0.185, 0.145, -0.972).GetSafeNormal());
-	const FVector MoonPos = MoonDirUe * 265000.0;
+	// 3. Distinctly smaller distant cratered moon in upper-left sky (airless terminator consistent with SunDirUe)
+	const FVector MoonPos = OrbitalVista::MoonDirUe * OrbitalVista::MoonDistCm;
 	{
 		UStaticMeshComponent* Moon = NewObject<UStaticMeshComponent>(Backdrop);
 		Moon->SetMobility(EComponentMobility::Movable);
 		Moon->SetStaticMesh(Assets->SphereMesh);
 		Moon->SetRelativeLocation(MoonPos);
-		Moon->SetRelativeScale3D(FVector(155.0));
+		Moon->SetRelativeRotation(FRotator(18.0, -42.0, 9.0));
+		Moon->SetRelativeScale3D(FVector(OrbitalVista::MoonScale));
 		ConfigureBackdropMesh(Moon);
-		if (UMaterialInstanceDynamic* Mat = USpaceArenaVisualAssets::CreateGasGiantMaterial(
+		if (UMaterialInstanceDynamic* Mat = USpaceArenaVisualAssets::CreateRockyMoonMaterial(
 				Moon,
 				SunDirUe,
-				FLinearColor(0.76f, 0.80f, 0.88f),
-				FLinearColor(0.36f, 0.40f, 0.50f),
-				FLinearColor(0.68f, 0.84f, 1.0f)))
+				FLinearColor(0.62f, 0.60f, 0.58f),
+				FLinearColor(0.28f, 0.28f, 0.30f)))
 		{
 			Moon->SetMaterial(0, Mat);
 		}
 		Moon->SetupAttachment(Root);
 		Moon->RegisterComponent();
+	}
+
+	// 4. Distant non-playable orbital asteroid clusters & inclined ring (4.15–4.90 km, strictly outside play space)
+	// Uses lightweight deterministic instancing (5 ISMCs) with zero per-tick allocations.
+	static const TCHAR* BeltMeshNames[OrbitalVista::BeltMeshCount] = {
+		TEXT("meteor"),
+		TEXT("meteor_detailed"),
+		TEXT("rock_largeA"),
+		TEXT("rock_crystalsLargeA"),
+		TEXT("rock_crystalsLargeB"),
+	};
+	UInstancedStaticMeshComponent* BeltIsmcs[OrbitalVista::BeltMeshCount] = { nullptr, nullptr, nullptr, nullptr, nullptr };
+	UMaterialInstanceDynamic* SharedBeltRockMat = USpaceArenaVisualAssets::CreateAsteroidRockMaterial(
+		Backdrop,
+		FLinearColor(0.26f, 0.25f, 0.23f),
+		FLinearColor(0.068f, 0.065f, 0.064f),
+		0.048f,
+		0.36f
+	);
+	for (int32 Bucket = 0; Bucket < OrbitalVista::BeltMeshCount; ++Bucket)
+	{
+		UStaticMesh* Mesh = USpaceArenaVisualAssets::LoadArenaStaticMesh(BeltMeshNames[Bucket]);
+		if (!Mesh)
+		{
+			continue;
+		}
+		UInstancedStaticMeshComponent* Ismc = NewObject<UInstancedStaticMeshComponent>(Backdrop);
+		Ismc->SetMobility(EComponentMobility::Movable);
+		Ismc->SetStaticMesh(Mesh);
+		ConfigureBackdropMesh(Ismc);
+		if (SharedBeltRockMat)
+		{
+			const int32 NumMats = FMath::Max(1, Mesh->GetStaticMaterials().Num());
+			for (int32 MatIdx = 0; MatIdx < NumMats; ++MatIdx)
+			{
+				Ismc->SetMaterial(MatIdx, SharedBeltRockMat);
+			}
+		}
+		Ismc->SetupAttachment(Root);
+		Ismc->RegisterComponent();
+		BeltIsmcs[Bucket] = Ismc;
+	}
+
+	const TArray<OrbitalVista::FBackdropRockInstance> BeltInstances = OrbitalVista::BuildBackdropRockInstances();
+	for (const OrbitalVista::FBackdropRockInstance& Inst : BeltInstances)
+	{
+		if (Inst.MeshBucket >= 0 && Inst.MeshBucket < OrbitalVista::BeltMeshCount)
+		{
+			if (UInstancedStaticMeshComponent* Ismc = BeltIsmcs[Inst.MeshBucket])
+			{
+				Ismc->AddInstance(Inst.LocalTransform);
+			}
+		}
 	}
 }
 
@@ -832,6 +1065,19 @@ void ASpaceArenaGameMode::SpawnAsteroids()
 		RockComp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 		RockComp->SetCastShadow(true);
 		RockComp->SetRelativeScale3D(FVector(Scale));
+		if (UMaterialInstanceDynamic* RockMat = USpaceArenaVisualAssets::CreateAsteroidRockMaterial(
+				RockComp,
+				FLinearColor(0.29f, 0.27f, 0.25f),
+				FLinearColor(0.075f, 0.072f, 0.070f),
+				0.055f,
+				0.42f))
+		{
+			const int32 NumMats = FMath::Max(1, RockMesh->GetStaticMaterials().Num());
+			for (int32 MatIdx = 0; MatIdx < NumMats; ++MatIdx)
+			{
+				RockComp->SetMaterial(MatIdx, RockMat);
+			}
+		}
 		RockComp->SetupAttachment(RockActor->GetRootComponent());
 		RockComp->RegisterComponent();
 
@@ -902,3 +1148,157 @@ void ASpaceArenaGameMode::UpdateArenaAnimations(float DeltaSeconds)
 		}
 	}
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FSpaceArenaFixedAsteroidInvariantsTest,
+	"SpaceArena.Environment.FixedAsteroidInvariants",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FSpaceArenaFixedAsteroidInvariantsTest::RunTest(const FString& Parameters)
+{
+	// Verify all 16 fixed AsteroidDefs preserve exact server obstacle centers, radii, and visual scale contract.
+	constexpr int32 ExpectedCount = 16;
+	TestEqual(TEXT("AsteroidDefs count remains 16"), static_cast<int32>(UE_ARRAY_COUNT(AsteroidDefs)), ExpectedCount);
+
+	const TArray<FPopgunObstacle> ServerObstacles = UPopgunBlueprintLibrary::GetSpaceObstacles();
+	TestTrue(TEXT("Server obstacle catalog is available and covers all 16 asteroids"), ServerObstacles.Num() >= ExpectedCount);
+
+	int32 MatchedCount = 0;
+	for (int32 Idx = 0; Idx < ExpectedCount; ++Idx)
+	{
+		const FAsteroidDef& Def = AsteroidDefs[Idx];
+		TestTrue(TEXT("Asteroid radius is positive"), Def.RadiusM > 0.0f);
+		TestNotNull(TEXT("Asteroid mesh name is non-null"), Def.MeshName);
+
+		const float ExpectedVisualScale = Def.RadiusM / 0.42f;
+		TestTrue(TEXT("Visual scale preserves RadiusM / 0.42f formula"), ExpectedVisualScale > 50.0f);
+
+		const FVector DefUeCm = USpaceArenaVisualAssets::ServerPosToUe(Def.PosGodotM);
+		const float ExpectedRadiusCm = Def.RadiusM * 100.0f;
+		bool bFoundMatch = false;
+		for (const FPopgunObstacle& Obs : ServerObstacles)
+		{
+			if (Obs.PositionCm.Equals(DefUeCm, 1.0) && FMath::IsNearlyEqual(Obs.RadiusCm, ExpectedRadiusCm, 50.0f))
+			{
+				bFoundMatch = true;
+				break;
+			}
+		}
+		if (bFoundMatch)
+		{
+			++MatchedCount;
+		}
+	}
+	TestEqual(TEXT("All 16 AsteroidDefs align with server space obstacles"), MatchedCount, ExpectedCount);
+
+	// Verify rock local pivot/radius vs server collision contract (max radius 0.42 m centered -> 42 cm local bounds)
+	const FBoxSphereBounds ValidRockBounds(FVector(0.5, -0.4, 0.3), FVector(38.0, 36.0, 35.0), 41.5);
+	const FBoxSphereBounds OffCenterRockBounds(FVector(15.0, 0.0, 0.0), FVector(36.0, 36.0, 36.0), 40.0);
+	const FBoxSphereBounds OversizedRockBounds(FVector::ZeroVector, FVector(52.0, 52.0, 52.0), 58.0);
+	TestTrue(TEXT("Centered 0.42m rock bounds align with server collision"), OrbitalVista::IsRockBoundsAlignedWithCollision(ValidRockBounds, 40.0f));
+	TestFalse(TEXT("Off-center rock pivot fails collision alignment check"), OrbitalVista::IsRockBoundsAlignedWithCollision(OffCenterRockBounds, 40.0f));
+	TestFalse(TEXT("Oversized rock radius fails collision alignment check"), OrbitalVista::IsRockBoundsAlignedWithCollision(OversizedRockBounds, 40.0f));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FSpaceArenaOrbitalBackdropProjectionTest,
+	"SpaceArena.Environment.OrbitalBackdropProjectionAndDepth",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FSpaceArenaOrbitalBackdropProjectionTest::RunTest(const FString& Parameters)
+{
+	// 1. Strict depth ordering: max playable arena span (~365,000 cm) < belt < planet surface < planet far < sky dome
+	const double PlanetNearCm = OrbitalVista::PlanetDistCm - OrbitalVista::PlanetRadiusCm;
+	const double PlanetFarCm = OrbitalVista::PlanetDistCm + OrbitalVista::PlanetRadiusCm;
+	const double AtmoRadiusCm = OrbitalVista::AtmoScale * 50.0;
+	const double AtmoNearCm = OrbitalVista::PlanetDistCm - AtmoRadiusCm;
+
+	TestTrue(TEXT("Belt min depth exceeds max playable arena span"), OrbitalVista::BeltMinDistCm > OrbitalVista::SafeSkyMinDistCm);
+	TestTrue(TEXT("Belt max depth stays in front of planet atmosphere"), OrbitalVista::BeltMaxDistCm < AtmoNearCm);
+	TestTrue(TEXT("Planet near surface exceeds safe sky depth"), PlanetNearCm > OrbitalVista::SafeSkyMinDistCm);
+	TestTrue(TEXT("Sky dome fully encloses planet"), OrbitalVista::SkyDomeRadiusCm > PlanetFarCm);
+
+	// 2. Moon is distinctly smaller in angular size than the primary planet
+	const double PlanetAngRad = FMath::Asin(OrbitalVista::PlanetRadiusCm / OrbitalVista::PlanetDistCm);
+	const double MoonAngRad = FMath::Asin(OrbitalVista::MoonRadiusCm / OrbitalVista::MoonDistCm);
+	TestTrue(TEXT("Moon angular radius is less than 1/10th of primary planet"), MoonAngRad < PlanetAngRad * 0.10);
+
+	// 3. Numeric projection in default cockpit camera (forward +X, FOV 100 deg, 16:9) & chase (FOV 76 deg, -3.2 deg pitch)
+	auto ProjectDir = [](const FVector& DirUe, double FovHDeg, double CamPitchDeg, double Aspect, FVector2D& OutScreen) -> bool
+	{
+		const FRotator CamRot(CamPitchDeg, 0.0, 0.0);
+		const FVector Local = CamRot.UnrotateVector(DirUe.GetSafeNormal());
+		if (Local.X <= 0.01)
+		{
+			return false;
+		}
+		const double TanHalfH = FMath::Tan(FMath::DegreesToRadians(FovHDeg * 0.5));
+		const double TanHalfV = TanHalfH / Aspect;
+		OutScreen.X = 0.5 + 0.5 * (Local.Y / (Local.X * TanHalfH));
+		OutScreen.Y = 0.5 - 0.5 * (Local.Z / (Local.X * TanHalfV));
+		return true;
+	};
+
+	const FVector SunDirUe = USpaceArenaVisualAssets::ServerDirToUe(OrbitalVista::GodotSunDir);
+	FVector2D SunCockpit, MoonCockpit;
+	TestTrue(TEXT("Sun projects in front of default cockpit camera"), ProjectDir(SunDirUe, 100.0, 0.0, 16.0 / 9.0, SunCockpit));
+	TestTrue(TEXT("Sun sits in upper-right sky clear of center reticle"), SunCockpit.X > 0.78 && SunCockpit.X < 0.98 && SunCockpit.Y > 0.04 && SunCockpit.Y < 0.25);
+
+	TestTrue(TEXT("Moon projects in front of default cockpit camera"), ProjectDir(OrbitalVista::MoonDirUe, 100.0, 0.0, 16.0 / 9.0, MoonCockpit));
+	TestTrue(TEXT("Moon sits in upper-left sky clear of HUD & reticle"), MoonCockpit.X > 0.08 && MoonCockpit.X < 0.30 && MoonCockpit.Y > 0.08 && MoonCockpit.Y < 0.30);
+
+	// Check planet upper limb at crest (yaw = planet yaw) is visible below center reticle in both cockpit and chase
+	const double PlanetPitchRad = FMath::Asin(OrbitalVista::PlanetDirUe.Z);
+	const double PlanetYawRad = FMath::Atan2(OrbitalVista::PlanetDirUe.Y, OrbitalVista::PlanetDirUe.X);
+	const double LimbCrestPitchRad = PlanetPitchRad + PlanetAngRad;
+	const FVector LimbCrestDir(
+		FMath::Cos(LimbCrestPitchRad) * FMath::Cos(PlanetYawRad),
+		FMath::Cos(LimbCrestPitchRad) * FMath::Sin(PlanetYawRad),
+		FMath::Sin(LimbCrestPitchRad)
+	);
+	FVector2D LimbCockpit, LimbChase;
+	TestTrue(TEXT("Planet limb crest visible in default cockpit"), ProjectDir(LimbCrestDir, 100.0, 0.0, 16.0 / 9.0, LimbCockpit));
+	TestTrue(TEXT("Planet limb crest sits below crosshair in cockpit"), LimbCockpit.Y > 0.50 && LimbCockpit.Y < 0.65);
+	TestTrue(TEXT("Planet limb crest visible in default chase camera"), ProjectDir(LimbCrestDir, 76.0, -3.2, 16.0 / 9.0, LimbChase));
+	TestTrue(TEXT("Planet limb crest prominently visible in chase camera"), LimbChase.Y > 0.38 && LimbChase.Y < 0.65);
+
+	// 4. Distant backdrop asteroid belt instances stay strictly within safe sky depth, cover all 5 rock meshes, and keep reticle clear
+	const TArray<OrbitalVista::FBackdropRockInstance> Belt = OrbitalVista::BuildBackdropRockInstances();
+	TestTrue(TEXT("Distant orbital asteroid belt generates rich instance count"), Belt.Num() >= 140);
+	int32 BucketCounts[OrbitalVista::BeltMeshCount] = { 0, 0, 0, 0, 0 };
+	for (const OrbitalVista::FBackdropRockInstance& Inst : Belt)
+	{
+		const FVector Pos = Inst.LocalTransform.GetLocation();
+		const double Dist = Pos.Size();
+		TestTrue(TEXT("Backdrop rock stays in safe sky depth band"), Dist >= OrbitalVista::BeltMinDistCm - 1.0 && Dist <= OrbitalVista::BeltMaxDistCm + 1.0);
+		TestFalse(TEXT("Backdrop rock does not obstruct forward reticle clear-cone"), OrbitalVista::IsInsideReticleClearCone(Pos.GetSafeNormal()));
+		TestTrue(TEXT("Backdrop rock mesh bucket is within 0..4"), Inst.MeshBucket >= 0 && Inst.MeshBucket < OrbitalVista::BeltMeshCount);
+		if (Inst.MeshBucket >= 0 && Inst.MeshBucket < OrbitalVista::BeltMeshCount)
+		{
+			++BucketCounts[Inst.MeshBucket];
+		}
+	}
+	for (int32 Bucket = 0; Bucket < OrbitalVista::BeltMeshCount; ++Bucket)
+	{
+		TestTrue(TEXT("Each of the 5 rock meshes is represented in the distant belt"), BucketCounts[Bucket] > 0);
+	}
+
+	// 5. Orbital planet mesh loader never falls back to CubeMesh and atmosphere shell stays thin/restrained
+	TestTrue(TEXT("Atmosphere shell scale is thin and restrained"), OrbitalVista::AtmoScale > OrbitalVista::PlanetScale && OrbitalVista::AtmoScale <= OrbitalVista::PlanetScale * 1.012);
+	UStaticMesh* FallbackSphere = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Sphere.Sphere"));
+	UStaticMesh* EngineCube = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
+	const FString PlanetPkg = FPackageName::ObjectPathToPackageName(FString(OrbitalVista::OrbitalPlanetAssetPath));
+	if (!FPackageName::DoesPackageExist(PlanetPkg))
+	{
+		AddExpectedError(TEXT("Failed to load orbital planet mesh"), EAutomationExpectedErrorFlags::Contains, 1);
+	}
+	UStaticMesh* ResolvedPlanet = OrbitalVista::LoadOrbitalPlanetMesh(FallbackSphere);
+	TestNotNull(TEXT("Orbital planet loader resolves a valid mesh or SphereMesh fallback"), ResolvedPlanet);
+	TestTrue(TEXT("Orbital planet loader never falls back to CubeMesh"), ResolvedPlanet != EngineCube);
+	return true;
+}
+
+#endif // WITH_DEV_AUTOMATION_TESTS

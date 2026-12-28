@@ -55,6 +55,13 @@ public:
 	FVector2D GetLastConsumedMouseDelta() const { return LastConsumedMouseDelta; }
 	bool IsCockpitCamera() const { return bCockpitView; }
 	bool IsCockpitView() const { return bCockpitView; }
+	bool IsViperClass() const { return (ShipClassIndex % 4) == 0; }
+	bool HasLoadedCockpitMesh() const;
+	bool IsUsing3DCockpit() const;
+	FTransform GetCameraWorldTransform() const;
+	float GetCameraFovDeg() const;
+	static bool Evaluate3DCockpitVisible(bool bInCockpitView, bool bInMenuVisible, bool bInLocalDead, int32 InShipClassIndex, bool bHasLoadedMesh);
+	static void GetChaseCameraParamsForClass(int32 InShipClassIndex, float& OutBaseArm, float& OutBoostArm, float& OutBaseZ);
 	bool IsMenuVisible() const { return bMenuVisible; }
 	bool AreBotsEnabled() const { return bBotsEnabled; }
 	int32 GetDesiredBotCount() const { return DesiredBotCount; }
@@ -111,7 +118,8 @@ public:
 	int32 GetMaxMissiles() const { return MaxMissiles; }
 	float GetMissileRegenProgress() const { return MissileRegenProgress; }
 	float GetMissileLockProgress() const { return MissileLockProgress; }
-	bool IsMissileLocked() const { return MissileLockProgress >= 1.0f && LockedTargetId >= 0; }
+	float GetMissileLockRemainingSeconds() const { return IsMissileLocked() ? MissileLockRemainingSec : 0.0f; }
+	bool IsMissileLocked() const { return LockedTargetId >= 0 && MissileLockProgress >= 1.0f && MissileLockRemainingSec > 0.0f; }
 	int64 GetLockedTargetId() const { return LockedTargetId; }
 	float GetMissileWarningTimer() const { return MissileWarningTimer; }
 	const FString& GetMissileWarningText() const { return MissileWarningText; }
@@ -224,6 +232,7 @@ private:
 	void ApplyMouseCapture(bool bCapture);
 	void ResetSteeringAndCameraState(bool bSnapChaseCam = true);
 	void ApplyCameraMode(float DeltaSeconds);
+	void UpdateCockpitMeshVisibility();
 	void ApplyBotSettings();
 	void RebuildOwnShipVisual();
 	void UpdateLocalThrusterPlumes();
@@ -256,6 +265,11 @@ private:
 	void DamageLocalPlayer(float Damage, const FVector& HitPosCm, bool bIsServerReconcile = false);
 	void TriggerLocalDeath(const FVector& ExplosionPosCm);
 	void ResetMissileLock(int64 NewTargetId = -1);
+	void ClearMissileLockProgress();
+	bool IsMissileGameplayActive() const;
+	bool HasContinuousMissileLockTick() const;
+	bool IsTargetInCameraViewport(const FVector& TargetPosCm) const;
+	bool IsSelectedTargetMissileLockEligible() const;
 	void UpdateMissileLockAndRack(float DeltaSeconds);
 	void TryFireHomingMissile();
 	void UpdateHomingMissiles(float DeltaSeconds);
@@ -284,6 +298,9 @@ private:
 
 	UPROPERTY(VisibleAnywhere)
 	TObjectPtr<UCameraComponent> Camera;
+
+	UPROPERTY(VisibleAnywhere)
+	TObjectPtr<UStaticMeshComponent> CockpitMesh;
 
 	UPROPERTY(VisibleAnywhere)
 	TObjectPtr<UPopgunClientComponent> PopgunClient;
@@ -385,10 +402,16 @@ private:
 	float MissileCooldown = 0.0f;
 	int64 LockedTargetId = -1;
 	float MissileLockProgress = 0.0f;
+	float MissileLockRemainingSec = 0.0f;
+	uint64 LastMissileLockUpdateFrame = MAX_uint64;
+	double LastMissileLockWorldTimeSec = -1.0;
 	float LockBeepTimer = 0.0f;
-	bool bLockAcquiredPlayed = false;
 	float MissileWarningTimer = 0.0f;
 	FString MissileWarningText;
+
+#if WITH_DEV_AUTOMATION_TESTS
+	friend struct FSpaceArenaMissileLockTestAccess;
+#endif
 
 	// Preferences & UI state
 	FString ConfiguredServerAddress = TEXT("127.0.0.1:7777");

@@ -151,9 +151,15 @@ TArray<FVector> USpaceArenaVisualAssets::GetExhaustOffsetsUeCm(const FString& Mo
 		AddGodot(0.0, 0.01, 1.32);
 		AddGodot(1.10, 0.01, 1.24);
 	}
+	else if (ModelKey == TEXT("vanguard_viper"))
+	{
+		// Exact UE cm nozzle centers for SM_vanguard_viper (already in UE space, no Godot conversion)
+		Out.Add(FVector(-130.92f, -46.04f, 1.44f));
+		Out.Add(FVector(-130.92f, 46.04f, 1.44f));
+	}
 	else
 	{
-		// vanguard_viper / vanguard_ally default
+		// vanguard_ally and default fallback
 		AddGodot(-0.36, 0.01, 1.35);
 		AddGodot(0.36, 0.01, 1.35);
 	}
@@ -334,6 +340,20 @@ UStaticMesh* USpaceArenaVisualAssets::LoadShipStaticMesh(
 	return LoadStaticMeshLazy(PackagePath, ObjectPath, Assets ? Assets->ConeMesh.Get() : nullptr);
 }
 
+UStaticMesh* USpaceArenaVisualAssets::LoadViperCockpitStaticMesh()
+{
+	if (IsEngineExitRequested() || !UObjectInitialized())
+	{
+		return nullptr;
+	}
+
+	return LoadStaticMeshLazy(
+		TEXT("/Game/Models/Ships/SM_vanguard_viper_cockpit"),
+		TEXT("/Game/Models/Ships/SM_vanguard_viper_cockpit.SM_vanguard_viper_cockpit"),
+		nullptr
+	);
+}
+
 UStaticMesh* USpaceArenaVisualAssets::LoadArenaStaticMesh(const FString& AssetBaseName)
 {
 	if (IsEngineExitRequested() || !UObjectInitialized())
@@ -395,6 +415,48 @@ UMaterialInstanceDynamic* USpaceArenaVisualAssets::CreateAdditiveGlowMaterial(
 	if (Dyn)
 	{
 		Dyn->SetVectorParameterValue(TEXT("Color"), Color);
+		Dyn->SetScalarParameterValue(TEXT("Intensity"), Intensity);
+	}
+	return Dyn;
+}
+
+UMaterialInstanceDynamic* USpaceArenaVisualAssets::CreateViperPlasmaGlowMaterial(
+	UObject* Outer,
+	const FLinearColor& CoreColor,
+	const FLinearColor& HaloColor,
+	float Intensity
+)
+{
+	if (!Outer)
+	{
+		return nullptr;
+	}
+
+	const USpaceArenaVisualAssets* Assets = GetDefault<USpaceArenaVisualAssets>();
+	UMaterialInterface* Base = LoadMaterialLazy(
+		TEXT("/Game/Materials/M_ViperPlasmaGlow"),
+		TEXT("/Game/Materials/M_ViperPlasmaGlow.M_ViperPlasmaGlow")
+	);
+	if (!Base || (Assets && Base == Assets->BasicMaterial.Get()))
+	{
+		static bool bLoggedMissingPlasmaMat = false;
+		if (!bLoggedMissingPlasmaMat)
+		{
+			bLoggedMissingPlasmaMat = true;
+			UE_LOG(
+				LogTemp,
+				Warning,
+				TEXT("SpaceArenaVisualAssets: /Game/Materials/M_ViperPlasmaGlow missing; skipping Viper aperture glow to avoid opaque fallback square")
+			);
+		}
+		return nullptr;
+	}
+
+	UMaterialInstanceDynamic* Dyn = UMaterialInstanceDynamic::Create(Base, Outer);
+	if (Dyn)
+	{
+		Dyn->SetVectorParameterValue(TEXT("CoreColor"), CoreColor);
+		Dyn->SetVectorParameterValue(TEXT("HaloColor"), HaloColor);
 		Dyn->SetScalarParameterValue(TEXT("Intensity"), Intensity);
 	}
 	return Dyn;
@@ -463,6 +525,152 @@ UMaterialInstanceDynamic* USpaceArenaVisualAssets::CreateGasGiantMaterial(
 		Dyn->SetVectorParameterValue(TEXT("RimColor"), RimColor);
 		// Fallback color if BasicShapeMaterial was returned
 		Dyn->SetVectorParameterValue(TEXT("Color"), ColorA);
+	}
+	return Dyn;
+}
+
+UMaterialInstanceDynamic* USpaceArenaVisualAssets::CreateOrbitalPlanetMaterial(
+	UObject* Outer,
+	const FVector& UeSunDir,
+	const FLinearColor& OceanColor,
+	const FLinearColor& LandColor,
+	const FLinearColor& CloudColor,
+	const FLinearColor& AtmosphereColor
+)
+{
+	if (!Outer)
+	{
+		return nullptr;
+	}
+
+	const USpaceArenaVisualAssets* Assets = GetDefault<USpaceArenaVisualAssets>();
+	UMaterialInterface* Base = LoadMaterialLazy(
+		TEXT("/Game/Materials/M_OrbitalPlanet"),
+		TEXT("/Game/Materials/M_OrbitalPlanet.M_OrbitalPlanet")
+	);
+	if (!Base || (Assets && Base == Assets->BasicMaterial.Get()))
+	{
+		// Graceful fallback before controlled reimport creates /Game/Materials/M_OrbitalPlanet
+		return CreateGasGiantMaterial(Outer, UeSunDir, CloudColor, OceanColor, AtmosphereColor);
+	}
+
+	UMaterialInstanceDynamic* Dyn = UMaterialInstanceDynamic::Create(Base, Outer);
+	if (Dyn)
+	{
+		const FVector SunNorm = UeSunDir.GetSafeNormal();
+		Dyn->SetVectorParameterValue(TEXT("SunDir"), FLinearColor(SunNorm.X, SunNorm.Y, SunNorm.Z, 1.0f));
+		Dyn->SetVectorParameterValue(TEXT("OceanColor"), OceanColor);
+		Dyn->SetVectorParameterValue(TEXT("LandColor"), LandColor);
+		Dyn->SetVectorParameterValue(TEXT("CloudColor"), CloudColor);
+		Dyn->SetVectorParameterValue(TEXT("AtmosphereColor"), AtmosphereColor);
+	}
+	return Dyn;
+}
+
+UMaterialInstanceDynamic* USpaceArenaVisualAssets::CreatePlanetAtmosphereMaterial(
+	UObject* Outer,
+	const FVector& UeSunDir,
+	const FLinearColor& AtmosphereColor,
+	float Intensity
+)
+{
+	if (!Outer)
+	{
+		return nullptr;
+	}
+
+	const USpaceArenaVisualAssets* Assets = GetDefault<USpaceArenaVisualAssets>();
+	UMaterialInterface* Base = LoadMaterialLazy(
+		TEXT("/Game/Materials/M_PlanetAtmosphere"),
+		TEXT("/Game/Materials/M_PlanetAtmosphere.M_PlanetAtmosphere")
+	);
+	if (!Base || (Assets && Base == Assets->BasicMaterial.Get()))
+	{
+		// Never fall back to an opaque BasicShapeMaterial on the outer atmosphere shell
+		return nullptr;
+	}
+
+	UMaterialInstanceDynamic* Dyn = UMaterialInstanceDynamic::Create(Base, Outer);
+	if (Dyn)
+	{
+		const FVector SunNorm = UeSunDir.GetSafeNormal();
+		Dyn->SetVectorParameterValue(TEXT("SunDir"), FLinearColor(SunNorm.X, SunNorm.Y, SunNorm.Z, 1.0f));
+		Dyn->SetVectorParameterValue(TEXT("AtmosphereColor"), AtmosphereColor);
+		Dyn->SetScalarParameterValue(TEXT("Intensity"), Intensity);
+	}
+	return Dyn;
+}
+
+UMaterialInstanceDynamic* USpaceArenaVisualAssets::CreateRockyMoonMaterial(
+	UObject* Outer,
+	const FVector& UeSunDir,
+	const FLinearColor& HighlandColor,
+	const FLinearColor& MareColor
+)
+{
+	if (!Outer)
+	{
+		return nullptr;
+	}
+
+	const USpaceArenaVisualAssets* Assets = GetDefault<USpaceArenaVisualAssets>();
+	UMaterialInterface* Base = LoadMaterialLazy(
+		TEXT("/Game/Materials/M_RockyMoon"),
+		TEXT("/Game/Materials/M_RockyMoon.M_RockyMoon")
+	);
+	if (!Base || (Assets && Base == Assets->BasicMaterial.Get()))
+	{
+		return CreateGasGiantMaterial(
+			Outer,
+			UeSunDir,
+			HighlandColor,
+			MareColor,
+			FLinearColor(0.32f, 0.36f, 0.44f)
+		);
+	}
+
+	UMaterialInstanceDynamic* Dyn = UMaterialInstanceDynamic::Create(Base, Outer);
+	if (Dyn)
+	{
+		const FVector SunNorm = UeSunDir.GetSafeNormal();
+		Dyn->SetVectorParameterValue(TEXT("SunDir"), FLinearColor(SunNorm.X, SunNorm.Y, SunNorm.Z, 1.0f));
+		Dyn->SetVectorParameterValue(TEXT("HighlandColor"), HighlandColor);
+		Dyn->SetVectorParameterValue(TEXT("MareColor"), MareColor);
+	}
+	return Dyn;
+}
+
+UMaterialInstanceDynamic* USpaceArenaVisualAssets::CreateAsteroidRockMaterial(
+	UObject* Outer,
+	const FLinearColor& BaseTint,
+	const FLinearColor& CreviceTint,
+	float DetailScale,
+	float NormalStrength
+)
+{
+	if (!Outer)
+	{
+		return nullptr;
+	}
+
+	const USpaceArenaVisualAssets* Assets = GetDefault<USpaceArenaVisualAssets>();
+	UMaterialInterface* Base = LoadMaterialLazy(
+		TEXT("/Game/Materials/M_AsteroidRock"),
+		TEXT("/Game/Materials/M_AsteroidRock.M_AsteroidRock")
+	);
+	if (!Base || (Assets && Base == Assets->BasicMaterial.Get()))
+	{
+		// Keep imported GLB rock materials intact until /Game/Materials/M_AsteroidRock is imported
+		return nullptr;
+	}
+
+	UMaterialInstanceDynamic* Dyn = UMaterialInstanceDynamic::Create(Base, Outer);
+	if (Dyn)
+	{
+		Dyn->SetVectorParameterValue(TEXT("BaseTint"), BaseTint);
+		Dyn->SetVectorParameterValue(TEXT("CreviceTint"), CreviceTint);
+		Dyn->SetScalarParameterValue(TEXT("DetailScale"), DetailScale);
+		Dyn->SetScalarParameterValue(TEXT("NormalStrength"), NormalStrength);
 	}
 	return Dyn;
 }

@@ -26,6 +26,8 @@ const TOKEN_TIMEOUT_SECS: i32 = 15;
 pub const DEV_PROTOCOL_ID: u64 = 0x504F_5047_554E_0001;
 /// DEV ONLY: well-known private key for locally built connect tokens. Never ship.
 pub const DEV_PRIVATE_KEY: PrivateKey = *b"popgun-dev-only-key-0123456789ab";
+/// Bit 63 is reserved for WebTransport client IDs so they never collide with netcode UDP IDs.
+pub const WT_CLIENT_ID_BIT: u64 = 1 << 63;
 
 /// Private key shared by token issuer and servers.
 pub type PrivateKey = [u8; NETCODE_KEY_BYTES];
@@ -87,6 +89,7 @@ pub fn dev_connect_token(
     server_addr: SocketAddr,
     private_key: &PrivateKey,
 ) -> Result<ConnectToken, NetError> {
+    let client_id = client_id & !WT_CLIENT_ID_BIT;
     ConnectToken::generate(
         unix_now()?,
         protocol_id,
@@ -162,10 +165,22 @@ impl NetServer {
         while let Some(event) = self.server.get_event() {
             match event {
                 ServerEvent::ClientConnected { client_id } => {
+                    if (client_id & WT_CLIENT_ID_BIT) != 0 {
+                        // Bit 63 is reserved for WebTransport sessions; reject immediately
+                        // without surfacing Connected so Instance never mixes namespaces.
+                        self.server.disconnect(client_id);
+                        continue;
+                    }
                     self.stats.insert(client_id, LinkStats::default());
                     events.push(ServerNetEvent::Connected(client_id));
                 }
                 ServerEvent::ClientDisconnected { client_id, reason } => {
+                    if (client_id & WT_CLIENT_ID_BIT) != 0 {
+                        // Suppress follow-up disconnect for rejected bit-63 tokens so Instance
+                        // cannot drop a live WebTransport client sharing the same numeric ID.
+                        self.stats.remove(&client_id);
+                        continue;
+                    }
                     events.push(ServerNetEvent::Disconnected(client_id, describe(&reason)));
                 }
             }
@@ -181,7 +196,7 @@ impl NetServer {
     }
 
     pub fn broadcast(&mut self, channel: Channel, bytes: &[u8]) {
-        for client in self.server.clients_id() {
+        for client in self.clients() {
             self.send(client, channel, bytes.to_vec());
         }
     }
@@ -208,7 +223,11 @@ impl NetServer {
     }
 
     pub fn clients(&self) -> Vec<u64> {
-        self.server.clients_id()
+        self.server
+            .clients_id()
+            .into_iter()
+            .filter(|id| (*id & WT_CLIENT_ID_BIT) == 0)
+            .collect()
     }
 
     pub fn link_stats(&self, client: u64) -> Option<LinkStats> {
@@ -254,6 +273,7 @@ impl NetClient {
         client_id: u64,
         private_key: &PrivateKey,
     ) -> Result<Self, NetError> {
+        let client_id = client_id & !WT_CLIENT_ID_BIT;
         Self::connect(dev_connect_token(
             protocol_id,
             client_id,
@@ -380,4 +400,109 @@ fn disable_udp_connreset(socket: &UdpSocket) -> std::io::Result<()> {
 #[cfg(not(windows))]
 fn disable_udp_connreset(_socket: &UdpSocket) -> std::io::Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::time::Instant;
+
+    #[test]
+    fn dev_connect_token_and_connect_dev_clear_wt_client_id_bit() {
+        let mut server = NetServer::bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            vec![],
+            DEV_PROTOCOL_ID,
+            DEV_PRIVATE_KEY,
+        )
+        .expect("bind server");
+        let addr = server.local_addr().expect("local addr");
+
+        let raw_id = WT_CLIENT_ID_BIT | 0x1234;
+        let mut client =
+            NetClient::connect_dev(addr, DEV_PROTOCOL_ID, raw_id, &DEV_PRIVATE_KEY).expect("dev");
+        assert_eq!(client.client_id(), 0x1234);
+        assert_eq!(client.client_id() & WT_CLIENT_ID_BIT, 0);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut connected_id = None;
+        while Instant::now() < deadline && connected_id.is_none() {
+            let dt = Duration::from_millis(16);
+            client.update(dt).expect("client update");
+            client.flush().expect("client flush");
+            for ev in server.update(dt).expect("server update") {
+                if let ServerNetEvent::Connected(id) = ev {
+                    connected_id = Some(id);
+                }
+            }
+            server.flush();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(connected_id, Some(0x1234));
+    }
+
+    #[test]
+    fn net_server_rejects_raw_wt_bit_connect_token_without_events() {
+        let mut server = NetServer::bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            vec![],
+            DEV_PROTOCOL_ID,
+            DEV_PRIVATE_KEY,
+        )
+        .expect("bind server");
+        let addr = server.local_addr().expect("local addr");
+
+        let forged_id = WT_CLIENT_ID_BIT | 77;
+        let token = ConnectToken::generate(
+            unix_now().expect("unix now"),
+            DEV_PROTOCOL_ID,
+            TOKEN_EXPIRE_SECS,
+            forged_id,
+            TOKEN_TIMEOUT_SECS,
+            vec![addr],
+            None,
+            &DEV_PRIVATE_KEY,
+        )
+        .expect("raw token");
+
+        let mut client = NetClient::connect(token).expect("connect raw token");
+        assert_eq!(client.client_id(), forged_id);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut observed_events = Vec::new();
+        let mut client_disconnected = false;
+        while Instant::now() < deadline {
+            let dt = Duration::from_millis(16);
+            client.update(dt).expect("client update");
+            client.flush().expect("client flush");
+            observed_events.extend(server.update(dt).expect("server update"));
+            server.flush();
+            assert!(
+                !server.clients().contains(&forged_id),
+                "bit-63 client must never appear in NetServer::clients()"
+            );
+            if client.is_disconnected() {
+                client_disconnected = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Pump a few more ticks to ensure the server-side disconnect event is also suppressed.
+        for _ in 0..5 {
+            observed_events.extend(server.update(Duration::from_millis(16)).expect("update"));
+            server.flush();
+        }
+
+        assert!(
+            client_disconnected,
+            "forged bit-63 UDP client should be disconnected"
+        );
+        assert!(
+            observed_events.is_empty(),
+            "expected no Connected/Disconnected events for bit-63 UDP client, got: {observed_events:?}"
+        );
+        assert!(server.clients().is_empty());
+    }
 }

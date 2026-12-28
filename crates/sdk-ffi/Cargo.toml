@@ -13,7 +13,6 @@ crate-type = ["cdylib", "rlib"]
 workspace = true
 
 [dependencies]
-net = { path = "../net" }
 protocol = { path = "../protocol" }
 sim = { path = "../sim" }
 rules-fps = { path = "../rules-fps", optional = true }
@@ -21,6 +20,9 @@ rules-moba = { path = "../rules-moba", optional = true }
 rules-space = { path = "../rules-space", optional = true }
 rules-survival = { path = "../rules-survival", optional = true }
 rules-test = { path = "../rules-test", optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+net = { path = "../net" }
 
 [features]
 default = ["genre-space", "genre-fps", "genre-moba", "genre-survival", "genre-test"]

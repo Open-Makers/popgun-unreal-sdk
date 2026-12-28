@@ -1,24 +1,26 @@
+#[cfg(not(target_arch = "wasm32"))]
 use std::net::SocketAddr;
+#[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "genre-space")]
+#[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
 use crate::bot_ai::SpaceBotAi;
-#[cfg(feature = "genre-space")]
+#[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
 use crate::bot_steering::BotDifficulty;
 use crate::genre::{
     BTN_BOOST, BTN_DRIFT, BTN_FIRE, BTN_FIRE_MISSILE, BasicInput, DecodedEntity, FpsControlInput,
 };
-use crate::session::{
-    DEFAULT_RULES_NAME, NetStatsSnapshot, Session, axis_to_i8, resolve_server_addr,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::session::resolve_server_addr;
+use crate::session::{ChannelKind, DEFAULT_RULES_NAME, NetStatsSnapshot, Session, axis_to_i8};
 use protocol::Control;
 
 const MAX_LOCAL_BOTS: usize = 24;
 const MAX_DT_SECS: f64 = 0.25;
-#[cfg(feature = "genre-space")]
+#[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
 const BOT_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
 
-#[cfg(feature = "genre-space")]
+#[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
 struct LocalBot {
     session: Session,
     ai: SpaceBotAi,
@@ -29,7 +31,9 @@ pub struct PopgunClient {
     player_name: String,
     status_text: String,
     session: Option<Session>,
+    #[cfg(not(target_arch = "wasm32"))]
     server_addr: Option<SocketAddr>,
+    orphan_leave_tx: Option<Vec<u8>>,
     entities: Vec<DecodedEntity>,
     move_override: Option<(f32, f32, f32)>,
     aim_override: Option<(f32, f32)>,
@@ -39,15 +43,15 @@ pub struct PopgunClient {
     missile_input: bool,
     missile_latched: bool,
     fps_input: Option<FpsControlInput>,
-    #[cfg(feature = "genre-space")]
+    #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
     bots: Vec<LocalBot>,
-    #[cfg(feature = "genre-space")]
+    #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
     bot_difficulty: BotDifficulty,
-    #[cfg(feature = "genre-space")]
+    #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
     desired_bot_count: usize,
-    #[cfg(feature = "genre-space")]
+    #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
     bot_retry_at: Option<Instant>,
-    #[cfg(feature = "genre-space")]
+    #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
     next_bot_serial: u32,
 }
 
@@ -64,7 +68,9 @@ impl PopgunClient {
             player_name: String::new(),
             status_text: "disconnected".to_owned(),
             session: None,
+            #[cfg(not(target_arch = "wasm32"))]
             server_addr: None,
+            orphan_leave_tx: None,
             entities: Vec::new(),
             move_override: None,
             aim_override: None,
@@ -74,15 +80,15 @@ impl PopgunClient {
             missile_input: false,
             missile_latched: false,
             fps_input: None,
-            #[cfg(feature = "genre-space")]
+            #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
             bots: Vec::new(),
-            #[cfg(feature = "genre-space")]
+            #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
             bot_difficulty: BotDifficulty::Normal,
-            #[cfg(feature = "genre-space")]
+            #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
             desired_bot_count: 0,
-            #[cfg(feature = "genre-space")]
+            #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
             bot_retry_at: None,
-            #[cfg(feature = "genre-space")]
+            #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
             next_bot_serial: 0,
         }
     }
@@ -108,31 +114,102 @@ impl PopgunClient {
     }
 
     pub fn connect(&mut self, addr: &str) -> Result<(), String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.disconnect();
+            self.orphan_leave_tx = None;
+            let socket_addr = match resolve_server_addr(addr) {
+                Ok(a) => a,
+                Err(msg) => {
+                    self.status_text = msg.clone();
+                    return Err(msg);
+                }
+            };
+            let session = match Session::connect(socket_addr, &self.rules_name, &self.player_name) {
+                Ok(s) => s,
+                Err(e) => {
+                    let msg = format!("error: connect failed: {e}");
+                    self.status_text = msg.clone();
+                    return Err(msg);
+                }
+            };
+            let display = addr.trim();
+            self.server_addr = Some(socket_addr);
+            self.session = Some(session);
+            self.status_text = format!("connecting to {display}");
+            Ok(())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = addr;
+            self.disconnect();
+            self.orphan_leave_tx = None;
+            self.status_text =
+                "error: direct UDP unsupported on wasm32; use popgun_client_connect_pump"
+                    .to_owned();
+            Err(self.status_text.clone())
+        }
+    }
+
+    pub fn connect_pump(&mut self) -> Result<(), String> {
         self.disconnect();
-        let socket_addr = match resolve_server_addr(addr) {
-            Ok(a) => a,
-            Err(msg) => {
-                self.status_text = msg.clone();
-                return Err(msg);
-            }
-        };
-        let session = match Session::connect(socket_addr, &self.rules_name, &self.player_name) {
+        self.orphan_leave_tx = None;
+        let session = match Session::connect_pump(&self.rules_name, &self.player_name) {
             Ok(s) => s,
             Err(e) => {
-                let msg = format!("error: connect failed: {e}");
+                let msg = format!("error: connect_pump failed: {e}");
                 self.status_text = msg.clone();
                 return Err(msg);
             }
         };
-        let display = addr.trim();
-        self.server_addr = Some(socket_addr);
         self.session = Some(session);
-        self.status_text = format!("connecting to {display}");
+        self.status_text = "handshaking".to_owned();
         Ok(())
     }
 
+    pub fn push_packet(&mut self, channel: u8, data: &[u8]) -> Result<(), String> {
+        let kind = match ChannelKind::try_from(channel) {
+            Ok(k) => k,
+            Err(e) => {
+                self.status_text = format!("error: {e}");
+                return Err(e);
+            }
+        };
+        let Some(pump) = self.session.as_mut().and_then(|s| s.net.pump_mut()) else {
+            let msg = "no active pump session".to_owned();
+            self.status_text = format!("error: {msg}");
+            return Err(msg);
+        };
+        if let Err(e) = pump.push_rx(kind, data) {
+            self.status_text = format!("error: {e}");
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Pops the next outbound packet from the active pump (or a pending
+    /// `Control::Leave` queued during `disconnect`). Returns `0` when no
+    /// packet is queued, a positive byte count on success, or `-needed_len`
+    /// without consuming the packet if `out_buf` is too small.
+    pub fn pop_packet(&mut self, out_channel: &mut u8, out_buf: &mut [u8]) -> i32 {
+        if let Some(pump) = self.session.as_mut().and_then(|s| s.net.pump_mut()) {
+            return pump.pop_tx(out_channel, out_buf);
+        }
+        if let Some(pkt) = self.orphan_leave_tx.as_ref() {
+            if pkt.len() > out_buf.len() {
+                return -(pkt.len() as i32);
+            }
+            if let Some(pkt) = self.orphan_leave_tx.take() {
+                *out_channel = ChannelKind::ReliableOrdered as u8;
+                out_buf[..pkt.len()].copy_from_slice(&pkt);
+                return pkt.len() as i32;
+            }
+        }
+        0
+    }
+
     pub fn disconnect(&mut self) {
-        #[cfg(feature = "genre-space")]
+        #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
         {
             for mut bot in self.bots.drain(..) {
                 bot.session.disconnect();
@@ -140,9 +217,18 @@ impl PopgunClient {
             self.bot_retry_at = None;
         }
         if let Some(mut session) = self.session.take() {
+            let emit_orphan_leave = session.hello_sent
+                && session.net.pump().is_some()
+                && !session.net.is_disconnected();
             session.disconnect();
+            if emit_orphan_leave {
+                self.orphan_leave_tx = Some(protocol::encode(&Control::Leave));
+            }
         }
-        self.server_addr = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.server_addr = None;
+        }
         self.entities.clear();
         self.missile_input = false;
         self.missile_latched = false;
@@ -184,7 +270,7 @@ impl PopgunClient {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn drain_outbound_buttons(&mut self) -> u8 {
         Self::take_outbound_buttons(
             self.fire_input,
@@ -227,30 +313,30 @@ impl PopgunClient {
     }
 
     pub fn configure_bots(&mut self, count: u32, difficulty: u8) {
-        #[cfg(feature = "genre-space")]
+        #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
         {
             self.desired_bot_count = (count as usize).min(MAX_LOCAL_BOTS);
             self.bot_difficulty = BotDifficulty::from_u8(difficulty);
             self.reconcile_bots();
         }
-        #[cfg(not(feature = "genre-space"))]
+        #[cfg(not(all(feature = "genre-space", not(target_arch = "wasm32"))))]
         {
             let _ = (count, difficulty, MAX_LOCAL_BOTS);
         }
     }
 
     pub fn bot_count(&self) -> u32 {
-        #[cfg(feature = "genre-space")]
+        #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
         {
             self.bots.len() as u32
         }
-        #[cfg(not(feature = "genre-space"))]
+        #[cfg(not(all(feature = "genre-space", not(target_arch = "wasm32"))))]
         {
             0
         }
     }
 
-    #[cfg(feature = "genre-space")]
+    #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
     fn reconcile_bots(&mut self) {
         let Some(addr) = self.server_addr else {
             return;
@@ -287,16 +373,15 @@ impl PopgunClient {
         }
     }
 
-    pub fn poll(&mut self, raw_dt: f64) {
-        if !raw_dt.is_finite() || raw_dt < 0.0 {
+    pub fn poll(&mut self, dt_secs: f64) {
+        if !dt_secs.is_finite() || dt_secs < 0.0 {
             return;
         }
-        let dt_secs = raw_dt.min(MAX_DT_SECS);
-        let dt = Duration::from_secs_f64(dt_secs);
+        let clamped_dt = dt_secs.min(MAX_DT_SECS);
 
         let mut drop_session = false;
         if let Some(session) = &mut self.session {
-            if let Err(err) = session.net.update(dt) {
+            if let Err(err) = session.net.update(dt_secs) {
                 self.status_text = format!("net error: {err}");
                 drop_session = true;
             } else if session.net.is_disconnected() {
@@ -330,8 +415,9 @@ impl PopgunClient {
                         if let Some(pid) = session.player_id {
                             self.status_text = format!("connected (player #{pid})");
                         }
+                        session.maybe_send_pump_ping();
                         let step_dt = 1.0 / f64::from(session.tick_hz.max(1));
-                        session.send_accumulator += dt_secs;
+                        session.send_accumulator += clamped_dt;
                         if session.send_accumulator >= step_dt {
                             session.send_accumulator %= step_dt;
                             if session.codec.is_fps() {
@@ -360,9 +446,9 @@ impl PopgunClient {
                         }
                     }
 
-                    let stats = session.net.link_stats();
-                    session.telemetry.sample(Instant::now(), stats);
-                    let _ = session.net.flush();
+                    let stats = session.net.link_metrics();
+                    session.telemetry.sample(dt_secs, stats);
+                    session.net.flush();
                 }
             }
         }
@@ -370,11 +456,13 @@ impl PopgunClient {
         if drop_session {
             self.disconnect();
         } else {
-            #[cfg(feature = "genre-space")]
+            #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
             {
                 let mut pruned_any = false;
                 self.bots.retain_mut(|bot| {
-                    if bot.session.net.update(dt).is_err() || bot.session.net.is_disconnected() {
+                    if bot.session.net.update(clamped_dt).is_err()
+                        || bot.session.net.is_disconnected()
+                    {
                         bot.session.disconnect();
                         pruned_any = true;
                         return false;
@@ -405,7 +493,7 @@ impl PopgunClient {
                     let _ = bot.session.drain_latest_snapshot();
                     if bot.session.welcomed {
                         let step_dt = 1.0 / f64::from(bot.session.tick_hz.max(1));
-                        bot.session.send_accumulator += dt_secs;
+                        bot.session.send_accumulator += clamped_dt;
                         let mut steps = 0u32;
                         while bot.session.send_accumulator >= step_dt && steps < 4 {
                             bot.session.send_accumulator -= step_dt;
@@ -427,7 +515,7 @@ impl PopgunClient {
                             bot.session.send_accumulator %= step_dt;
                         }
                     }
-                    let _ = bot.session.net.flush();
+                    bot.session.net.flush();
                 }
             }
         }
@@ -470,11 +558,11 @@ impl PopgunClient {
     }
 
     pub fn is_local_bot_owner(&self, owner: u32) -> bool {
-        #[cfg(feature = "genre-space")]
+        #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
         {
             self.bots.iter().any(|b| b.session.player_id == Some(owner))
         }
-        #[cfg(not(feature = "genre-space"))]
+        #[cfg(not(all(feature = "genre-space", not(target_arch = "wasm32"))))]
         {
             let _ = owner;
             false
@@ -485,10 +573,9 @@ impl PopgunClient {
         let Some(session) = &self.session else {
             return NetStatsSnapshot::default();
         };
-        let link = session.net.link_stats();
         NetStatsSnapshot {
-            rtt_ms: link.rtt.as_secs_f64() * 1000.0,
-            packet_loss: link.packet_loss,
+            rtt_ms: session.telemetry.rtt_ms,
+            packet_loss: session.telemetry.packet_loss,
             rx_kbps: session.telemetry.kb_in_per_sec,
             tx_kbps: session.telemetry.kb_out_per_sec,
             snapshot_hz: session.telemetry.snapshots_per_sec,

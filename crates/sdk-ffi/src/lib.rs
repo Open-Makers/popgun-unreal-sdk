@@ -1,14 +1,14 @@
 #![allow(clippy::missing_safety_doc)]
 
 pub mod abi;
-#[cfg(feature = "genre-space")]
+#[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
 mod bot_ai;
-#[cfg(all(test, feature = "genre-space"))]
+#[cfg(all(test, feature = "genre-space", not(target_arch = "wasm32")))]
 mod bot_ai_tests;
-#[cfg(feature = "genre-space")]
+#[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
 mod bot_steering;
 mod client;
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod ffi_tests;
 pub mod genre;
 mod session;
@@ -494,5 +494,441 @@ pub unsafe extern "C" fn popgun_space_obstacles(
     {
         let _ = (out_buf, max_count);
         0
+    }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+unsafe fn ffi_connect_pump(client: *mut PopgunClient) -> u8 {
+    if client.is_null() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        match unsafe { &mut *client }.connect_pump() {
+            Ok(()) => 1,
+            Err(_) => 0,
+        }
+    }))
+    .unwrap_or(0)
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+unsafe fn ffi_push_packet(client: *mut PopgunClient, channel: u8, data: *const u8, len: u32) -> u8 {
+    if client.is_null() || data.is_null() || len == 0 {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let slice = unsafe { std::slice::from_raw_parts(data, len as usize) };
+        match unsafe { &mut *client }.push_packet(channel, slice) {
+            Ok(()) => 1,
+            Err(_) => 0,
+        }
+    }))
+    .unwrap_or(0)
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+unsafe fn ffi_pop_packet(
+    client: *mut PopgunClient,
+    out_channel: *mut u8,
+    out_buf: *mut u8,
+    cap: u32,
+) -> i32 {
+    if client.is_null() || out_channel.is_null() || (cap > 0 && out_buf.is_null()) {
+        return i32::MIN;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let c = unsafe { &mut *client };
+        let ch = unsafe { &mut *out_channel };
+        let buf = if cap == 0 {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(out_buf, cap as usize) }
+        };
+        c.pop_packet(ch, buf)
+    }))
+    .unwrap_or(i32::MIN)
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+unsafe fn ffi_alloc(size: u32, align: u32) -> *mut u8 {
+    if size == 0 {
+        return ptr::null_mut();
+    }
+    let Ok(layout) = std::alloc::Layout::from_size_align(size as usize, align as usize) else {
+        return ptr::null_mut();
+    };
+    unsafe { std::alloc::alloc(layout) }
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+unsafe fn ffi_free(ptr: *mut u8, size: u32, align: u32) {
+    if ptr.is_null() || size == 0 {
+        return;
+    }
+    let Ok(layout) = std::alloc::Layout::from_size_align(size as usize, align as usize) else {
+        return;
+    };
+    unsafe { std::alloc::dealloc(ptr, layout) };
+}
+
+#[cfg(target_arch = "wasm32")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn popgun_client_connect_pump(client: *mut PopgunClient) -> u8 {
+    unsafe { ffi_connect_pump(client) }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn popgun_client_push_packet(
+    client: *mut PopgunClient,
+    channel: u8,
+    data: *const u8,
+    len: u32,
+) -> u8 {
+    unsafe { ffi_push_packet(client, channel, data, len) }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn popgun_client_pop_packet(
+    client: *mut PopgunClient,
+    out_channel: *mut u8,
+    out_buf: *mut u8,
+    cap: u32,
+) -> i32 {
+    unsafe { ffi_pop_packet(client, out_channel, out_buf, cap) }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn popgun_alloc(size: u32, align: u32) -> *mut u8 {
+    unsafe { ffi_alloc(size, align) }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn popgun_free(ptr: *mut u8, size: u32, align: u32) {
+    unsafe { ffi_free(ptr, size, align) }
+}
+
+#[cfg(all(test, feature = "genre-space"))]
+mod pump_tests {
+    use std::ffi::CString;
+    use std::ptr;
+
+    use protocol::{Control, EntityState, FullSnapshot, Input, Welcome};
+    use sim::FieldWriter;
+
+    use crate::*;
+
+    fn make_space_entity(id: u64, x: f32, owner: u32) -> EntityState {
+        let mut fw = FieldWriter::default();
+        fw.write_f32(x);
+        fw.write_f32(0.0);
+        fw.write_f32(0.0);
+        fw.write_u32(owner);
+        fw.write_f32(100.0);
+        fw.write_f32(50.0);
+        fw.write_u8(1);
+        EntityState {
+            id,
+            data: fw.as_bytes().to_vec(),
+        }
+    }
+
+    fn pop_all_packets(client: *mut PopgunClient) -> Vec<(u8, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let mut ch = 0xFFu8;
+            let n =
+                unsafe { ffi_pop_packet(client, &raw mut ch, buf.as_mut_ptr(), buf.len() as u32) };
+            if n <= 0 {
+                break;
+            }
+            out.push((ch, buf[..n as usize].to_vec()));
+        }
+        out
+    }
+
+    #[test]
+    fn pump_lifecycle_handshake_snapshots_and_inputs() {
+        unsafe {
+            let client = popgun_client_create();
+            let rules = CString::new("space").expect("cstring");
+            let name = CString::new("PilotWeb").expect("cstring");
+            assert_eq!(popgun_client_set_rules_name(client, rules.as_ptr()), 1);
+            assert_eq!(popgun_client_set_player_name(client, name.as_ptr()), 1);
+            assert_eq!(ffi_connect_pump(client), 1);
+
+            popgun_client_poll(client, 0.016);
+            let pkts = pop_all_packets(client);
+            assert_eq!(pkts.len(), 2);
+            assert_eq!(pkts[0].0, 0);
+            assert_eq!(
+                protocol::decode::<Control>(&pkts[0].1).expect("set name"),
+                Control::SetPlayerName {
+                    name: "PilotWeb".to_owned(),
+                }
+            );
+            assert_eq!(pkts[1].0, 0);
+            assert!(matches!(
+                protocol::decode::<Control>(&pkts[1].1).expect("hello"),
+                Control::Hello(h) if h.rules_name == "space"
+            ));
+
+            let welcome = protocol::encode(&Control::Welcome(Welcome {
+                player_id: 11,
+                server_tick: 5,
+                tick_hz: 30,
+                map_name: "orbital".to_owned(),
+                map_hash: 0x1234,
+                map_epoch: 2,
+            }));
+            assert_eq!(
+                ffi_push_packet(client, 0, welcome.as_ptr(), welcome.len() as u32),
+                1
+            );
+            popgun_client_poll(client, 0.016);
+            assert_eq!(popgun_client_is_connected(client), 1);
+            assert_eq!(popgun_client_get_player_id(client), 11);
+
+            // Push out-of-order snapshots: tick 10 first, then stale tick 9.
+            let snap10 = protocol::encode(&FullSnapshot {
+                tick: 10,
+                map_epoch: 2,
+                entities: vec![make_space_entity(1, 100.0, 11)],
+            });
+            let snap9 = protocol::encode(&FullSnapshot {
+                tick: 9,
+                map_epoch: 2,
+                entities: vec![make_space_entity(1, 90.0, 11)],
+            });
+            assert_eq!(
+                ffi_push_packet(client, 1, snap10.as_ptr(), snap10.len() as u32),
+                1
+            );
+            assert_eq!(
+                ffi_push_packet(client, 1, snap9.as_ptr(), snap9.len() as u32),
+                1
+            );
+
+            popgun_client_set_move_override_3d(client, 1.0, 0.0, 0.5);
+            popgun_client_set_fire_input(client, 1);
+            popgun_client_poll(client, 0.05);
+
+            assert_eq!(popgun_client_get_snapshot_tick(client), 10);
+            let mut ents = [PopgunEntity::default(); 4];
+            assert_eq!(popgun_client_get_entities(client, ents.as_mut_ptr(), 4), 1);
+            assert!((ents[0].x - 100.0).abs() < 1e-4);
+
+            let out = pop_all_packets(client);
+            assert!(
+                out.iter().any(|(ch, bytes)| {
+                    *ch == 1 && protocol::decode::<Input<rules_space::SpaceInput>>(bytes).is_ok()
+                }),
+                "expected encoded Input packet on channel 1, got: {out:?}"
+            );
+
+            popgun_client_destroy(client);
+        }
+    }
+
+    #[test]
+    fn pump_ping_pong_updates_rtt_ms() {
+        unsafe {
+            let client = popgun_client_create();
+            assert_eq!(ffi_connect_pump(client), 1);
+            popgun_client_poll(client, 0.016);
+            let _ = pop_all_packets(client);
+
+            let welcome = protocol::encode(&Control::Welcome(Welcome {
+                player_id: 3,
+                server_tick: 1,
+                tick_hz: 30,
+                map_name: "orbital".to_owned(),
+                map_hash: 0,
+                map_epoch: 0,
+            }));
+            assert_eq!(
+                ffi_push_packet(client, 0, welcome.as_ptr(), welcome.len() as u32),
+                1
+            );
+            popgun_client_poll(client, 0.016);
+
+            // Advance past 1.0s ping interval.
+            popgun_client_poll(client, 1.0);
+            let pkts = pop_all_packets(client);
+            let ping_time = pkts
+                .iter()
+                .find_map(|(ch, bytes)| {
+                    if *ch == 0 {
+                        match protocol::decode::<Control>(bytes) {
+                            Ok(Control::Ping { client_time }) => Some(client_time),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                })
+                .expect("expected Control::Ping after 1s");
+
+            // Simulate 42ms round-trip before Pong arrives.
+            let pong = protocol::encode(&Control::Pong {
+                client_time: ping_time,
+                server_tick: 20,
+            });
+            assert_eq!(
+                ffi_push_packet(client, 0, pong.as_ptr(), pong.len() as u32),
+                1
+            );
+            popgun_client_poll(client, 0.042);
+
+            let mut stats = PopgunNetStats::default();
+            assert_eq!(popgun_client_get_net_stats(client, &raw mut stats), 1);
+            assert!(
+                (stats.rtt_ms - 42.0).abs() <= 2.0,
+                "expected rtt_ms ~42ms, got {}",
+                stats.rtt_ms
+            );
+
+            popgun_client_destroy(client);
+        }
+    }
+
+    #[test]
+    fn pump_small_buffer_probe_is_non_destructive() {
+        unsafe {
+            let client = popgun_client_create();
+            assert_eq!(ffi_connect_pump(client), 1);
+            popgun_client_poll(client, 0.016);
+
+            let mut ch = 99u8;
+            let probe = ffi_pop_packet(client, &raw mut ch, ptr::null_mut(), 0);
+            assert!(probe < 0, "expected negative needed length, got {probe}");
+            let expected_len = (-probe) as usize;
+
+            let mut tiny = [0u8; 1];
+            let probe2 = ffi_pop_packet(client, &raw mut ch, tiny.as_mut_ptr(), 1);
+            assert_eq!(probe2, probe);
+
+            let mut buf = vec![0u8; expected_len];
+            let popped = ffi_pop_packet(client, &raw mut ch, buf.as_mut_ptr(), buf.len() as u32);
+            assert_eq!(popped, expected_len as i32);
+            assert_eq!(ch, 0);
+            assert!(matches!(
+                protocol::decode::<Control>(&buf).expect("hello"),
+                Control::Hello(_)
+            ));
+
+            popgun_client_destroy(client);
+        }
+    }
+
+    #[test]
+    fn pump_disconnect_preserves_orphan_leave_until_drained_or_reconnected() {
+        unsafe {
+            let client = popgun_client_create();
+            assert_eq!(ffi_connect_pump(client), 1);
+            popgun_client_poll(client, 0.016);
+            let _ = pop_all_packets(client);
+
+            popgun_client_disconnect(client);
+
+            let mut ch = 99u8;
+            let mut buf = [0u8; 64];
+            let n = ffi_pop_packet(client, &raw mut ch, buf.as_mut_ptr(), buf.len() as u32);
+            assert!(n > 0);
+            assert_eq!(ch, 0);
+            assert_eq!(
+                protocol::decode::<Control>(&buf[..n as usize]).expect("leave"),
+                Control::Leave
+            );
+            // Queue is now empty.
+            assert_eq!(
+                ffi_pop_packet(client, &raw mut ch, buf.as_mut_ptr(), buf.len() as u32),
+                0
+            );
+
+            // Reconnect, disconnect without draining Leave, then connect_pump again:
+            // the stale orphan Leave must be cleared.
+            assert_eq!(ffi_connect_pump(client), 1);
+            popgun_client_poll(client, 0.016);
+            let _ = pop_all_packets(client);
+            popgun_client_disconnect(client);
+            assert_eq!(ffi_connect_pump(client), 1);
+            assert_eq!(
+                ffi_pop_packet(client, &raw mut ch, buf.as_mut_ptr(), buf.len() as u32),
+                0
+            );
+
+            // Overflow disconnect while an undrained Hello sits in tx_reliable must NOT
+            // misreport that stale Hello as an orphan Leave.
+            popgun_client_poll(client, 0.016); // queues Hello
+            let oversized = vec![0xAAu8; (1024 * 1024) + 1];
+            assert_eq!(
+                ffi_push_packet(client, 0, oversized.as_ptr(), oversized.len() as u32),
+                0
+            );
+            popgun_client_poll(client, 0.016); // sees disconnected pump -> drops session
+            assert_eq!(
+                ffi_pop_packet(client, &raw mut ch, buf.as_mut_ptr(), buf.len() as u32),
+                0
+            );
+
+            popgun_client_destroy(client);
+        }
+    }
+
+    #[test]
+    fn pump_malformed_inputs_and_invalid_ffi_args_never_panic() {
+        unsafe {
+            assert!(ffi_alloc(0, 8).is_null());
+            assert!(ffi_alloc(16, 3).is_null());
+            ffi_free(ptr::null_mut(), 16, 8);
+            ffi_free(ptr::null_mut(), 0, 8);
+
+            let mem = ffi_alloc(32, 8);
+            assert!(!mem.is_null());
+            ffi_free(mem, 32, 8);
+
+            assert_eq!(ffi_connect_pump(ptr::null_mut()), 0);
+            assert_eq!(ffi_push_packet(ptr::null_mut(), 0, ptr::null(), 0), 0);
+            let mut ch = 0u8;
+            assert_eq!(
+                ffi_pop_packet(ptr::null_mut(), &raw mut ch, ptr::null_mut(), 0),
+                i32::MIN
+            );
+
+            let client = popgun_client_create();
+            assert_eq!(ffi_connect_pump(client), 1);
+            assert_eq!(ffi_push_packet(client, 0, ptr::null(), 0), 0);
+            assert_eq!(ffi_push_packet(client, 0, ptr::null(), 4), 0);
+            assert_eq!(
+                ffi_pop_packet(client, ptr::null_mut(), ptr::null_mut(), 0),
+                i32::MIN
+            );
+            assert_eq!(
+                ffi_pop_packet(client, &raw mut ch, ptr::null_mut(), 16),
+                i32::MIN
+            );
+
+            let garbage = [0xFFu8, 0x00, 0xAB, 0xCD, 0xEF];
+            assert_eq!(
+                ffi_push_packet(client, 99, garbage.as_ptr(), garbage.len() as u32),
+                0
+            );
+            assert_eq!(
+                ffi_push_packet(client, 0, garbage.as_ptr(), garbage.len() as u32),
+                1
+            );
+            assert_eq!(
+                ffi_push_packet(client, 1, garbage.as_ptr(), garbage.len() as u32),
+                1
+            );
+            popgun_client_poll(client, 0.016);
+
+            popgun_client_destroy(client);
+        }
     }
 }

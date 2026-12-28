@@ -71,7 +71,7 @@ impl DifficultyProfile {
             BotDifficulty::Easy => Self {
                 patrol_speed: 80.0,
                 attack_speed: 95.0,
-                evade_speed: 85.0,
+                evade_speed: 92.0,
                 max_turn_rate_rad: 0.55,
                 turn_smoothing_rate: 2.6,
                 speed_accel: 48.0,
@@ -99,7 +99,7 @@ impl DifficultyProfile {
             BotDifficulty::Normal => Self {
                 patrol_speed: 112.0,
                 attack_speed: 135.0,
-                evade_speed: 136.0,
+                evade_speed: 134.0,
                 max_turn_rate_rad: 1.08,
                 turn_smoothing_rate: 4.6,
                 speed_accel: 95.0,
@@ -107,46 +107,46 @@ impl DifficultyProfile {
                 stalemate_secs: 4.2,
                 evade_damage_threshold: 45.0,
                 evade_cooldown: 4.5,
-                evade_weave_amp: 0.14,
-                evade_side_weight: 0.62,
+                evade_weave_amp: 0.08,
+                evade_side_weight: 0.48,
                 close_pass_dist: 64.0,
-                close_pass_climb: 0.24,
-                head_on_min_speed: 76.0,
-                lateral_joust_offset: 38.0,
+                close_pass_climb: 0.22,
+                head_on_min_speed: 78.0,
+                lateral_joust_offset: 36.0,
                 arena_soft_radius: 250.0,
                 brake_trap: false,
                 allow_boost: false,
                 predict_lag_factor: 0.72,
                 aim_error_m: 1.8,
-                fire_range: 225.0,
+                fire_range: 245.0,
                 fire_min_cos: 0.86,
                 fire_cadence: 8,
                 burst_shots: 4,
                 burst_pause_secs: 0.80,
             },
             BotDifficulty::Hard => Self {
-                patrol_speed: 145.0,
-                attack_speed: 180.0,
-                evade_speed: 158.0,
-                max_turn_rate_rad: 1.85,
-                turn_smoothing_rate: 7.5,
-                speed_accel: 155.0,
+                patrol_speed: 140.0,
+                attack_speed: 155.0,
+                evade_speed: 136.0,
+                max_turn_rate_rad: 1.65,
+                turn_smoothing_rate: 6.8,
+                speed_accel: 145.0,
                 tail_patience_secs: 0.75,
                 stalemate_secs: 2.8,
                 evade_damage_threshold: 15.0,
-                evade_cooldown: 2.2,
-                evade_weave_amp: 0.22,
-                evade_side_weight: 0.80,
+                evade_cooldown: 2.6,
+                evade_weave_amp: 0.10,
+                evade_side_weight: 0.54,
                 close_pass_dist: 64.0,
-                close_pass_climb: 0.28,
-                head_on_min_speed: 78.0,
-                lateral_joust_offset: 48.0,
+                close_pass_climb: 0.24,
+                head_on_min_speed: 82.0,
+                lateral_joust_offset: 38.0,
                 arena_soft_radius: 285.0,
                 brake_trap: true,
                 allow_boost: true,
                 predict_lag_factor: 1.0,
                 aim_error_m: 0.55,
-                fire_range: 270.0,
+                fire_range: 285.0,
                 fire_min_cos: 0.82,
                 fire_cadence: 5,
                 burst_shots: 6,
@@ -252,8 +252,8 @@ pub(crate) fn compute_goal_direction_and_speed(
             let lead_t = (dist / 240.0).min(1.5) * profile.predict_lag_factor * lead_scale;
             let mut lead_pt = v_add(v_add(t_pos, v_scale(ctx.target_vel, lead_t)), ctx.aim_error);
 
-            // Stable latched offset pass through the merge (orthogonalized against current LOS).
-            if profile.lateral_joust_offset > 0.0 && facing_me > 0.15 && dist <= 280.0 {
+            // Commit straighter on the outer gun run, then open smoothly to pass clearance near the merge.
+            if profile.lateral_joust_offset > 0.0 && facing_me > 0.15 && dist <= 260.0 {
                 let perp = v_sub(
                     ctx.pass_side,
                     v_scale(dir_to_target, v_dot(ctx.pass_side, dir_to_target)),
@@ -263,13 +263,12 @@ pub(crate) fn compute_goal_direction_and_speed(
                 } else {
                     v_scale(lateral_axis(dir_to_target), ctx.orbit_sign)
                 };
-                let vert_offset = profile.lateral_joust_offset * 0.28 * ctx.alt_bias;
+                let pass_t = ((240.0 - dist) / 80.0).clamp(0.35, 1.0);
+                let offset = profile.lateral_joust_offset * pass_t;
+                let vert_offset = offset * 0.28 * ctx.alt_bias;
                 lead_pt = v_add(
                     lead_pt,
-                    v_add(
-                        v_scale(side, profile.lateral_joust_offset),
-                        [0.0, vert_offset, 0.0],
-                    ),
+                    v_add(v_scale(side, offset), [0.0, vert_offset, 0.0]),
                 );
             }
 
@@ -308,7 +307,7 @@ pub(crate) fn compute_goal_direction_and_speed(
             }
 
             if let Some(cutback) = ctx.cutback_dir {
-                let dir = if ctx.state_progress < 0.48 {
+                let dir = if ctx.state_progress < 0.34 {
                     v_norm(ctx.break_dir)
                 } else {
                     v_norm(cutback)
@@ -329,7 +328,7 @@ pub(crate) fn compute_goal_direction_and_speed(
         BotManeuver::ContinuousTurn => {
             // Bounded 3D banked break that rolls out onto latched break_dir instead of circling.
             let turn_side = v_norm(v_cross(ctx.heading, ctx.preferred_up));
-            let bank_w = 0.60 * (1.0 - ctx.state_progress * 0.75);
+            let bank_w = 0.55 * (1.0 - ctx.state_progress * 0.85);
             let bank_dir = v_norm(v_add(
                 v_scale(turn_side, bank_w),
                 v_scale(v_norm(ctx.break_dir), 1.0 - bank_w * 0.5),
@@ -539,6 +538,18 @@ pub(crate) fn compute_arena_pull(pos: [f32; 3], soft_radius: f32) -> [f32; 3] {
         pull[1] -= pos[1].signum() * excess;
     }
     pull
+}
+
+/// Spherical world-arena boundary pull matching `rules_space::arena_radius` without applying
+/// the low-altitude patrol ceiling (`ARENA_SOFT_ALTITUDE`) on top of target-relative pull.
+pub(crate) fn compute_outer_arena_pull(pos: [f32; 3], soft_radius: f32) -> [f32; 3] {
+    let dist = v_len(pos);
+    if dist > soft_radius {
+        let excess = ((dist - soft_radius) / 90.0).min(1.8);
+        v_scale(pos, -excess / dist)
+    } else {
+        [0.0; 3]
+    }
 }
 
 pub(crate) fn v_add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {

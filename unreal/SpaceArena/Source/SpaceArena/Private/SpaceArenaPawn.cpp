@@ -82,6 +82,83 @@ namespace
 		return FVector2D(YawRateDeg * SafeDt, PitchRateDeg * SafeDt);
 	}
 
+	constexpr float ShipCruiseMaxSpeedCm = 25000.0f; // 250 m/s (matches rules-space max_speed)
+	constexpr float ShipBoostSpeedMultiplier = 1.6f; // 400 m/s (40000 cm/s) when boosting/overdrive
+	constexpr float ShipBoostMaxSpeedCm = ShipCruiseMaxSpeedCm * ShipBoostSpeedMultiplier;
+	constexpr float ViperRemoteBoostThresholdCm = ShipCruiseMaxSpeedCm * 1.08f; // 270 m/s: clears cruise jitter, triggers well before 400 m/s boost
+
+	// Viper recessed elliptical plasma aperture geometry on UE PlaneMesh (100x100 cm, normal +Z).
+	// Pitch +90 maps local +Z -> -X (aft toward chase camera), local +X -> +Z (height), local +Y -> +Y (width).
+	// Nozzle opening in UE cm: ~32x19 cm inner throat, ~39x25 cm outer petals; radial shader fades to 0 by r=0.96.
+	constexpr float ViperPlasmaRecessCm = 2.5f;
+	const FVector ViperPlasmaApertureScale(0.27f, 0.42f, 1.0f);
+
+	void EstimateRemoteViperDrive(float SpeedCm, float& OutPower, bool& OutAfterburner)
+	{
+		const float SafeSpeedCm = FMath::Max(0.0f, SpeedCm);
+		if (SafeSpeedCm <= ShipCruiseMaxSpeedCm)
+		{
+			OutPower = FMath::Clamp(SafeSpeedCm / ShipCruiseMaxSpeedCm, 0.0f, 1.0f);
+			OutAfterburner = false;
+			return;
+		}
+
+		const float BoostSpanCm = FMath::Max(ShipBoostMaxSpeedCm - ShipCruiseMaxSpeedCm, 1.0f);
+		const float BoostAlpha = FMath::Clamp((SafeSpeedCm - ShipCruiseMaxSpeedCm) / BoostSpanCm, 0.0f, 1.0f);
+		OutPower = 1.0f + BoostAlpha * 0.55f;
+		OutAfterburner = SafeSpeedCm >= ViperRemoteBoostThresholdCm;
+	}
+
+	float EvalViperPlasmaIntensity(float Power, bool bAfterburner)
+	{
+		const float ClampedPower = FMath::Clamp(Power, 0.0f, 1.55f);
+		return 0.55f + ClampedPower * 1.10f + (bAfterburner ? 0.50f : 0.0f);
+	}
+
+	bool HasViperPlasmaAperture(
+		const TArray<TWeakObjectPtr<UStaticMeshComponent>>& Plumes,
+		const UStaticMesh* PlaneMesh
+	)
+	{
+		if (!PlaneMesh || Plumes.IsEmpty())
+		{
+			return false;
+		}
+		for (const TWeakObjectPtr<UStaticMeshComponent>& WeakPlume : Plumes)
+		{
+			if (const UStaticMeshComponent* Plume = WeakPlume.Get())
+			{
+				return Plume->GetStaticMesh() == PlaneMesh;
+			}
+		}
+		return false;
+	}
+
+	void UpdateViperPlasmaGlow(
+		const TArray<TWeakObjectPtr<UStaticMeshComponent>>& Plumes,
+		const TArray<TWeakObjectPtr<UMaterialInstanceDynamic>>& Mats,
+		float Power,
+		bool bAfterburner
+	)
+	{
+		const float Intensity = EvalViperPlasmaIntensity(Power, bAfterburner);
+		for (int32 i = 0; i < Plumes.Num(); ++i)
+		{
+			UMaterialInstanceDynamic* Mat = Mats.IsValidIndex(i) ? Mats[i].Get() : nullptr;
+			if (!Mat)
+			{
+				if (UStaticMeshComponent* Plume = Plumes[i].Get())
+				{
+					Mat = Cast<UMaterialInstanceDynamic>(Plume->GetMaterial(0));
+				}
+			}
+			if (Mat)
+			{
+				Mat->SetScalarParameterValue(TEXT("Intensity"), Intensity);
+			}
+		}
+	}
+
 	void AttachThrusterPlumes(
 		AActor* Owner,
 		USceneComponent* Parent,
@@ -89,16 +166,65 @@ namespace
 		const FLinearColor& PlumeColor,
 		TArray<TWeakObjectPtr<UStaticMeshComponent>>& OutPlumes,
 		TArray<TWeakObjectPtr<UMaterialInstanceDynamic>>& OutMats,
-		TArray<FVector>& OutBaseOffsets
+		TArray<FVector>& OutBaseOffsets,
+		bool bViperPlasmaGlow = false
 	)
 	{
 		const USpaceArenaVisualAssets* Assets = GetDefault<USpaceArenaVisualAssets>();
-		if (!Owner || !Parent || !Assets || !Assets->ConeMesh)
+		if (!Owner || !Parent || !Assets)
 		{
 			return;
 		}
 
+		OutPlumes.Reset();
+		OutMats.Reset();
 		OutBaseOffsets.Reset();
+		if (bViperPlasmaGlow)
+		{
+			if (!Assets->PlaneMesh)
+			{
+				return;
+			}
+
+			const FLinearColor PlasmaCoreColor(0.88f, 0.98f, 1.0f);
+			const FLinearColor PlasmaHaloColor(0.08f, 0.36f, 1.0f);
+			const float InitIntensity = EvalViperPlasmaIntensity(0.0f, false);
+
+			for (const FVector& Offset : ExhaustOffsets)
+			{
+				UMaterialInstanceDynamic* Mat = USpaceArenaVisualAssets::CreateViperPlasmaGlowMaterial(
+					Owner, PlasmaCoreColor, PlasmaHaloColor, InitIntensity
+				);
+				if (!Mat)
+				{
+					// Skip attaching plane when material is missing so no solid fallback square renders
+					continue;
+				}
+
+				UStaticMeshComponent* Aperture = NewObject<UStaticMeshComponent>(Owner);
+				Aperture->SetMobility(EComponentMobility::Movable);
+				Aperture->SetStaticMesh(Assets->PlaneMesh);
+				Aperture->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+				Aperture->SetCastShadow(false);
+				Aperture->SetupAttachment(Parent);
+				Aperture->SetRelativeLocation(Offset + FVector(ViperPlasmaRecessCm, 0.0f, 0.0f));
+				Aperture->SetRelativeRotation(FRotator(90.0f, 0.0f, 0.0f));
+				Aperture->SetRelativeScale3D(ViperPlasmaApertureScale);
+				Aperture->SetMaterial(0, Mat);
+				Aperture->RegisterComponent();
+
+				OutPlumes.Add(Aperture);
+				OutMats.Add(Mat);
+				OutBaseOffsets.Add(Offset);
+			}
+			return;
+		}
+
+		if (!Assets->ConeMesh)
+		{
+			return;
+		}
+
 		constexpr float BaseRadius = 0.13f;
 		constexpr float BaseLength = 0.62f;
 
@@ -141,8 +267,12 @@ ASpaceArenaPawn::ASpaceArenaPawn()
 
 	CameraBoom = CreateDefaultSubobject<USpringArmComponent>(TEXT("CameraBoom"));
 	CameraBoom->SetupAttachment(Root);
-	CameraBoom->TargetArmLength = 560.0f;
-	CameraBoom->SocketOffset = FVector(0.0f, 0.0f, 152.0f);
+	float InitBaseArm = 700.0f;
+	float InitBoostArm = 805.0f;
+	float InitBaseZ = 195.0f;
+	GetChaseCameraParamsForClass(ShipClassIndex, InitBaseArm, InitBoostArm, InitBaseZ);
+	CameraBoom->TargetArmLength = InitBaseArm;
+	CameraBoom->SocketOffset = FVector(0.0f, 0.0f, InitBaseZ);
 	CameraBoom->bUsePawnControlRotation = false;
 	CameraBoom->bDoCollisionTest = false;
 	CameraBoom->bEnableCameraLag = false;
@@ -152,6 +282,16 @@ ASpaceArenaPawn::ASpaceArenaPawn()
 	Camera->SetupAttachment(CameraBoom, USpringArmComponent::SocketName);
 	Camera->bUsePawnControlRotation = false;
 	Camera->FieldOfView = 100.0f;
+
+	CockpitMesh = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("CockpitMesh"));
+	CockpitMesh->SetupAttachment(Camera);
+	CockpitMesh->SetRelativeLocation(FVector::ZeroVector);
+	CockpitMesh->SetRelativeRotation(FRotator::ZeroRotator);
+	CockpitMesh->SetRelativeScale3D(FVector::OneVector);
+	CockpitMesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	CockpitMesh->SetCastShadow(false);
+	CockpitMesh->bDisallowNanite = true;
+	CockpitMesh->SetVisibility(false, true);
 
 	PopgunClient = CreateDefaultSubobject<UPopgunClientComponent>(TEXT("PopgunClient"));
 }
@@ -428,6 +568,19 @@ void ASpaceArenaPawn::SetMenuVisible(bool bVisible)
 		PopgunClient->SetDriftInput(false);
 	}
 
+	if (bMenuVisible)
+	{
+		if (HullRoot)
+		{
+			HullRoot->SetVisibility(true, true);
+		}
+		UpdateCockpitMeshVisibility();
+	}
+	else
+	{
+		ApplyCameraMode(0.0f);
+	}
+
 	ApplyMouseCapture(!bMenuVisible);
 }
 
@@ -584,6 +737,7 @@ void ASpaceArenaPawn::DisconnectFromServer()
 	EffectiveThrottle = 0.0f;
 	ResetSteeringAndCameraState(true);
 	ResetMissileLock(-1);
+	UpdateCockpitMeshVisibility();
 }
 
 void ASpaceArenaPawn::GatherRadarContacts(TArray<FSpaceArenaRadarContact>& OutContacts) const
@@ -840,14 +994,41 @@ void ASpaceArenaPawn::RebuildOwnShipVisual()
 	}
 
 	const FLinearColor LocalPlumeColor(0.20f, 0.86f, 1.0f);
+	const bool bUseLocalViperPlasmaGlow = bLoadedGlb && IsViperClass();
 	AttachThrusterPlumes(
 		this, HullRoot, Archetype.ExhaustOffsetsUeCm, LocalPlumeColor,
-		LocalThrusterPlumes, LocalThrusterMats, LocalThrusterBaseOffsets
+		LocalThrusterPlumes, LocalThrusterMats, LocalThrusterBaseOffsets, bUseLocalViperPlasmaGlow
 	);
+
+	if (CockpitMesh)
+	{
+		UStaticMesh* LoadedCockpit = IsViperClass()
+			? USpaceArenaVisualAssets::LoadViperCockpitStaticMesh()
+			: nullptr;
+		CockpitMesh->SetStaticMesh(LoadedCockpit);
+	}
+	UpdateCockpitMeshVisibility();
 }
 
 void ASpaceArenaPawn::UpdateLocalThrusterPlumes()
 {
+	if (LocalThrusterPlumes.IsEmpty())
+	{
+		return;
+	}
+
+	const USpaceArenaVisualAssets* Assets = GetDefault<USpaceArenaVisualAssets>();
+	if (HasViperPlasmaAperture(LocalThrusterPlumes, Assets ? Assets->PlaneMesh.Get() : nullptr))
+	{
+		const bool bAfterburner = !bMenuVisible && (bBoosting || OverdriveTimer > 0.0f);
+		const float Throttle01 = FMath::Clamp(EffectiveThrottle, 0.0f, 1.0f);
+		const float Power = bMenuVisible
+			? 0.12f
+			: FMath::Clamp(Throttle01 + (bAfterburner ? 0.55f : 0.0f), 0.0f, 1.55f);
+		UpdateViperPlasmaGlow(LocalThrusterPlumes, LocalThrusterMats, Power, bAfterburner);
+		return;
+	}
+
 	const float Drive = bMenuVisible
 		? 0.22f
 		: FMath::Clamp(FMath::Max(EffectiveThrottle, 0.0f) + (bBoosting ? 0.50f : 0.0f), 0.10f, 1.35f);
@@ -954,6 +1135,69 @@ FVector2D ASpaceArenaPawn::GetVirtualSteerStick() const
 	return ApplyVirtualStickDeadzone(VirtualSteerStick);
 }
 
+bool ASpaceArenaPawn::HasLoadedCockpitMesh() const
+{
+	return CockpitMesh != nullptr && CockpitMesh->GetStaticMesh() != nullptr;
+}
+
+bool ASpaceArenaPawn::Evaluate3DCockpitVisible(
+	bool bInCockpitView,
+	bool bInMenuVisible,
+	bool bInLocalDead,
+	int32 InShipClassIndex,
+	bool bHasLoadedMesh
+)
+{
+	return bInCockpitView && !bInMenuVisible && !bInLocalDead && ((InShipClassIndex % 4) == 0) && bHasLoadedMesh;
+}
+
+bool ASpaceArenaPawn::IsUsing3DCockpit() const
+{
+	return Evaluate3DCockpitVisible(bCockpitView, bMenuVisible, bLocalDead, ShipClassIndex, HasLoadedCockpitMesh());
+}
+
+FTransform ASpaceArenaPawn::GetCameraWorldTransform() const
+{
+	return Camera ? Camera->GetComponentTransform() : GetActorTransform();
+}
+
+float ASpaceArenaPawn::GetCameraFovDeg() const
+{
+	return Camera ? Camera->FieldOfView : 90.0f;
+}
+
+void ASpaceArenaPawn::GetChaseCameraParamsForClass(
+	int32 InShipClassIndex,
+	float& OutBaseArm,
+	float& OutBoostArm,
+	float& OutBaseZ
+)
+{
+	if ((InShipClassIndex % 4) == 0)
+	{
+		// Pull Vanguard Viper chase camera back so both rear nozzle rims clear the bottom bar and show more arena
+		OutBaseArm = 700.0f;
+		OutBoostArm = 805.0f;
+		OutBaseZ = 195.0f;
+	}
+	else
+	{
+		OutBaseArm = 540.0f;
+		OutBoostArm = 635.0f;
+		OutBaseZ = 212.0f;
+	}
+}
+
+void ASpaceArenaPawn::UpdateCockpitMeshVisibility()
+{
+	if (!CockpitMesh)
+	{
+		return;
+	}
+	const bool bShow = IsUsing3DCockpit();
+	CockpitMesh->SetVisibility(bShow, true);
+}
+
 void ASpaceArenaPawn::ResetSteeringAndCameraState(bool bSnapChaseCam)
 {
 	VirtualSteerStick = FVector2D::ZeroVector;
@@ -968,8 +1212,12 @@ void ASpaceArenaPawn::ResetSteeringAndCameraState(bool bSnapChaseCam)
 		VisualBankDeg = 0.0f;
 		if (CameraBoom && !bCockpitView && !bMenuVisible)
 		{
-			CameraBoom->TargetArmLength = 540.0f;
-			CameraBoom->SocketOffset = FVector(0.0f, 0.0f, 212.0f);
+			float BaseArm = 540.0f;
+			float BoostArm = 635.0f;
+			float BaseZ = 212.0f;
+			GetChaseCameraParamsForClass(ShipClassIndex, BaseArm, BoostArm, BaseZ);
+			CameraBoom->TargetArmLength = BaseArm;
+			CameraBoom->SocketOffset = FVector(0.0f, 0.0f, BaseZ);
 			CameraBoom->SetRelativeRotation(ChaseCamQuat);
 		}
 	}
@@ -979,6 +1227,13 @@ void ASpaceArenaPawn::ApplyCameraMode(float DeltaSeconds)
 {
 	if (!CameraBoom || !HullRoot || !Camera)
 	{
+		return;
+	}
+
+	if (bMenuVisible)
+	{
+		HullRoot->SetVisibility(true, true);
+		UpdateCockpitMeshVisibility();
 		return;
 	}
 
@@ -1013,20 +1268,27 @@ void ASpaceArenaPawn::ApplyCameraMode(float DeltaSeconds)
 		const float Throttle01 = FMath::Clamp(EffectiveThrottle, 0.0f, 1.0f);
 		const float TargetFov = 86.0f + Throttle01 * 3.0f + (bBoosting ? 6.0f : 0.0f);
 		Camera->SetFieldOfView(FMath::FInterpTo(Camera->FieldOfView, TargetFov, FMath::Max(SafeDt, 0.016f), 7.0f));
+		UpdateCockpitMeshVisibility();
 	}
 	else
 	{
 		HullRoot->SetVisibility(!bLocalDead, true);
+		UpdateCockpitMeshVisibility();
 		if (!ShipVisualQuat.ContainsNaN())
 		{
 			HullRoot->SetRelativeRotation(ShipVisualQuat);
 		}
 
+		float BaseArm = 540.0f;
+		float BoostArm = 635.0f;
+		float BaseZ = 212.0f;
+		GetChaseCameraParamsForClass(ShipClassIndex, BaseArm, BoostArm, BaseZ);
+
 		const float NormYaw = FMath::Clamp(SmoothedYawRateDeg / BaseMaxTurnDeg, -1.0f, 1.0f);
 		const float NormPitch = FMath::Clamp(SmoothedPitchRateDeg / BaseMaxTurnDeg, -1.0f, 1.0f);
-		const float TargetArm = bBoosting ? 635.0f : 540.0f;
+		const float TargetArm = bBoosting ? BoostArm : BaseArm;
 		// Shift camera into the turn so the hull swings off-center with its nose leading across the frame
-		const FVector TargetOffset(0.0f, NormYaw * 125.0f, 212.0f + NormPitch * 28.0f);
+		const FVector TargetOffset(0.0f, NormYaw * 125.0f, BaseZ + NormPitch * 28.0f);
 
 		if (DeltaSeconds <= 0.0f)
 		{
@@ -1346,6 +1608,7 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 			HullRoot->SetVisibility(true, true);
 			HullRoot->SetRelativeRotation(ShipQuat);
 		}
+		UpdateCockpitMeshVisibility();
 		UpdateLocalThrusterPlumes();
 		if (Audio && World)
 		{
@@ -1642,7 +1905,7 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 			}
 			else
 			{
-				const float EffectiveMaxSpeedCm = (bBoosting || OverdriveTimer > 0.0f) ? 40000.0f : 25000.0f;
+				const float EffectiveMaxSpeedCm = (bBoosting || OverdriveTimer > 0.0f) ? ShipBoostMaxSpeedCm : ShipCruiseMaxSpeedCm;
 				if (TargetState->bHasSnap && !TargetState->SnapVelocityCm.ContainsNaN() && !bHoldingW && !bHoldingS)
 				{
 					const float DesiredThrottle = FMath::Clamp(TargetState->SnapVelocityCm.Size() / EffectiveMaxSpeedCm, 0.0f, 1.0f);
@@ -1729,7 +1992,7 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 	{
 		const FVector LocalMove(ForwardCmd, RightCmd, UpCmd);
 		const bool bHasAnyThrust = !LocalMove.IsNearlyZero(0.01f);
-		const float MaxSpeedCm = 25000.0f * ((bBoosting || OverdriveTimer > 0.0f) ? 1.6f : 1.0f);
+		const float MaxSpeedCm = ShipCruiseMaxSpeedCm * ((bBoosting || OverdriveTimer > 0.0f) ? ShipBoostSpeedMultiplier : 1.0f);
 		const FVector DesiredWorldVelCm = bHasAnyThrust
 			? (ShipQuat.RotateVector(LocalMove.GetClampedToMaxSize(1.0f)) * MaxSpeedCm)
 			: FVector::ZeroVector;
@@ -1883,7 +2146,7 @@ AActor* ASpaceArenaPawn::SpawnRemoteShipActor(
 	}
 
 	// Determine exhaust offsets & plume color (cyan/emerald for allies, fiery orange-red for hostile enemies)
-	FString ModelKey = TEXT("vanguard_viper");
+	FString ModelKey;
 	if (bEnemyStyle)
 	{
 		static const TCHAR* SyndicateKeys[4] = {
@@ -1894,12 +2157,23 @@ AActor* ASpaceArenaPawn::SpawnRemoteShipActor(
 		};
 		ModelKey = SyndicateKeys[FMath::Abs(EntityId) % 4];
 	}
+	else if (bIsBot)
+	{
+		ModelKey = TEXT("vanguard_ally");
+	}
+	else
+	{
+		ModelKey = USpaceArenaVisualAssets::GetShipArchetype(RemoteShipId).ModelKey;
+	}
 	const TArray<FVector> Exhausts = USpaceArenaVisualAssets::GetExhaustOffsetsUeCm(ModelKey);
 	const FLinearColor PlumeColor = bIsFriendly
 		? FLinearColor(0.20f, 1.0f, 0.55f)
 		: FLinearColor(1.0f, 0.34f, 0.12f);
 
-	AttachThrusterPlumes(ShipActor, ShipRoot, Exhausts, PlumeColor, OutPlumes, OutPlumeMats, OutExhaustBaseOffsets);
+	const bool bIsRemoteViper = bLoadedGlb && (ModelKey == TEXT("vanguard_viper"));
+	AttachThrusterPlumes(
+		ShipActor, ShipRoot, Exhausts, PlumeColor, OutPlumes, OutPlumeMats, OutExhaustBaseOffsets, bIsRemoteViper
+	);
 	return ShipActor;
 }
 
@@ -2305,27 +2579,41 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 				RemoteActor->SetActorRotation(FinalActorQuat);
 			}
 
-			// Sleek remote thruster plumes scaled by speed
-			const float SpeedCm = State.SnapVelocityCm.Size();
-			const float PlumeDrive = FMath::Clamp(SpeedCm / 18000.0f, 0.12f, 1.35f);
-			const float PlumeRad = FMath::Clamp(0.12f + PlumeDrive * 0.03f, 0.12f, 0.16f);
-			const float PlumeLen = FMath::Clamp(0.55f + PlumeDrive * 0.30f, 0.55f, 0.95f);
-			for (int32 i = 0; i < State.ThrusterPlumes.Num(); ++i)
+			// Remote thruster visuals: Viper uses recessed plasma aperture glow; non-Viper keeps legacy cones
+			if (!State.ThrusterPlumes.IsEmpty())
 			{
-				if (UStaticMeshComponent* Plume = State.ThrusterPlumes[i].Get())
+				const float SpeedCm = State.SnapVelocityCm.Size();
+				const USpaceArenaVisualAssets* VisualAssets = GetDefault<USpaceArenaVisualAssets>();
+				if (HasViperPlasmaAperture(State.ThrusterPlumes, VisualAssets ? VisualAssets->PlaneMesh.Get() : nullptr))
 				{
-					Plume->SetRelativeScale3D(FVector(PlumeRad, PlumeRad, PlumeLen));
-					if (State.ExhaustBaseOffsets.IsValidIndex(i))
-					{
-						Plume->SetRelativeLocation(State.ExhaustBaseOffsets[i] + FVector(-PlumeLen * 45.0f, 0.0f, 0.0f));
-					}
+					float RemotePower = 0.0f;
+					bool bRemoteAfterburner = false;
+					EstimateRemoteViperDrive(SpeedCm, RemotePower, bRemoteAfterburner);
+					UpdateViperPlasmaGlow(State.ThrusterPlumes, State.ThrusterMats, RemotePower, bRemoteAfterburner);
 				}
-			}
-			for (const TWeakObjectPtr<UMaterialInstanceDynamic>& WeakMat : State.ThrusterMats)
-			{
-				if (UMaterialInstanceDynamic* Mat = WeakMat.Get())
+				else
 				{
-					Mat->SetScalarParameterValue(TEXT("Intensity"), 1.4f + PlumeDrive * 1.4f);
+					const float PlumeDrive = FMath::Clamp(SpeedCm / 18000.0f, 0.12f, 1.35f);
+					const float PlumeRad = FMath::Clamp(0.12f + PlumeDrive * 0.03f, 0.12f, 0.16f);
+					const float PlumeLen = FMath::Clamp(0.55f + PlumeDrive * 0.30f, 0.55f, 0.95f);
+					for (int32 i = 0; i < State.ThrusterPlumes.Num(); ++i)
+					{
+						if (UStaticMeshComponent* Plume = State.ThrusterPlumes[i].Get())
+						{
+							Plume->SetRelativeScale3D(FVector(PlumeRad, PlumeRad, PlumeLen));
+							if (State.ExhaustBaseOffsets.IsValidIndex(i))
+							{
+								Plume->SetRelativeLocation(State.ExhaustBaseOffsets[i] + FVector(-PlumeLen * 45.0f, 0.0f, 0.0f));
+							}
+						}
+					}
+					for (const TWeakObjectPtr<UMaterialInstanceDynamic>& WeakMat : State.ThrusterMats)
+					{
+						if (UMaterialInstanceDynamic* Mat = WeakMat.Get())
+						{
+							Mat->SetScalarParameterValue(TEXT("Intensity"), 1.4f + PlumeDrive * 1.4f);
+						}
+					}
 				}
 			}
 		}
@@ -2417,6 +2705,140 @@ bool FSpaceArenaVirtualStickSteeringTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Fine moves accumulate inside deadzone with zero rate"), FMath::IsNearlyZero(YawRate, 1e-3f) && Stick.X > 0.03);
 	StepN(0.005, 16);
 	TestTrue(TEXT("Fine moves cross deadzone and turn"), YawRate > 1.0f);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FSpaceArenaViperCockpitAndChaseRegressionTest,
+	"SpaceArena.Visuals.ViperCockpitAndChaseRegression",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::ProductFilter
+)
+
+bool FSpaceArenaViperCockpitAndChaseRegressionTest::RunTest(const FString& Parameters)
+{
+	// 1. Viper exhaust offsets are exact UE cm; Ally and non-Viper keep their own offsets
+	const TArray<FVector> ViperExhausts = USpaceArenaVisualAssets::GetExhaustOffsetsUeCm(TEXT("vanguard_viper"));
+	TestEqual(TEXT("Viper has 2 exhaust nozzles"), ViperExhausts.Num(), 2);
+	if (ViperExhausts.Num() == 2)
+	{
+		TestTrue(TEXT("Viper left exhaust matches exact UE cm"),
+			ViperExhausts[0].Equals(FVector(-130.92f, -46.04f, 1.44f), 0.01f));
+		TestTrue(TEXT("Viper right exhaust matches exact UE cm"),
+			ViperExhausts[1].Equals(FVector(-130.92f, 46.04f, 1.44f), 0.01f));
+	}
+
+	const TArray<FVector> AllyExhausts = USpaceArenaVisualAssets::GetExhaustOffsetsUeCm(TEXT("vanguard_ally"));
+	TestEqual(TEXT("Ally has 2 exhaust nozzles"), AllyExhausts.Num(), 2);
+	if (AllyExhausts.Num() == 2)
+	{
+		TestFalse(TEXT("Ally exhausts do not inherit Viper offsets"),
+			AllyExhausts[0].Equals(FVector(-130.92f, -46.04f, 1.44f), 1.0f));
+	}
+
+	const TArray<FVector> NovaExhausts = USpaceArenaVisualAssets::GetExhaustOffsetsUeCm(TEXT("vanguard_nova"));
+	TestEqual(TEXT("Nova has 2 exhaust nozzles"), NovaExhausts.Num(), 2);
+	if (NovaExhausts.Num() == 2)
+	{
+		TestFalse(TEXT("Nova exhausts do not inherit Viper offsets"),
+			NovaExhausts[0].Equals(FVector(-130.92f, -46.04f, 1.44f), 1.0f));
+	}
+
+	// 2. Chase camera pulls Viper back while preserving other classes
+	float ViperBaseArm = 0.0f, ViperBoostArm = 0.0f, ViperBaseZ = 0.0f;
+	ASpaceArenaPawn::GetChaseCameraParamsForClass(0, ViperBaseArm, ViperBoostArm, ViperBaseZ);
+	TestTrue(TEXT("Viper chase arm pulled back > 650cm"), ViperBaseArm >= 680.0f && ViperBoostArm > ViperBaseArm);
+
+	float NovaBaseArm = 0.0f, NovaBoostArm = 0.0f, NovaBaseZ = 0.0f;
+	ASpaceArenaPawn::GetChaseCameraParamsForClass(1, NovaBaseArm, NovaBoostArm, NovaBaseZ);
+	TestTrue(TEXT("Non-Viper chase defaults preserved"),
+		FMath::IsNearlyEqual(NovaBaseArm, 540.0f, 0.1f)
+		&& FMath::IsNearlyEqual(NovaBoostArm, 635.0f, 0.1f)
+		&& FMath::IsNearlyEqual(NovaBaseZ, 212.0f, 0.1f));
+
+	// 3. 3D cockpit visibility gating across menu, death, class, view mode, and missing mesh
+	TestTrue(TEXT("Viper live cockpit with loaded mesh shows 3D cockpit"),
+		ASpaceArenaPawn::Evaluate3DCockpitVisible(true, false, false, 0, true));
+	TestFalse(TEXT("Chase view hides 3D cockpit"),
+		ASpaceArenaPawn::Evaluate3DCockpitVisible(false, false, false, 0, true));
+	TestFalse(TEXT("Menu visible hides 3D cockpit"),
+		ASpaceArenaPawn::Evaluate3DCockpitVisible(true, true, false, 0, true));
+	TestFalse(TEXT("Local death hides 3D cockpit"),
+		ASpaceArenaPawn::Evaluate3DCockpitVisible(true, false, true, 0, true));
+	TestFalse(TEXT("Non-Viper class hides 3D cockpit"),
+		ASpaceArenaPawn::Evaluate3DCockpitVisible(true, false, false, 1, true));
+	TestFalse(TEXT("Assetless fallback (no loaded mesh) hides 3D cockpit"),
+		ASpaceArenaPawn::Evaluate3DCockpitVisible(true, false, false, 0, false));
+
+	// 4. Cockpit mesh loader never falls back to ConeMesh
+	const USpaceArenaVisualAssets* Assets = GetDefault<USpaceArenaVisualAssets>();
+	UStaticMesh* CockpitMeshAsset = USpaceArenaVisualAssets::LoadViperCockpitStaticMesh();
+	if (Assets && Assets->ConeMesh)
+	{
+		TestTrue(TEXT("Cockpit loader returns nullptr or real mesh, never ConeMesh"),
+			CockpitMeshAsset != Assets->ConeMesh.Get());
+	}
+
+	// 5. Viper recessed plasma aperture glow: brightness-only power response, aft-facing recessed elliptical PlaneMesh
+	const float IdleIntensity = EvalViperPlasmaIntensity(0.0f, false);
+	const float CruiseIntensity = EvalViperPlasmaIntensity(1.0f, false);
+	const float BoostIntensity = EvalViperPlasmaIntensity(1.55f, true);
+
+	TestTrue(TEXT("Viper idle plasma glow is restrained but visible"), IdleIntensity >= 0.40f && IdleIntensity <= 0.70f);
+	TestTrue(TEXT("Viper cruise plasma glow is visibly stronger than idle"), CruiseIntensity > IdleIntensity * 2.2f);
+	TestTrue(TEXT("Viper boost plasma glow exceeds full cruise"), BoostIntensity > CruiseIntensity * 1.4f);
+	TestTrue(TEXT("Viper aperture plane is recessed forward inside nozzle"), ViperPlasmaRecessCm > 0.0f);
+	TestTrue(TEXT("Viper aperture plane matches horizontally elliptical nozzle width > height"),
+		ViperPlasmaApertureScale.Y > ViperPlasmaApertureScale.X && ViperPlasmaApertureScale.X > 0.15f);
+
+	// Pitch +90 maps PlaneMesh local +Z (normal) to -X (aft toward chase camera), +X -> +Z (height), +Y -> +Y (width)
+	const FQuat ApertureQuat = FRotator(90.0f, 0.0f, 0.0f).Quaternion();
+	const FVector ApertureNormal = ApertureQuat.RotateVector(FVector(0.0f, 0.0f, 1.0f));
+	TestTrue(TEXT("Viper aperture plane normal faces aft (-X)"), ApertureNormal.Equals(FVector(-1.0f, 0.0f, 0.0f), 0.001f));
+
+	// 6. Remote Viper speed-to-drive estimate matches 250 m/s cruise and 400 m/s boost caps
+	float RemotePower = -1.0f;
+	bool bRemoteBoost = true;
+	EstimateRemoteViperDrive(0.0f, RemotePower, bRemoteBoost);
+	TestTrue(TEXT("Remote Viper 0 m/s is idle and not boosted"), FMath::IsNearlyEqual(RemotePower, 0.0f, 0.001f) && !bRemoteBoost);
+
+	EstimateRemoteViperDrive(15000.0f, RemotePower, bRemoteBoost);
+	TestTrue(TEXT("Remote Viper 150 m/s is mid-cruise and not boosted"), FMath::IsNearlyEqual(RemotePower, 0.6f, 0.001f) && !bRemoteBoost);
+
+	EstimateRemoteViperDrive(ShipCruiseMaxSpeedCm, RemotePower, bRemoteBoost);
+	TestTrue(TEXT("Remote Viper 250 m/s max cruise is 1.0 power and not boosted"), FMath::IsNearlyEqual(RemotePower, 1.0f, 0.001f) && !bRemoteBoost);
+
+	EstimateRemoteViperDrive(ShipCruiseMaxSpeedCm + 1000.0f, RemotePower, bRemoteBoost);
+	TestFalse(TEXT("Remote Viper 260 m/s minor overshoot does not falsely trigger boost"), bRemoteBoost);
+
+	EstimateRemoteViperDrive(ShipBoostMaxSpeedCm, RemotePower, bRemoteBoost);
+	TestTrue(TEXT("Remote Viper 400 m/s boost reaches full 1.55 power and afterburner"), FMath::IsNearlyEqual(RemotePower, 1.55f, 0.001f) && bRemoteBoost);
+
+	// 7. Spawned PlaneMesh identity gate prevents falling through to legacy cone stretching & keeps geometry fixed
+	if (Assets && Assets->PlaneMesh && Assets->ConeMesh)
+	{
+		UStaticMeshComponent* FallbackCone = NewObject<UStaticMeshComponent>(GetTransientPackage());
+		FallbackCone->SetStaticMesh(Assets->ConeMesh);
+		TArray<TWeakObjectPtr<UStaticMeshComponent>> ConePlumes = { FallbackCone };
+		TestFalse(TEXT("Legacy/fallback ConeMesh does not trigger Viper plasma aperture path"),
+			HasViperPlasmaAperture(ConePlumes, Assets->PlaneMesh.Get()));
+
+		UStaticMeshComponent* AperturePlane = NewObject<UStaticMeshComponent>(GetTransientPackage());
+		AperturePlane->SetStaticMesh(Assets->PlaneMesh);
+		const FVector InitLoc(-128.42f, -46.04f, 1.44f);
+		AperturePlane->SetRelativeLocation(InitLoc);
+		AperturePlane->SetRelativeScale3D(ViperPlasmaApertureScale);
+		TArray<TWeakObjectPtr<UStaticMeshComponent>> PlanePlumes = { AperturePlane };
+		TestTrue(TEXT("Spawned PlaneMesh passes Viper plasma aperture identity gate"),
+			HasViperPlasmaAperture(PlanePlumes, Assets->PlaneMesh.Get()));
+
+		TArray<TWeakObjectPtr<UMaterialInstanceDynamic>> NullMats = { nullptr };
+		UpdateViperPlasmaGlow(PlanePlumes, NullMats, 1.55f, true);
+		TestTrue(TEXT("Viper plasma update is brightness-only and never stretches plane scale"),
+			AperturePlane->GetRelativeScale3D().Equals(ViperPlasmaApertureScale, 0.0001f));
+		TestTrue(TEXT("Viper plasma update never shifts recessed plane location"),
+			AperturePlane->GetRelativeLocation().Equals(InitLoc, 0.0001f));
+	}
+
 	return true;
 }
 

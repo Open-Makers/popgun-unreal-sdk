@@ -1156,3 +1156,419 @@ fn target_switch_clears_tail_timer_across_normal_threshold() {
         "switching target at 1.8s (before 2.4s) and trailing 1.2s more must clear tail_timer"
     );
 }
+
+const LOCK_MIN_DIST: f32 = 4.0;
+const LOCK_MAX_DIST: f32 = 400.0;
+const LOCK_MIN_COS: f32 = 0.951_056_5; // cos(18 deg)
+const LOCK_WINDOW_TICKS: u32 = 60; // 2.0 s at 30 Hz (1.15s acquisition + 0.85s reaction)
+const REACTION_DELAY_TICKS: usize = 8; // ~267 ms at 30 Hz
+
+fn has_clear_los(a: [f32; 3], b: [f32; 3], obstacles: &[rules_space::Obstacle]) -> bool {
+    let ab = v_sub(b, a);
+    let ab_len_sq = v_dot(ab, ab);
+    if ab_len_sq <= 1e-6 {
+        return true;
+    }
+    for obs in obstacles {
+        let ao = v_sub(obs.center, a);
+        let t = (v_dot(ao, ab) / ab_len_sq).clamp(0.0, 1.0);
+        let closest = v_add(a, v_scale(ab, t));
+        let d = v_sub(closest, obs.center);
+        if v_dot(d, d) <= obs.radius * obs.radius {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_lock_eligible(
+    player_pos: [f32; 3],
+    player_dir: [f32; 3],
+    target_pos: [f32; 3],
+    obstacles: &[rules_space::Obstacle],
+) -> bool {
+    let offset = v_sub(target_pos, player_pos);
+    let dist = v_len(offset);
+    if !(dist > LOCK_MIN_DIST && dist <= LOCK_MAX_DIST) {
+        return false;
+    }
+    let dir = v_scale(offset, 1.0 / dist);
+    v_dot(player_dir, dir) >= LOCK_MIN_COS && has_clear_los(player_pos, target_pos, obstacles)
+}
+
+#[derive(Debug, Default)]
+struct LockStats {
+    chances: u32,
+    longest_streak_s: f32,
+    longest_dry_gap_s: f32,
+    max_dist_m: f32,
+    shots_fired: u32,
+    offensive_s: f32,
+}
+
+fn finalize_lock_stats(
+    windows: &[(u32, u32)],
+    longest_streak_ticks: u32,
+    total_ticks: u32,
+    max_dist_m: f32,
+    shots_fired: u32,
+    offensive_ticks: u32,
+    dt: f32,
+) -> LockStats {
+    let mut longest_dry = 0_u32;
+    let mut cursor = 0_u32;
+    for &(start, end) in windows {
+        longest_dry = longest_dry.max(start.saturating_sub(cursor));
+        cursor = end;
+    }
+    longest_dry = longest_dry.max(total_ticks.saturating_sub(cursor));
+    LockStats {
+        chances: windows.len() as u32,
+        longest_streak_s: longest_streak_ticks as f32 * dt,
+        longest_dry_gap_s: longest_dry as f32 * dt,
+        max_dist_m,
+        shots_fired,
+        offensive_s: offensive_ticks as f32 * dt,
+    }
+}
+
+fn sim_lock_scenario(
+    bot_inits: &[(u32, [f32; 3], [f32; 3])],
+    tracked: usize,
+    diff: BotDifficulty,
+    player_start: [f32; 3],
+    player_init_dir: [f32; 3],
+    ticks: u32,
+) -> LockStats {
+    let dt = 1.0 / 30.0;
+    let obstacles = rules_space::default_arena_obstacles();
+    let mut bots: Vec<SpaceBotAi> = bot_inits
+        .iter()
+        .map(|&(seed, _, init_vel)| {
+            let mut ai = SpaceBotAi::new(seed);
+            ai.set_heading(v_norm(init_vel));
+            ai
+        })
+        .collect();
+    let mut bot_pos: Vec<[f32; 3]> = bot_inits.iter().map(|&(_, pos, _)| pos).collect();
+    let mut bot_vel: Vec<[f32; 3]> = bot_inits.iter().map(|&(_, _, vel)| vel).collect();
+    let mut player_pos = player_start;
+    let mut player_dir = player_init_dir;
+    let mut player_ang_vel = [0.0_f32; 3];
+    let mut history = std::collections::VecDeque::from([bot_pos[tracked]; REACTION_DELAY_TICKS]);
+
+    let mut windows: Vec<(u32, u32)> = Vec::new();
+    let mut streak_start: Option<u32> = None;
+    let mut longest_streak = 0_u32;
+    let mut max_dist = 0.0_f32;
+    let mut shots = 0_u32;
+    let mut offensive_ticks = 0_u32;
+
+    for tick in 1..=ticks {
+        let delayed_target = history.pop_front().unwrap_or(bot_pos[tracked]);
+        history.push_back(bot_pos[tracked]);
+        step_player_chaser(
+            &mut player_pos,
+            &mut player_dir,
+            &mut player_ang_vel,
+            delayed_target,
+            dt,
+        );
+
+        let mut ents = Vec::with_capacity(bots.len() + 1);
+        ents.push(mk_ship(1, player_pos, 100.0, 100.0));
+        for (i, &pos) in bot_pos.iter().enumerate() {
+            ents.push(mk_ship((i + 2) as u32, pos, 100.0, 100.0));
+        }
+
+        let mut any_offensive = false;
+        for i in 0..bots.len() {
+            let (inp, vert) =
+                bots[i].step(dt, (i + 2) as u32, Some(1), diff, tick, 30, tick, &ents);
+            step_bot_kinematics(&mut bot_pos[i], &mut bot_vel[i], inp, vert, dt);
+            if (inp.buttons & BTN_FIRE) != 0 {
+                shots += 1;
+            }
+            let d = v_len(v_sub(bot_pos[i], player_pos));
+            if matches!(
+                bots[i].maneuver(),
+                BotManeuver::Attack | BotManeuver::GetBehind
+            ) && d <= 300.0
+            {
+                any_offensive = true;
+            }
+        }
+        if any_offensive {
+            offensive_ticks += 1;
+        }
+        let dist = v_len(v_sub(bot_pos[tracked], player_pos));
+        max_dist = max_dist.max(dist);
+
+        if is_lock_eligible(player_pos, player_dir, bot_pos[tracked], &obstacles) {
+            let start = *streak_start.get_or_insert(tick);
+            longest_streak = longest_streak.max(tick - start + 1);
+        } else if let Some(start) = streak_start.take() {
+            let len = tick - start;
+            if len >= LOCK_WINDOW_TICKS {
+                windows.push((start, tick));
+            }
+        }
+    }
+    if let Some(start) = streak_start {
+        let len = ticks + 1 - start;
+        if len >= LOCK_WINDOW_TICKS {
+            windows.push((start, ticks + 1));
+        }
+    }
+
+    finalize_lock_stats(
+        &windows,
+        longest_streak,
+        ticks,
+        max_dist,
+        shots,
+        offensive_ticks,
+        dt,
+    )
+}
+
+fn sim_lock_duel(
+    seed: u32,
+    diff: BotDifficulty,
+    bot_start: [f32; 3],
+    bot_init_vel: [f32; 3],
+    player_start: [f32; 3],
+    player_init_dir: [f32; 3],
+    ticks: u32,
+) -> LockStats {
+    sim_lock_scenario(
+        &[(seed, bot_start, bot_init_vel)],
+        0,
+        diff,
+        player_start,
+        player_init_dir,
+        ticks,
+    )
+}
+
+fn sim_lock_three_bot(seed_base: u32, diff: BotDifficulty, ticks: u32) -> LockStats {
+    let player_pos = [0.0_f32, 0.0, 180.0];
+    let player_dir = [0.0_f32, 0.0, -1.0];
+    let starts = [
+        [0.0_f32, 0.0, -90.0],
+        [-110.0_f32, 18.0, -145.0],
+        [125.0_f32, -15.0, -195.0],
+    ];
+    let inits = [0, 1, 2].map(|i| {
+        let vel = v_scale(v_norm(v_sub(player_pos, starts[i])), 110.0);
+        (seed_base + i as u32, starts[i], vel)
+    });
+    sim_lock_scenario(&inits, 1, diff, player_pos, player_dir, ticks)
+}
+
+#[test]
+fn strict_missile_lock_windows_and_engagement_across_difficulties() {
+    let ticks = 900_u32; // 30 s at 30 Hz
+    for diff in [
+        BotDifficulty::Easy,
+        BotDifficulty::Normal,
+        BotDifficulty::Hard,
+    ] {
+        let max_dry = match diff {
+            BotDifficulty::Easy => 10.0,
+            BotDifficulty::Normal => 14.0,
+            BotDifficulty::Hard => 18.0,
+        };
+        let max_far_dry = match diff {
+            BotDifficulty::Easy => 10.0,
+            BotDifficulty::Normal => 14.0,
+            BotDifficulty::Hard => 24.5,
+        };
+        let min_three_bot_shots = match diff {
+            BotDifficulty::Easy => 2,
+            BotDifficulty::Normal => 40,
+            BotDifficulty::Hard => 70,
+        };
+
+        for seed in 0..3_u32 {
+            let head_on = sim_lock_duel(
+                seed,
+                diff,
+                [0.0, 0.0, -180.0],
+                [0.0, 0.0, 95.0],
+                [0.0, 0.0, 180.0],
+                [0.0, 0.0, -1.0],
+                ticks,
+            );
+            let tail = sim_lock_duel(
+                seed,
+                diff,
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, -110.0],
+                [0.0, 0.0, 100.0],
+                [0.0, 0.0, -1.0],
+                ticks,
+            );
+            let far = sim_lock_duel(
+                seed,
+                diff,
+                [1200.0, 0.0, -900.0],
+                [0.0, 0.0, 100.0],
+                [1200.0, 0.0, -600.0],
+                [0.0, 0.0, -1.0],
+                ticks,
+            );
+            let three = sim_lock_three_bot(seed * 3, diff, ticks);
+
+            for (label, stats, dry_cap) in [
+                ("head_on", &head_on, max_dry),
+                ("tail", &tail, max_dry),
+                ("far", &far, max_far_dry),
+                ("3bot", &three, max_dry),
+            ] {
+                assert!(
+                    stats.chances >= 2 && stats.longest_streak_s >= 2.0,
+                    "{diff:?} seed {seed} {label}: expected >=2 uninterrupted 2.0s lock chances, got {stats:?}"
+                );
+                assert!(
+                    stats.longest_dry_gap_s <= dry_cap,
+                    "{diff:?} seed {seed} {label}: dry gap {:.2}s exceeded {dry_cap:.1}s ({stats:?})",
+                    stats.longest_dry_gap_s
+                );
+                assert!(
+                    stats.max_dist_m <= 420.0,
+                    "{diff:?} seed {seed} {label}: bot drifted to {:.0}m ({stats:?})",
+                    stats.max_dist_m
+                );
+                assert!(
+                    stats.offensive_s >= 12.0,
+                    "{diff:?} seed {seed} {label}: offensive pressure {:.1}s too passive ({stats:?})",
+                    stats.offensive_s
+                );
+            }
+            assert!(
+                head_on.shots_fired >= 1 && far.shots_fired >= 1,
+                "{diff:?} seed {seed}: expected head-on/far gun pressure (head_on={}, far={})",
+                head_on.shots_fired,
+                far.shots_fired
+            );
+            assert!(
+                three.shots_fired >= min_three_bot_shots,
+                "{diff:?} seed {seed}: 3bot shots={} < {min_three_bot_shots}",
+                three.shots_fired
+            );
+        }
+    }
+}
+
+fn measure_2610m_three_bot_recovery(diff: BotDifficulty, player_turns_back: bool) -> (f32, f32) {
+    let dt = 1.0 / 30.0;
+    let max_ticks = 1200_u32; // 40 s at 30 Hz
+    let mut player_pos = [0.0_f32, 0.0, 2610.0];
+    let mut player_dir = [0.0_f32, 0.0, 1.0]; // facing away initially
+    let mut player_ang_vel = [0.0_f32; 3];
+    let mut bot_pos = [
+        [0.0_f32, 0.0, 0.0],
+        [-20.0_f32, 15.0, 25.0],
+        [22.0_f32, -12.0, -18.0],
+    ];
+    let mut bot_vel = [[0.0_f32; 3]; 3];
+    let mut bots = [SpaceBotAi::new(0), SpaceBotAi::new(1), SpaceBotAi::new(2)];
+    let mut reached_at = [None::<f32>; 3];
+
+    for tick in 1..=max_ticks {
+        if player_turns_back {
+            step_player_chaser(
+                &mut player_pos,
+                &mut player_dir,
+                &mut player_ang_vel,
+                bot_pos[0],
+                dt,
+            );
+        }
+
+        let ents = [
+            mk_ship(1, player_pos, 100.0, 100.0),
+            mk_ship(2, bot_pos[0], 100.0, 100.0),
+            mk_ship(3, bot_pos[1], 100.0, 100.0),
+            mk_ship(4, bot_pos[2], 100.0, 100.0),
+        ];
+        for i in 0..3 {
+            let (inp, vert) =
+                bots[i].step(dt, (i + 2) as u32, Some(1), diff, tick, 30, tick, &ents);
+            step_bot_kinematics(&mut bot_pos[i], &mut bot_vel[i], inp, vert, dt);
+            let dist = v_len(v_sub(bot_pos[i], player_pos));
+            if reached_at[i].is_none() && dist <= LOCK_MAX_DIST {
+                reached_at[i] = Some(tick as f32 * dt);
+            }
+        }
+        if reached_at.iter().all(Option::is_some) {
+            break;
+        }
+    }
+
+    let first = reached_at
+        .iter()
+        .flatten()
+        .copied()
+        .fold(f32::INFINITY, f32::min);
+    let last = reached_at
+        .iter()
+        .map(|t| t.unwrap_or(f32::INFINITY))
+        .fold(0.0_f32, f32::max);
+    (first, last)
+}
+
+#[test]
+fn far_separation_2610m_recovery_and_high_altitude_pull() {
+    for diff in [
+        BotDifficulty::Easy,
+        BotDifficulty::Normal,
+        BotDifficulty::Hard,
+    ] {
+        let (stat_first, stat_all) = measure_2610m_three_bot_recovery(diff, false);
+        let (turn_first, turn_all) = measure_2610m_three_bot_recovery(diff, true);
+        eprintln!(
+            "2610m 3bot {diff:?}: stationary first={stat_first:.2}s all={stat_all:.2}s | turn_back first={turn_first:.2}s all={turn_all:.2}s"
+        );
+        assert!(
+            stat_all <= 30.0,
+            "{diff:?} stationary 2610m: expected all 3 bots within 400m in <=30s, got first={stat_first:.2}s all={stat_all:.2}s"
+        );
+        assert!(
+            turn_all <= 15.0,
+            "{diff:?} turn_back 2610m: expected all 3 bots within 400m in <=15s, got first={turn_first:.2}s all={turn_all:.2}s"
+        );
+    }
+
+    // Verify outer arena pull does not impose the low-altitude patrol ceiling at y=400m
+    // and that target-relative vertical behavior is translation-invariant inside 2500m.
+    let outer = crate::bot_steering::compute_outer_arena_pull([0.0, 400.0, 0.0], 2500.0);
+    assert_eq!(outer, [0.0, 0.0, 0.0]);
+
+    let run_at_altitude = |alt_y: f32| -> f32 {
+        let dt = 1.0 / 30.0;
+        let mut ai = SpaceBotAi::new(1);
+        let mut bot_pos = [1200.0_f32, alt_y, -900.0];
+        let mut bot_vel = [0.0_f32, 0.0, 100.0];
+        ai.set_heading([0.0, 0.0, 1.0]);
+        let player_pos = [1200.0_f32, alt_y, -660.0];
+        let mut sum_rel_y = 0.0_f32;
+        for tick in 1..=300_u32 {
+            let ents = [
+                mk_ship(1, player_pos, 100.0, 100.0),
+                mk_ship(2, bot_pos, 100.0, 100.0),
+            ];
+            let (inp, vert) = ai.step(dt, 2, Some(1), BotDifficulty::Normal, tick, 30, tick, &ents);
+            step_bot_kinematics(&mut bot_pos, &mut bot_vel, inp, vert, dt);
+            sum_rel_y += bot_pos[1] - alt_y;
+        }
+        sum_rel_y / 300.0
+    };
+    let mean_rel_y_0 = run_at_altitude(0.0);
+    let mean_rel_y_400 = run_at_altitude(400.0);
+    assert!(
+        (mean_rel_y_400 - mean_rel_y_0).abs() < 1.0,
+        "expected no world-Y altitude drag at y=400m (mean_rel_y_0={mean_rel_y_0:.2}, mean_rel_y_400={mean_rel_y_400:.2})"
+    );
+}

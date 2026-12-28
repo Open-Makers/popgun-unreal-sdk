@@ -79,6 +79,7 @@ public:
 
 	// Lazy /Game/... asset loaders (safe in fresh source checkouts without imported assets)
 	static UStaticMesh* LoadShipStaticMesh(uint8 ShipId, bool bIsBot, bool bFriendlyBot, int64 EntityId = 0);
+	static UStaticMesh* LoadViperCockpitStaticMesh();
 	static UStaticMesh* LoadArenaStaticMesh(const FString& AssetBaseName);
 
 	// Material instance factories for /Game/Materials/M_* with safe fallback to BasicShapeMaterial
@@ -91,6 +92,12 @@ public:
 		UObject* Outer,
 		const FLinearColor& Color,
 		float Intensity = 2.0f
+	);
+	static UMaterialInstanceDynamic* CreateViperPlasmaGlowMaterial(
+		UObject* Outer,
+		const FLinearColor& CoreColor,
+		const FLinearColor& HaloColor,
+		float Intensity = 0.55f
 	);
 	static UMaterialInstanceDynamic* CreateHollowRingMaterial(
 		UObject* Outer,
@@ -110,9 +117,36 @@ public:
 		const FLinearColor& ColorB = FLinearColor(0.31f, 0.27f, 0.43f),
 		const FLinearColor& RimColor = FLinearColor(0.45f, 0.68f, 0.95f)
 	);
+	static UMaterialInstanceDynamic* CreateOrbitalPlanetMaterial(
+		UObject* Outer,
+		const FVector& UeSunDir,
+		const FLinearColor& OceanColor = FLinearColor(0.035f, 0.115f, 0.245f),
+		const FLinearColor& LandColor = FLinearColor(0.30f, 0.28f, 0.24f),
+		const FLinearColor& CloudColor = FLinearColor(0.92f, 0.95f, 0.99f),
+		const FLinearColor& AtmosphereColor = FLinearColor(0.24f, 0.62f, 1.0f)
+	);
+	static UMaterialInstanceDynamic* CreatePlanetAtmosphereMaterial(
+		UObject* Outer,
+		const FVector& UeSunDir,
+		const FLinearColor& AtmosphereColor = FLinearColor(0.28f, 0.68f, 1.0f),
+		float Intensity = 1.45f
+	);
+	static UMaterialInstanceDynamic* CreateRockyMoonMaterial(
+		UObject* Outer,
+		const FVector& UeSunDir,
+		const FLinearColor& HighlandColor = FLinearColor(0.56f, 0.58f, 0.62f),
+		const FLinearColor& MareColor = FLinearColor(0.22f, 0.24f, 0.28f)
+	);
+	static UMaterialInstanceDynamic* CreateAsteroidRockMaterial(
+		UObject* Outer,
+		const FLinearColor& BaseTint = FLinearColor(0.34f, 0.33f, 0.31f),
+		const FLinearColor& CreviceTint = FLinearColor(0.11f, 0.11f, 0.12f),
+		float DetailScale = 0.085f,
+		float NormalStrength = 0.65f
+	);
 	static UMaterialInstanceDynamic* CreateSpaceSkyMaterial(
 		UObject* Outer,
-		const FVector& GodotSunDir = FVector(0.433, 0.156, -0.888)
+		const FVector& GodotSunDir = FVector(0.620, 0.340, -0.707)
 	);
 
 	static void ApplyColorMaterial(UStaticMeshComponent* MeshComponent, const FLinearColor& Color);

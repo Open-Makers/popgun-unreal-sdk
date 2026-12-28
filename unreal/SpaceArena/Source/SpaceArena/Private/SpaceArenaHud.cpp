@@ -1,9 +1,12 @@
 #include "SpaceArenaHud.h"
+#include "CanvasItem.h"
 #include "Engine/Canvas.h"
 #include "Engine/Engine.h"
 #include "Engine/Font.h"
+#include "Engine/Texture2D.h"
 #include "Engine/World.h"
 #include "GameFramework/PlayerController.h"
+#include "Misc/AutomationTest.h"
 #include "PopgunClientComponent.h"
 #include "PopgunTypes.h"
 #include "SpaceArenaAudio.h"
@@ -16,6 +19,240 @@ namespace
 	constexpr float GravidarRangeCm = 60000.0f; // 600 m radar range
 	const FLinearColor GaugeBackingColor(0.012f, 0.020f, 0.038f, 0.90f);
 	const FLinearColor TextShadowColor(0.0f, 0.0f, 0.0f, 0.95f);
+
+	struct FHudRect
+	{
+		float MinX = 0.0f;
+		float MinY = 0.0f;
+		float MaxX = 0.0f;
+		float MaxY = 0.0f;
+
+		bool IsValid() const
+		{
+			return MaxX > MinX && MaxY > MinY;
+		}
+
+		bool Contains(const FVector2D& P) const
+		{
+			return P.X >= MinX && P.X <= MaxX && P.Y >= MinY && P.Y <= MaxY;
+		}
+
+		bool Intersects(const FHudRect& Other) const
+		{
+			return IsValid() && Other.IsValid()
+				&& MinX <= Other.MaxX && MaxX >= Other.MinX
+				&& MinY <= Other.MaxY && MaxY >= Other.MinY;
+		}
+	};
+
+	struct FViperOpticalLayout
+	{
+		bool bValid = false;
+		float ClusterW = 0.0f;
+		float LeftX = 0.0f;
+		float LeftY = 0.0f;
+		float LeftH = 0.0f;
+		float RightX = 0.0f;
+		float RightY = 0.0f;
+		float RightH = 0.0f;
+		FHudRect LeftPanel;
+		FHudRect RightPanel;
+	};
+
+	// Liang-Barsky slab test covering full segments, including crossings with both endpoints outside.
+	bool SegmentIntersectsRect(const FVector2D& P0, const FVector2D& P1, const FHudRect& Rect)
+	{
+		if (!Rect.IsValid())
+		{
+			return false;
+		}
+
+		const float Dx = P1.X - P0.X;
+		const float Dy = P1.Y - P0.Y;
+		float TMin = 0.0f;
+		float TMax = 1.0f;
+
+		auto ClipAxis = [&](float P, float D, float MinB, float MaxB) -> bool
+		{
+			if (FMath::Abs(D) < 1e-6f)
+			{
+				return P >= MinB && P <= MaxB;
+			}
+			float T0 = (MinB - P) / D;
+			float T1 = (MaxB - P) / D;
+			if (T0 > T1)
+			{
+				Swap(T0, T1);
+			}
+			TMin = FMath::Max(TMin, T0);
+			TMax = FMath::Min(TMax, T1);
+			return TMin <= TMax;
+		};
+
+		return ClipAxis(P0.X, Dx, Rect.MinX, Rect.MaxX)
+			&& ClipAxis(P0.Y, Dy, Rect.MinY, Rect.MaxY);
+	}
+
+	FViperOpticalLayout ComputeViperOpticalLayoutFromAnchors(
+		float CanvasW,
+		float CanvasH,
+		float S,
+		const FVector2D& LeftAnchor,
+		const FVector2D& RightAnchor
+	)
+	{
+		FViperOpticalLayout Out;
+		if (CanvasW <= 0.0f || CanvasH <= 0.0f || S <= 0.0f)
+		{
+			return Out;
+		}
+
+		const float Cx = CanvasW * 0.5f;
+		const float RingRadius = FMath::Clamp(CanvasH * 0.185f, 96.0f, 220.0f);
+		const float ClusterW = 198.0f * S;
+		const float ClusterH = 166.0f * S;
+
+		const float LeftMaxX = FMath::Max(24.0f * S, Cx - RingRadius - ClusterW - 28.0f * S);
+		const float LeftX = FMath::Clamp(LeftAnchor.X - ClusterW * 0.5f, 24.0f * S, LeftMaxX);
+		const float LeftY = FMath::Clamp(LeftAnchor.Y - 46.0f * S, 62.0f * S, CanvasH * 0.34f);
+
+		const float RightMinX = FMath::Min(CanvasW - ClusterW - 24.0f * S, Cx + RingRadius + 28.0f * S);
+		const float RightX = FMath::Clamp(RightAnchor.X - ClusterW * 0.5f, RightMinX, CanvasW - ClusterW - 24.0f * S);
+		const float RightY = FMath::Clamp(RightAnchor.Y - 46.0f * S, 62.0f * S, CanvasH * 0.34f);
+
+		const float RailOffset = 10.0f * S;
+		const float Pad = 10.0f * S;
+
+		Out.bValid = true;
+		Out.ClusterW = ClusterW;
+		Out.LeftX = LeftX;
+		Out.LeftY = LeftY;
+		Out.LeftH = ClusterH;
+		Out.RightX = RightX;
+		Out.RightY = RightY;
+		Out.RightH = ClusterH;
+		Out.LeftPanel = FHudRect{
+			LeftX - RailOffset - Pad,
+			LeftY - Pad,
+			LeftX + ClusterW + Pad,
+			LeftY + ClusterH + Pad
+		};
+		Out.RightPanel = FHudRect{
+			RightX - Pad,
+			RightY - Pad,
+			RightX + ClusterW + RailOffset + Pad,
+			RightY + ClusterH + Pad
+		};
+		return Out;
+	}
+
+	bool ProjectCameraLocalAnchor(
+		const UCanvas* Canvas,
+		const FTransform& CamTransform,
+		const FVector& LocalCm,
+		FVector2D& OutScreen
+	)
+	{
+		if (!Canvas)
+		{
+			return false;
+		}
+		const FVector WorldPos = CamTransform.TransformPosition(LocalCm);
+		const FVector Proj = Canvas->Project(WorldPos);
+		if (Proj.Z <= 0.0f || !FMath::IsFinite(Proj.X) || !FMath::IsFinite(Proj.Y))
+		{
+			return false;
+		}
+		OutScreen = FVector2D(Proj.X, Proj.Y);
+		return true;
+	}
+
+	FViperOpticalLayout ComputeCurrentViperOpticalLayout(const UCanvas* Canvas, const ASpaceArenaPawn* Pawn, float S)
+	{
+		if (!Canvas || !Pawn || !Pawn->IsCockpitView() || !Pawn->IsUsing3DCockpit())
+		{
+			return FViperOpticalLayout{};
+		}
+
+		const float W = Canvas->SizeX;
+		const float H = Canvas->SizeY;
+		const FTransform CamTransform = Pawn->GetCameraWorldTransform();
+
+		FVector2D LeftAnchor(W * 0.18f, H * 0.28f);
+		ProjectCameraLocalAnchor(Canvas, CamTransform, FVector(166.0f, -64.0f, 36.0f), LeftAnchor);
+
+		FVector2D RightAnchor(W * 0.82f, H * 0.28f);
+		ProjectCameraLocalAnchor(Canvas, CamTransform, FVector(166.0f, 64.0f, 36.0f), RightAnchor);
+
+		return ComputeViperOpticalLayoutFromAnchors(W, H, S, LeftAnchor, RightAnchor);
+	}
+
+	bool RectOverlapsViperPanels(const FHudRect& Rect, const FViperOpticalLayout& Layout)
+	{
+		return Layout.bValid && (Rect.Intersects(Layout.LeftPanel) || Rect.Intersects(Layout.RightPanel));
+	}
+
+	bool SegmentOverlapsViperPanels(const FVector2D& A, const FVector2D& B, const FViperOpticalLayout& Layout)
+	{
+		return Layout.bValid && (SegmentIntersectsRect(A, B, Layout.LeftPanel) || SegmentIntersectsRect(A, B, Layout.RightPanel));
+	}
+
+	// Returns a screen-clamped label origin that avoids both Viper optical panels, or sets bOutVisible=false if no nearby slot is clear.
+	FVector2D ResolveLabelAvoidance(
+		const FVector2D& PreferredPos,
+		float LabelW,
+		float LabelH,
+		const FHudRect& AnchorRect,
+		const FViperOpticalLayout& Layout,
+		float CanvasW,
+		float CanvasH,
+		float Margin,
+		bool& bOutVisible
+	)
+	{
+		auto MakeClampedRect = [&](const FVector2D& Pos, FVector2D& OutClamped) -> FHudRect
+		{
+			OutClamped.X = FMath::Clamp(Pos.X, Margin, FMath::Max(Margin, CanvasW - LabelW - Margin));
+			OutClamped.Y = FMath::Clamp(Pos.Y, Margin, FMath::Max(Margin, CanvasH - LabelH - Margin));
+			return FHudRect{ OutClamped.X, OutClamped.Y, OutClamped.X + LabelW, OutClamped.Y + LabelH };
+		};
+
+		FVector2D Candidate;
+		if (!Layout.bValid)
+		{
+			MakeClampedRect(PreferredPos, Candidate);
+			bOutVisible = true;
+			return Candidate;
+		}
+
+		const FHudRect PrefRect = MakeClampedRect(PreferredPos, Candidate);
+		if (!RectOverlapsViperPanels(PrefRect, Layout))
+		{
+			bOutVisible = true;
+			return Candidate;
+		}
+
+		const float Gap = 6.0f;
+		const FVector2D Candidates[] = {
+			FVector2D(AnchorRect.MinX, AnchorRect.MinY - LabelH - Gap),
+			FVector2D(AnchorRect.MinX, AnchorRect.MaxY + Gap),
+			FVector2D(AnchorRect.MaxX + Gap, AnchorRect.MinY),
+			FVector2D(AnchorRect.MinX - LabelW - Gap, AnchorRect.MinY)
+		};
+
+		for (const FVector2D& Raw : Candidates)
+		{
+			const FHudRect CandRect = MakeClampedRect(Raw, Candidate);
+			if (!RectOverlapsViperPanels(CandRect, Layout))
+			{
+				bOutVisible = true;
+				return Candidate;
+			}
+		}
+
+		bOutVisible = false;
+		return PreferredPos;
+	}
 }
 
 void ASpaceArenaHud::DrawHUD()
@@ -179,6 +416,7 @@ void ASpaceArenaHud::DrawScreenVignettes(const ASpaceArenaPawn* Pawn, float S)
 	const bool bFast = Pawn->IsBoosting() || Pawn->GetOverdriveTimer() > 0.0f;
 	if (bFast)
 	{
+		const FViperOpticalLayout Optical = ComputeCurrentViperOpticalLayout(Canvas, Pawn, S);
 		const float Cx = W * 0.5f;
 		const float Cy = H * 0.5f;
 		const FLinearColor LineCol = (Pawn->GetOverdriveTimer() > 0.0f)
@@ -190,11 +428,13 @@ void ASpaceArenaHud::DrawScreenVignettes(const ASpaceArenaPawn* Pawn, float S)
 			const float Angle = (static_cast<float>(i) / 16.0f) * 2.0f * PI + FMath::Sin(Time * 3.0f + i) * 0.04f;
 			const float InnerR = (380.0f + FMath::Fmod(Time * 420.0f + i * 73.0f, 120.0f)) * S;
 			const float OuterR = InnerR + 140.0f * S;
-			DrawLine(
-				Cx + FMath::Cos(Angle) * InnerR, Cy + FMath::Sin(Angle) * InnerR * 0.65f,
-				Cx + FMath::Cos(Angle) * OuterR, Cy + FMath::Sin(Angle) * OuterR * 0.65f,
-				LineCol, 1.5f * S
-			);
+			const FVector2D P0(Cx + FMath::Cos(Angle) * InnerR, Cy + FMath::Sin(Angle) * InnerR * 0.65f);
+			const FVector2D P1(Cx + FMath::Cos(Angle) * OuterR, Cy + FMath::Sin(Angle) * OuterR * 0.65f);
+			if (SegmentOverlapsViperPanels(P0, P1, Optical))
+			{
+				continue;
+			}
+			DrawLine(P0.X, P0.Y, P1.X, P1.Y, LineCol, 1.5f * S);
 		}
 	}
 }
@@ -225,6 +465,7 @@ void ASpaceArenaHud::DrawTargetBracketsAndLeadPip(
 	const float Margin = 48.0f * S;
 	const int64 LockedId = Pawn->GetLockedTargetId();
 	const float Time = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0f;
+	const FViperOpticalLayout Optical = ComputeCurrentViperOpticalLayout(Canvas, Pawn, S);
 	bool bAnySnappedToLead = false;
 	int64 SnappedTargetId = -1;
 	Pawn->GetAimConvergenceWorld(nullptr, &bAnySnappedToLead, &SnappedTargetId);
@@ -276,19 +517,30 @@ void ASpaceArenaHud::DrawTargetBracketsAndLeadPip(
 			const float X = Projected.X;
 			const float Y = Projected.Y;
 			const float Thick = (bIsTarget ? 2.2f : 1.5f) * S;
+			const FHudRect BracketRect{ X - HalfBox, Y - HalfBox, X + HalfBox, Y + HalfBox };
+			const FHudRect BarsRect{ X - HalfBox, Y - HalfBox - 13.0f * S, X + HalfBox, Y - HalfBox - 3.5f * S };
+			const bool bBracketHitsPanel = RectOverlapsViperPanels(BracketRect, Optical);
+			const bool bBarsHitPanel = RectOverlapsViperPanels(BarsRect, Optical);
 
-			// 4-corner tactical bracket
-			DrawLine(X - HalfBox, Y - HalfBox, X - HalfBox + Corner, Y - HalfBox, Color, Thick);
-			DrawLine(X - HalfBox, Y - HalfBox, X - HalfBox, Y - HalfBox + Corner, Color, Thick);
-			DrawLine(X + HalfBox, Y - HalfBox, X + HalfBox - Corner, Y - HalfBox, Color, Thick);
-			DrawLine(X + HalfBox, Y - HalfBox, X + HalfBox, Y - HalfBox + Corner, Color, Thick);
-			DrawLine(X - HalfBox, Y + HalfBox, X - HalfBox + Corner, Y + HalfBox, Color, Thick);
-			DrawLine(X - HalfBox, Y + HalfBox, X - HalfBox, Y + HalfBox - Corner, Color, Thick);
-			DrawLine(X + HalfBox, Y + HalfBox, X + HalfBox - Corner, Y + HalfBox, Color, Thick);
-			DrawLine(X + HalfBox, Y + HalfBox, X + HalfBox, Y + HalfBox - Corner, Color, Thick);
+			// Suppress noncritical target brackets when they collide with Viper 3D optical panels;
+			// always preserve the selected target's primary bracket so real targets stay trackable.
+			if (bIsTarget || !bBracketHitsPanel)
+			{
+				const FLinearColor BracketCol = (bIsTarget && bBracketHitsPanel)
+					? FLinearColor(Color.R, Color.G, Color.B, Color.A * 0.65f)
+					: Color;
+				DrawLine(X - HalfBox, Y - HalfBox, X - HalfBox + Corner, Y - HalfBox, BracketCol, Thick);
+				DrawLine(X - HalfBox, Y - HalfBox, X - HalfBox, Y - HalfBox + Corner, BracketCol, Thick);
+				DrawLine(X + HalfBox, Y - HalfBox, X + HalfBox - Corner, Y - HalfBox, BracketCol, Thick);
+				DrawLine(X + HalfBox, Y - HalfBox, X + HalfBox, Y - HalfBox + Corner, BracketCol, Thick);
+				DrawLine(X - HalfBox, Y + HalfBox, X - HalfBox + Corner, Y + HalfBox, BracketCol, Thick);
+				DrawLine(X - HalfBox, Y + HalfBox, X - HalfBox, Y + HalfBox - Corner, BracketCol, Thick);
+				DrawLine(X + HalfBox, Y + HalfBox, X + HalfBox - Corner, Y + HalfBox, BracketCol, Thick);
+				DrawLine(X + HalfBox, Y + HalfBox, X + HalfBox, Y + HalfBox - Corner, BracketCol, Thick);
+			}
 
-			// Outer second corner bracket on selected hostile so it stands out unmistakably
-			if (bIsTarget)
+			// Outer second corner bracket on selected hostile (suppressed locally when overlapping a panel)
+			if (bIsTarget && !bBracketHitsPanel)
 			{
 				const float PulseScale = bHasLock ? (1.0f + FMath::Sin(Time * 14.0f) * 0.08f) : 1.0f;
 				const float OuterHalf = (HalfBox + 5.0f * S) * PulseScale;
@@ -304,37 +556,65 @@ void ASpaceArenaHud::DrawTargetBracketsAndLeadPip(
 				DrawLine(X + OuterHalf, Y + OuterHalf, X + OuterHalf, Y + OuterHalf - OuterCorner, TargetAccent, OuterThick);
 			}
 
-			// Shield + Hull mini-bars above bracket
-			const float MiniW = HalfBox * 2.0f;
-			const float BarH = 4.0f * S;
-			const float HpRatio = FMath::Clamp(Disp.Hp / 100.0f, 0.0f, 1.0f);
-			const float ShRatio = FMath::Clamp(Disp.Shield / 100.0f, 0.0f, 1.0f);
-			DrawRect(GaugeBackingColor, X - HalfBox, Y - HalfBox - 13.0f * S, MiniW, BarH);
-			DrawRect(FLinearColor(0.20f, 0.84f, 1.0f, 0.95f), X - HalfBox, Y - HalfBox - 13.0f * S, MiniW * ShRatio, BarH);
-			DrawRect(GaugeBackingColor, X - HalfBox, Y - HalfBox - 7.5f * S, MiniW, BarH);
-			DrawRect(Color, X - HalfBox, Y - HalfBox - 7.5f * S, MiniW * HpRatio, BarH);
+			// Shield + Hull mini-bars above bracket (suppressed locally if colliding with optical panels)
+			if (!bBarsHitPanel && (bIsTarget || !bBracketHitsPanel))
+			{
+				const float MiniW = HalfBox * 2.0f;
+				const float BarH = 4.0f * S;
+				const float HpRatio = FMath::Clamp(Disp.Hp / 100.0f, 0.0f, 1.0f);
+				const float ShRatio = FMath::Clamp(Disp.Shield / 100.0f, 0.0f, 1.0f);
+				DrawRect(GaugeBackingColor, X - HalfBox, Y - HalfBox - 13.0f * S, MiniW, BarH);
+				DrawRect(FLinearColor(0.20f, 0.84f, 1.0f, 0.95f), X - HalfBox, Y - HalfBox - 13.0f * S, MiniW * ShRatio, BarH);
+				DrawRect(GaugeBackingColor, X - HalfBox, Y - HalfBox - 7.5f * S, MiniW, BarH);
+				DrawRect(Color, X - HalfBox, Y - HalfBox - 7.5f * S, MiniW * HpRatio, BarH);
+			}
 
-			// Selected target callout above mini-bars + speed/match below bracket
+			// Selected target callout above mini-bars + speed/match below bracket.
+			// On Viper 3D cockpit these fields are already shown in the left optical HUD cluster,
+			// so suppress the redundant on-screen text to prevent collisions with DEFENSE/PROPULSION.
+			const bool bUsing3DCockpit = Pawn->IsUsing3DCockpit();
 			if (bIsTarget)
 			{
-				const FString TargetLabel = FString::Printf(TEXT("[TGT] %s  %.0fm"), *Pawn->GetRemoteShipDisplayName(Entity.Id), DistM);
-				DrawText(TargetLabel, TextShadowColor, X - HalfBox + 1.0f, Y - HalfBox - 29.0f * S + 1.0f, Font, 0.90f * S);
-				DrawText(TargetLabel, TargetAccent, X - HalfBox, Y - HalfBox - 29.0f * S, Font, 0.90f * S);
+				if (!bUsing3DCockpit)
+				{
+					const FString TargetLabel = FString::Printf(TEXT("[TGT] %s  %.0fm"), *Pawn->GetRemoteShipDisplayName(Entity.Id), DistM);
+					DrawText(TargetLabel, TextShadowColor, X - HalfBox + 1.0f, Y - HalfBox - 29.0f * S + 1.0f, Font, 0.90f * S);
+					DrawText(TargetLabel, TargetAccent, X - HalfBox, Y - HalfBox - 29.0f * S, Font, 0.90f * S);
 
-				const float TargetSpdMps = Disp.VelocityCm.ContainsNaN() ? 0.0f : (Disp.VelocityCm.Size() * 0.01f);
-				const bool bMatched = Pawn->IsMatchingTargetSpeed();
-				const FString SpdLabel = bMatched
-					? FString::Printf(TEXT("%.0f m/s [MATCH]"), TargetSpdMps)
-					: FString::Printf(TEXT("%.0f m/s"), TargetSpdMps);
-				const FLinearColor SpdCol = bMatched ? MatchCyan : TargetAccent;
-				DrawText(SpdLabel, TextShadowColor, X - HalfBox + 1.0f, Y + HalfBox + 7.0f * S + 1.0f, Font, 0.88f * S);
-				DrawText(SpdLabel, SpdCol, X - HalfBox, Y + HalfBox + 7.0f * S, Font, 0.88f * S);
+					const float TargetSpdMps = Disp.VelocityCm.ContainsNaN() ? 0.0f : (Disp.VelocityCm.Size() * 0.01f);
+					const bool bMatched = Pawn->IsMatchingTargetSpeed();
+					const FString SpdLabel = bMatched
+						? FString::Printf(TEXT("%.0f m/s [MATCH]"), TargetSpdMps)
+						: FString::Printf(TEXT("%.0f m/s"), TargetSpdMps);
+					const FLinearColor SpdCol = bMatched ? MatchCyan : TargetAccent;
+					DrawText(SpdLabel, TextShadowColor, X - HalfBox + 1.0f, Y + HalfBox + 7.0f * S + 1.0f, Font, 0.88f * S);
+					DrawText(SpdLabel, SpdCol, X - HalfBox, Y + HalfBox + 7.0f * S, Font, 0.88f * S);
+				}
 			}
-			else
+			else if (!bBracketHitsPanel)
 			{
 				const FString Label = FString::Printf(TEXT("%.0fm"), DistM);
-				DrawText(Label, TextShadowColor, X - HalfBox + 1.0f, Y + HalfBox + 4.0f * S + 1.0f, Font, 0.90f * S);
-				DrawText(Label, Color, X - HalfBox, Y + HalfBox + 4.0f * S, Font, 0.90f * S);
+				const float LabelScale = 0.90f * S;
+				float TextW = 0.0f;
+				float TextH = 0.0f;
+				Canvas->StrLen(Font, Label, TextW, TextH);
+				bool bLabelVisible = true;
+				const FVector2D LabelPos = ResolveLabelAvoidance(
+					FVector2D(X - HalfBox, Y + HalfBox + 4.0f * S),
+					TextW * LabelScale,
+					TextH * LabelScale,
+					BracketRect,
+					Optical,
+					Canvas->SizeX,
+					Canvas->SizeY,
+					10.0f * S,
+					bLabelVisible
+				);
+				if (bLabelVisible)
+				{
+					DrawText(Label, TextShadowColor, LabelPos.X + 1.0f, LabelPos.Y + 1.0f, Font, LabelScale);
+					DrawText(Label, Color, LabelPos.X, LabelPos.Y, Font, LabelScale);
+				}
 			}
 
 			// Unified Ballistic Lead Pip + Missile Lock Diamond on selected or magnet-snapped hostile
@@ -354,13 +634,13 @@ void ASpaceArenaHud::DrawTargetBracketsAndLeadPip(
 						? FLinearColor(1.0f, 0.94f, 0.32f, 1.0f)
 						: FLinearColor(1.0f, 0.82f, 0.24f, 0.96f);
 
-					// Subtle leader line from target box to lead pip
+					// Subtle leader line from target box to lead pip (skip if crossing an optical panel)
 					const FVector2D Start2D(X, Y);
 					const FVector2D End2D(LeadProj.X, LeadProj.Y);
 					const float SegDist = FVector2D::Distance(Start2D, End2D);
-					if (SegDist > 12.0f * S)
+					if (SegDist > 12.0f * S && !SegmentOverlapsViperPanels(Start2D, End2D, Optical))
 					{
-						DrawLine(Start2D.X, Start2D.Y, End2D.X, End2D.Y, FLinearColor(0.32f, 1.0f, 0.42f, 0.34f), 1.3f * S);
+						DrawLine(Start2D.X, Start2D.Y, End2D.X, End2D.Y, FLinearColor(0.14f, 0.44f, 0.20f, 0.34f), 1.2f * S);
 					}
 
 					// High-contrast dark backing outline + crisp open ring & crosshair ticks
@@ -386,17 +666,23 @@ void ASpaceArenaHud::DrawTargetBracketsAndLeadPip(
 						const float Pulse = 1.0f + FMath::Sin(Time * 14.0f) * 0.10f;
 						DrawDiamond(X, Y, (HalfBox + 11.0f * S) * Pulse, LockRed, 2.4f * S);
 						DrawDiamond(X, Y, (HalfBox + 17.0f * S) * Pulse, FLinearColor(1.0f, 0.40f, 0.20f, 0.85f), 1.6f * S);
-						DrawText(TEXT("MISSILE LOCK"), LockRed, X - 44.0f * S, Y - HalfBox - 46.0f * S, Font, 0.95f * S);
+						if (!bUsing3DCockpit)
+						{
+							DrawText(TEXT("MISSILE LOCK"), LockRed, X - 44.0f * S, Y - HalfBox - 46.0f * S, Font, 0.95f * S);
+						}
 					}
 					else
 					{
 						const float LockR = FMath::Lerp(HalfBox + 38.0f * S, HalfBox + 11.0f * S, LockProg);
 						const FLinearColor LockOrange(1.0f, 0.68f, 0.16f, 0.92f);
 						DrawDiamond(X, Y, LockR, LockOrange, 2.0f * S);
-						DrawText(
-							FString::Printf(TEXT("LOCK %.0f%%"), LockProg * 100.0f),
-							LockOrange, X - 30.0f * S, Y - HalfBox - 46.0f * S, Font, 0.85f * S
-						);
+						if (!bUsing3DCockpit)
+						{
+							DrawText(
+								FString::Printf(TEXT("LOCK %.0f%%"), LockProg * 100.0f),
+								LockOrange, X - 30.0f * S, Y - HalfBox - 46.0f * S, Font, 0.85f * S
+							);
+						}
 					}
 				}
 			}
@@ -421,6 +707,13 @@ void ASpaceArenaHud::DrawTargetBracketsAndLeadPip(
 			const float EdgeT = FMath::Min(ScaleX, ScaleY);
 
 			const FVector2D EdgePos(HalfW + Dir2D.X * EdgeT, HalfH + Dir2D.Y * EdgeT);
+			const FHudRect ChevronRect{ EdgePos.X - 14.0f * S, EdgePos.Y - 14.0f * S, EdgePos.X + 14.0f * S, EdgePos.Y + 14.0f * S };
+			const bool bChevronHitsPanel = RectOverlapsViperPanels(ChevronRect, Optical);
+			if (!bIsTarget && bChevronHitsPanel)
+			{
+				continue;
+			}
+
 			const FVector2D Perp(-Dir2D.Y, Dir2D.X);
 			const FVector2D Tip = EdgePos + Dir2D * (12.0f * S);
 			const FVector2D Left = EdgePos - Dir2D * (7.0f * S) + Perp * (8.0f * S);
@@ -452,15 +745,49 @@ void ASpaceArenaHud::DrawTargetBracketsAndLeadPip(
 				const float LabelScale = 0.85f * S;
 				const float ScaledW = TextW * LabelScale;
 				const float ScaledH = TextH * LabelScale;
-				const float TextX = FMath::Clamp(EdgePos.X - ScaledW * 0.5f, 14.0f * S, Canvas->SizeX - ScaledW - 14.0f * S);
-				const float TextY = FMath::Clamp(EdgePos.Y + 14.0f * S, 14.0f * S, Canvas->SizeY - ScaledH - 14.0f * S);
-				const FLinearColor LabelCol = bHasLock ? LockRed : FLinearColor(1.0f, 0.84f, 0.22f, 0.94f);
-				DrawText(EdgeLabel, TextShadowColor, TextX + 1.0f, TextY + 1.0f, Font, LabelScale);
-				DrawText(EdgeLabel, LabelCol, TextX, TextY, Font, LabelScale);
+				bool bLabelVisible = true;
+				const FVector2D LabelPos = ResolveLabelAvoidance(
+					FVector2D(EdgePos.X - ScaledW * 0.5f, EdgePos.Y + 14.0f * S),
+					ScaledW,
+					ScaledH,
+					ChevronRect,
+					Optical,
+					Canvas->SizeX,
+					Canvas->SizeY,
+					14.0f * S,
+					bLabelVisible
+				);
+				if (bLabelVisible)
+				{
+					const FLinearColor LabelCol = bHasLock ? LockRed : FLinearColor(1.0f, 0.84f, 0.22f, 0.94f);
+					DrawText(EdgeLabel, TextShadowColor, LabelPos.X + 1.0f, LabelPos.Y + 1.0f, Font, LabelScale);
+					DrawText(EdgeLabel, LabelCol, LabelPos.X, LabelPos.Y, Font, LabelScale);
+				}
 			}
 			else
 			{
-				DrawText(FString::Printf(TEXT("%.0fm"), DistM), Color, EdgePos.X - 18.0f * S, EdgePos.Y + 11.0f * S, Font, 0.85f * S);
+				const FString EdgeDist = FString::Printf(TEXT("%.0fm"), DistM);
+				const float LabelScale = 0.85f * S;
+				float TextW = 0.0f;
+				float TextH = 0.0f;
+				Canvas->StrLen(Font, EdgeDist, TextW, TextH);
+				bool bLabelVisible = true;
+				const FVector2D LabelPos = ResolveLabelAvoidance(
+					FVector2D(EdgePos.X - 18.0f * S, EdgePos.Y + 11.0f * S),
+					TextW * LabelScale,
+					TextH * LabelScale,
+					ChevronRect,
+					Optical,
+					Canvas->SizeX,
+					Canvas->SizeY,
+					12.0f * S,
+					bLabelVisible
+				);
+				if (bLabelVisible)
+				{
+					DrawText(EdgeDist, TextShadowColor, LabelPos.X + 1.0f, LabelPos.Y + 1.0f, Font, LabelScale);
+					DrawText(EdgeDist, Color, LabelPos.X, LabelPos.Y, Font, LabelScale);
+				}
 			}
 		}
 	}
@@ -475,6 +802,869 @@ void ASpaceArenaHud::DrawCockpitOverlay(
 {
 	const float W = Canvas->SizeX;
 	const float H = Canvas->SizeY;
+
+	if (Pawn->IsUsing3DCockpit())
+	{
+		const FTransform CamTransform = Pawn->GetCameraWorldTransform();
+		const auto ProjectAnchor = [&](const FVector& LocalCm, FVector2D& OutScreen) -> bool
+		{
+			const FVector WorldPos = CamTransform.TransformPosition(LocalCm);
+			const FVector Proj = Canvas->Project(WorldPos);
+			if (Proj.Z <= 0.0f || !FMath::IsFinite(Proj.X) || !FMath::IsFinite(Proj.Y))
+			{
+				return false;
+			}
+			OutScreen = FVector2D(Proj.X, Proj.Y);
+			return true;
+		};
+
+		const FTexture* WhiteTex = (Canvas->DefaultTexture && Canvas->DefaultTexture->GetResource())
+			? Canvas->DefaultTexture->GetResource()
+			: nullptr;
+
+		static TArray<FCanvasUVTri> BatchTris;
+		BatchTris.Reset();
+
+		auto PushTri = [&](const FVector2D& P0, const FLinearColor& C0,
+			const FVector2D& P1, const FLinearColor& C1,
+			const FVector2D& P2, const FLinearColor& C2)
+		{
+			FCanvasUVTri& Tri = BatchTris.AddDefaulted_GetRef();
+			Tri.V0_Pos = P0; Tri.V0_UV = FVector2D::ZeroVector; Tri.V0_Color = C0;
+			Tri.V1_Pos = P1; Tri.V1_UV = FVector2D::ZeroVector; Tri.V1_Color = C1;
+			Tri.V2_Pos = P2; Tri.V2_UV = FVector2D::ZeroVector; Tri.V2_Color = C2;
+		};
+
+		auto PushQuad = [&](const FVector2D& A, const FLinearColor& Ca,
+			const FVector2D& B, const FLinearColor& Cb,
+			const FVector2D& C, const FLinearColor& Cc,
+			const FVector2D& D, const FLinearColor& Cd)
+		{
+			PushTri(A, Ca, B, Cb, C, Cc);
+			PushTri(A, Ca, C, Cc, D, Cd);
+		};
+
+		auto PushLineQuad = [&](const FVector2D& A, const FVector2D& B, float HalfW,
+			const FLinearColor& ColA, const FLinearColor& ColB)
+		{
+			const FVector2D Dir = B - A;
+			const float Len = Dir.Size();
+			if (Len < 0.05f)
+			{
+				return;
+			}
+			const FVector2D N(-Dir.Y / Len * HalfW, Dir.X / Len * HalfW);
+			PushQuad(A - N, ColA, B - N, ColB, B + N, ColB, A + N, ColA);
+		};
+
+		auto PushDiamondFilled = [&](const FVector2D& Center, float R, const FLinearColor& CenterCol, const FLinearColor& EdgeCol)
+		{
+			const FVector2D Top(Center.X, Center.Y - R);
+			const FVector2D Right(Center.X + R, Center.Y);
+			const FVector2D Bot(Center.X, Center.Y + R);
+			const FVector2D Left(Center.X - R, Center.Y);
+			PushTri(Center, CenterCol, Top, EdgeCol, Right, EdgeCol);
+			PushTri(Center, CenterCol, Right, EdgeCol, Bot, EdgeCol);
+			PushTri(Center, CenterCol, Bot, EdgeCol, Left, EdgeCol);
+			PushTri(Center, CenterCol, Left, EdgeCol, Top, EdgeCol);
+		};
+
+		auto FlushBatchTris = [&]()
+		{
+			if (WhiteTex && BatchTris.Num() > 0)
+			{
+				FCanvasTriangleItem TriItem(BatchTris, WhiteTex);
+				TriItem.BlendMode = SE_BLEND_Translucent;
+				Canvas->DrawItem(TriItem);
+			}
+			BatchTris.Reset();
+		};
+
+		const FLinearColor HaloDark(0.01f, 0.025f, 0.055f, 0.86f);
+		const FLinearColor HaloSoft(0.01f, 0.025f, 0.055f, 0.62f);
+
+		// Subtle 4-way dark optical halo + drop shadow for sun-glare legibility (no opaque cards)
+		const auto DrawOpticalText = [&](const FString& Str, const FLinearColor& Col, float Tx, float Ty, float Scale)
+		{
+			const float HaloOff = FMath::Max(1.0f, 1.05f * S);
+			DrawText(Str, HaloDark, Tx - HaloOff, Ty, Font, Scale);
+			DrawText(Str, HaloDark, Tx + HaloOff, Ty, Font, Scale);
+			DrawText(Str, HaloDark, Tx, Ty - HaloOff, Font, Scale);
+			DrawText(Str, HaloDark, Tx, Ty + HaloOff, Font, Scale);
+			DrawText(Str, HaloSoft, Tx + 1.4f * S, Ty + 1.6f * S, Font, Scale);
+			DrawText(Str, Col, Tx, Ty, Font, Scale);
+		};
+
+		const auto PushUnderstrokedLine = [&](const FVector2D& A, const FVector2D& B, float HalfW,
+			const FLinearColor& ColA, const FLinearColor& ColB)
+		{
+			const FLinearColor UnderA(0.01f, 0.025f, 0.055f, ColA.A * 0.78f);
+			const FLinearColor UnderB(0.01f, 0.025f, 0.055f, ColB.A * 0.78f);
+			PushLineQuad(A, B, HalfW + 1.15f * S, UnderA, UnderB);
+			PushLineQuad(A, B, HalfW, ColA, ColB);
+		};
+
+		// Sleek graduated optical gauge (subtle dark understroke halo, major/minor ticks, translucent fill + luminous tip)
+		const auto DrawGraduatedGauge = [&](float X, float Y, float BarW, float BarH, float Ratio, int32 MajorTicks, const FLinearColor& FillCol)
+		{
+			const float Clamped = FMath::Clamp(Ratio, 0.0f, 1.0f);
+			const float FillW = BarW * Clamped;
+			const float Rim = 1.25f * S;
+			const FLinearColor TrackHalo(0.01f, 0.025f, 0.055f, 0.76f);
+			const FLinearColor TrackBg(0.02f, 0.06f, 0.12f, 0.72f);
+			const FLinearColor TickCol(0.66f, 0.94f, 1.0f, 0.88f);
+			PushQuad(
+				FVector2D(X - Rim, Y - Rim), TrackHalo,
+				FVector2D(X + BarW + Rim, Y - Rim), TrackHalo,
+				FVector2D(X + BarW + Rim, Y + BarH + Rim), TrackHalo,
+				FVector2D(X - Rim, Y + BarH + Rim), TrackHalo
+			);
+			PushQuad(
+				FVector2D(X, Y), TrackBg,
+				FVector2D(X + BarW, Y), TrackBg,
+				FVector2D(X + BarW, Y + BarH), TrackBg,
+				FVector2D(X, Y + BarH), TrackBg
+			);
+			if (FillW > 1.0f)
+			{
+				const FLinearColor LeftCol(FillCol.R * 0.65f, FillCol.G * 0.78f, FillCol.B * 0.94f, 0.88f);
+				const FLinearColor RightCol(FillCol.R, FillCol.G, FillCol.B, 1.0f);
+				PushQuad(
+					FVector2D(X, Y), LeftCol,
+					FVector2D(X + FillW, Y), RightCol,
+					FVector2D(X + FillW, Y + BarH), RightCol,
+					FVector2D(X, Y + BarH), LeftCol
+				);
+				// Crisp luminous cursor tip with dark understroke
+				const FLinearColor TipCol(1.0f, 1.0f, 1.0f, 1.0f);
+				PushUnderstrokedLine(
+					FVector2D(X + FillW, Y - 1.5f * S),
+					FVector2D(X + FillW, Y + BarH + 1.5f * S),
+					0.95f * S, TipCol, TipCol
+				);
+			}
+			// Bottom hairline rule + graduated ticks with dark understroke
+			PushUnderstrokedLine(
+				FVector2D(X, Y + BarH + 2.0f * S),
+				FVector2D(X + BarW, Y + BarH + 2.0f * S),
+				0.65f * S, TickCol, TickCol
+			);
+			const int32 TotalTicks = FMath::Max(MajorTicks, 2) * 2;
+			for (int32 i = 0; i <= TotalTicks; ++i)
+			{
+				const float Tx = X + BarW * (static_cast<float>(i) / static_cast<float>(TotalTicks));
+				const bool bMajor = (i % 2 == 0);
+				const float TickLen = (bMajor ? 4.5f : 2.5f) * S;
+				PushUnderstrokedLine(
+					FVector2D(Tx, Y + BarH + 2.0f * S),
+					FVector2D(Tx, Y + BarH + 2.0f * S + TickLen),
+					(bMajor ? 0.72f : 0.50f) * S, TickCol, TickCol
+				);
+			}
+		};
+
+		const float Cx = W * 0.5f;
+		const float Cy = H * 0.5f;
+		const float RingRadius = FMath::Clamp(H * 0.185f, 96.0f, 220.0f);
+		const FLinearColor IceWhite(0.94f, 0.99f, 1.0f, 1.0f);
+		const FLinearColor CyanBright(0.50f, 0.92f, 1.0f, 0.98f);
+		const FLinearColor CyanLabel(0.68f, 0.93f, 1.0f, 0.95f);
+		const FLinearColor CyanHairline(0.42f, 0.86f, 1.0f, 0.68f);
+		const FLinearColor CyanDim(0.46f, 0.82f, 0.98f, 0.68f);
+		const FLinearColor AmberBright(1.0f, 0.76f, 0.26f, 1.0f);
+		const FLinearColor EmeraldBright(0.32f, 0.96f, 0.68f, 0.98f);
+
+		// Subtle optical collimator brackets framing the mouse steering ring
+		FVector2D ReticleAnchor(Cx, Cy);
+		if (ProjectAnchor(FVector(175.0f, 0.0f, 1.5f), ReticleAnchor))
+		{
+			const float HalfSpan = RingRadius + 26.0f * S;
+			const float TickH = 22.0f * S;
+			const float BracketW = 8.0f * S;
+			const float HalfThick = 0.65f * S;
+			for (int32 Side = -1; Side <= 1; Side += 2)
+			{
+				const float XEdge = ReticleAnchor.X + static_cast<float>(Side) * HalfSpan;
+				const float XIn = XEdge - static_cast<float>(Side) * BracketW;
+				PushLineQuad(FVector2D(XEdge, ReticleAnchor.Y - TickH), FVector2D(XEdge, ReticleAnchor.Y + TickH), HalfThick, CyanDim, CyanDim);
+				PushLineQuad(FVector2D(XEdge, ReticleAnchor.Y - TickH), FVector2D(XIn, ReticleAnchor.Y - TickH), HalfThick, CyanHairline, CyanDim);
+				PushLineQuad(FVector2D(XEdge, ReticleAnchor.Y + TickH), FVector2D(XIn, ReticleAnchor.Y + TickH), HalfThick, CyanHairline, CyanDim);
+				PushLineQuad(FVector2D(XEdge, ReticleAnchor.Y), FVector2D(XEdge - static_cast<float>(Side) * 4.5f * S, ReticleAnchor.Y), HalfThick, CyanHairline, CyanDim);
+			}
+		}
+
+		// =====================================================================
+		// SHARED CURRENT-FRAME OPTICAL CLUSTER BOUNDS (Left + Right)
+		// =====================================================================
+		const FViperOpticalLayout Optical = ComputeCurrentViperOpticalLayout(Canvas, Pawn, S);
+		const float ClusterW = Optical.ClusterW;
+		const float LeftX = Optical.LeftX;
+		const float LeftY = Optical.LeftY;
+		const float LeftClusterH = Optical.LeftH;
+
+		// Chamfered translucent optical guide rail with dark understroke (no card background)
+		const float RailX = LeftX - 10.0f * S;
+		const float Chamfer = 7.0f * S;
+		PushUnderstrokedLine(FVector2D(RailX + Chamfer, LeftY), FVector2D(LeftX + 64.0f * S, LeftY), 0.70f * S, CyanHairline, CyanDim);
+		PushUnderstrokedLine(FVector2D(RailX, LeftY + Chamfer), FVector2D(RailX + Chamfer, LeftY), 0.70f * S, CyanHairline, CyanHairline);
+		PushUnderstrokedLine(FVector2D(RailX, LeftY + Chamfer), FVector2D(RailX, LeftY + LeftClusterH - Chamfer), 0.70f * S, CyanHairline, CyanDim);
+		PushUnderstrokedLine(FVector2D(RailX, LeftY + LeftClusterH - Chamfer), FVector2D(RailX + Chamfer, LeftY + LeftClusterH), 0.70f * S, CyanDim, CyanDim);
+		PushUnderstrokedLine(FVector2D(RailX + Chamfer, LeftY + LeftClusterH), FVector2D(LeftX + 42.0f * S, LeftY + LeftClusterH), 0.70f * S, CyanDim, FLinearColor(0.24f, 0.66f, 0.92f, 0.0f));
+
+		const float SpeedMs = Pawn->GetLocalVelocityCm().Size() * 0.01f;
+		const bool bMatchingSpeed = Pawn->IsMatchingTargetSpeed();
+		const int32 ThrPct = FMath::RoundToInt(Pawn->GetEffectiveThrottle() * 100.0f);
+		const FLinearColor ThrColor = Pawn->IsBoosting()
+			? FLinearColor(1.0f, 0.46f, 0.84f, 0.96f)
+			: (bMatchingSpeed ? EmeraldBright : CyanBright);
+
+		DrawGraduatedGauge(LeftX, LeftY + 46.0f * S, ClusterW, 5.5f * S, FMath::Abs(Pawn->GetEffectiveThrottle()), 4, ThrColor);
+
+		// Divider between Propulsion and Target telemetry
+		const float TgtY = LeftY + 72.0f * S;
+		PushUnderstrokedLine(FVector2D(LeftX, TgtY - 6.0f * S), FVector2D(LeftX + ClusterW * 0.78f, TgtY - 6.0f * S), 0.58f * S, CyanHairline, FLinearColor(0.24f, 0.66f, 0.92f, 0.0f));
+
+		const int64 LockedId = Pawn->GetLockedTargetId();
+		FDisplayedRemoteShip LockedDisp;
+		const bool bHasLockedShip = (LockedId >= 0 && Pawn->TryGetDisplayedRemoteShip(LockedId, LockedDisp) && LockedDisp.bAlive);
+		const float LockProg = Pawn->GetMissileLockProgress();
+		const bool bMslLocked = Pawn->IsMissileLocked();
+		if (bHasLockedShip && !LockedDisp.bIsFriendly && (LockProg > 0.01f || bMslLocked))
+		{
+			DrawGraduatedGauge(LeftX, TgtY + 80.0f * S, ClusterW, 5.0f * S, bMslLocked ? 1.0f : LockProg, 4, AmberBright);
+		}
+
+		// =====================================================================
+		// RIGHT OPTICAL AVIONICS CLUSTER (Viper Silhouette + Shield Arc + Ordnance)
+		// =====================================================================
+		const float RightX = Optical.RightX;
+		const float RightY = Optical.RightY;
+		const float RightClusterH = Optical.RightH;
+		const float RightEdgeX = RightX + ClusterW + 10.0f * S;
+
+		// Chamfered right optical guide rail with dark understroke
+		PushUnderstrokedLine(FVector2D(RightEdgeX - 64.0f * S, RightY), FVector2D(RightEdgeX - Chamfer, RightY), 0.70f * S, CyanDim, CyanHairline);
+		PushUnderstrokedLine(FVector2D(RightEdgeX - Chamfer, RightY), FVector2D(RightEdgeX, RightY + Chamfer), 0.70f * S, CyanHairline, CyanHairline);
+		PushUnderstrokedLine(FVector2D(RightEdgeX, RightY + Chamfer), FVector2D(RightEdgeX, RightY + RightClusterH - Chamfer), 0.70f * S, CyanHairline, CyanDim);
+		PushUnderstrokedLine(FVector2D(RightEdgeX, RightY + RightClusterH - Chamfer), FVector2D(RightEdgeX - Chamfer, RightY + RightClusterH), 0.70f * S, CyanDim, CyanDim);
+		PushUnderstrokedLine(FVector2D(RightEdgeX - Chamfer, RightY + RightClusterH), FVector2D(RightEdgeX - 42.0f * S, RightY + RightClusterH), 0.70f * S, CyanDim, FLinearColor(0.24f, 0.66f, 0.92f, 0.0f));
+
+		const float ShieldRatio = FMath::Clamp(Pawn->GetDisplayedPlayerShield() / 100.0f, 0.0f, 1.0f);
+		const float HullRatio = FMath::Clamp(Pawn->GetDisplayedPlayerHp() / 100.0f, 0.0f, 1.0f);
+		const FLinearColor ShieldCol = (ShieldRatio > 0.35f)
+			? CyanBright
+			: ((ShieldRatio > 0.15f) ? AmberBright : FLinearColor(1.0f, 0.28f, 0.24f, 0.96f));
+		const FLinearColor HullCol = (HullRatio > 0.5f)
+			? EmeraldBright
+			: ((HullRatio > 0.25f) ? AmberBright : FLinearColor(1.0f, 0.28f, 0.24f, 0.98f));
+
+		// Compact original Viper silhouette + functional curved shield arc (left side of right cluster)
+		const float ShipIconCx = RightX + 34.0f * S;
+		const float ShipIconCy = RightY + 56.0f * S;
+		const float ArcOuterR = 30.0f * S;
+		const float ArcInnerR = 25.5f * S;
+		{
+			constexpr int32 ArcSegs = 28;
+			const float StartAng = -145.0f * (PI / 180.0f);
+			const float SweepAng = 290.0f * (PI / 180.0f);
+			const FLinearColor ArcHaloCol(0.01f, 0.025f, 0.055f, 0.74f);
+			for (int32 i = 0; i < ArcSegs; ++i)
+			{
+				const float T0 = static_cast<float>(i) / static_cast<float>(ArcSegs);
+				const float T1 = static_cast<float>(i + 1) / static_cast<float>(ArcSegs);
+				const float A0 = StartAng + SweepAng * T0;
+				const float A1 = StartAng + SweepAng * T1;
+				const bool bLit = ((T0 + T1) * 0.5f <= ShieldRatio);
+				const FLinearColor SegCol = bLit
+					? FLinearColor(ShieldCol.R, ShieldCol.G, ShieldCol.B, 0.96f)
+					: FLinearColor(0.02f, 0.08f, 0.16f, 0.62f);
+				// Subtle dark ring halo behind arc segments for readability over sun
+				const float HInR = ArcInnerR - 1.3f * S;
+				const float HOutR = ArcOuterR + 1.3f * S;
+				PushQuad(
+					FVector2D(ShipIconCx + FMath::Sin(A0) * HInR, ShipIconCy - FMath::Cos(A0) * HInR), ArcHaloCol,
+					FVector2D(ShipIconCx + FMath::Sin(A0) * HOutR, ShipIconCy - FMath::Cos(A0) * HOutR), ArcHaloCol,
+					FVector2D(ShipIconCx + FMath::Sin(A1) * HOutR, ShipIconCy - FMath::Cos(A1) * HOutR), ArcHaloCol,
+					FVector2D(ShipIconCx + FMath::Sin(A1) * HInR, ShipIconCy - FMath::Cos(A1) * HInR), ArcHaloCol
+				);
+				const FVector2D In0(ShipIconCx + FMath::Sin(A0) * ArcInnerR, ShipIconCy - FMath::Cos(A0) * ArcInnerR);
+				const FVector2D Out0(ShipIconCx + FMath::Sin(A0) * ArcOuterR, ShipIconCy - FMath::Cos(A0) * ArcOuterR);
+				const FVector2D Out1(ShipIconCx + FMath::Sin(A1) * ArcOuterR, ShipIconCy - FMath::Cos(A1) * ArcOuterR);
+				const FVector2D In1(ShipIconCx + FMath::Sin(A1) * ArcInnerR, ShipIconCy - FMath::Cos(A1) * ArcInnerR);
+				PushQuad(In0, SegCol, Out0, SegCol, Out1, SegCol, In1, SegCol);
+			}
+			// 5 subtle graduation ticks around shield arc (0/25/50/75/100%)
+			for (int32 t = 0; t <= 4; ++t)
+			{
+				const float Ang = StartAng + SweepAng * (static_cast<float>(t) * 0.25f);
+				const FVector2D P0(ShipIconCx + FMath::Sin(Ang) * (ArcOuterR + 1.0f * S), ShipIconCy - FMath::Cos(Ang) * (ArcOuterR + 1.0f * S));
+				const FVector2D P1(ShipIconCx + FMath::Sin(Ang) * (ArcOuterR + 4.5f * S), ShipIconCy - FMath::Cos(Ang) * (ArcOuterR + 4.5f * S));
+				PushUnderstrokedLine(P0, P1, 0.58f * S, CyanHairline, CyanDim);
+			}
+
+			// Original top-down Viper silhouette with subtle dark backing silhouette for sun contrast
+			const float Sc = 1.0f * S;
+			const float HaloSc = 1.08f * S;
+			const FLinearColor ShipHalo(0.01f, 0.025f, 0.055f, 0.72f);
+			const FLinearColor HullFill(HullCol.R * 0.62f, HullCol.G * 0.84f, HullCol.B * 0.90f, 0.82f);
+			const FLinearColor HullCore(HullCol.R * 0.92f, HullCol.G * 0.98f, HullCol.B, 0.96f);
+			// Dark halo silhouette pass
+			{
+				const FVector2D HNose(ShipIconCx, ShipIconCy - 17.5f * HaloSc);
+				const FVector2D HMidL(ShipIconCx - 4.2f * HaloSc, ShipIconCy - 3.0f * HaloSc);
+				const FVector2D HMidR(ShipIconCx + 4.2f * HaloSc, ShipIconCy - 3.0f * HaloSc);
+				const FVector2D HTailL(ShipIconCx - 5.2f * HaloSc, ShipIconCy + 13.0f * HaloSc);
+				const FVector2D HTailR(ShipIconCx + 5.2f * HaloSc, ShipIconCy + 13.0f * HaloSc);
+				const FVector2D HTailC(ShipIconCx, ShipIconCy + 10.0f * HaloSc);
+				const FVector2D HWingTipL(ShipIconCx - 16.5f * HaloSc, ShipIconCy + 9.5f * HaloSc);
+				const FVector2D HWingRearL(ShipIconCx - 13.5f * HaloSc, ShipIconCy + 13.5f * HaloSc);
+				const FVector2D HWingTipR(ShipIconCx + 16.5f * HaloSc, ShipIconCy + 9.5f * HaloSc);
+				const FVector2D HWingRearR(ShipIconCx + 13.5f * HaloSc, ShipIconCy + 13.5f * HaloSc);
+				PushTri(HNose, ShipHalo, HMidL, ShipHalo, HMidR, ShipHalo);
+				PushQuad(HMidL, ShipHalo, HMidR, ShipHalo, HTailR, ShipHalo, HTailL, ShipHalo);
+				PushTri(HTailL, ShipHalo, HTailR, ShipHalo, HTailC, ShipHalo);
+				PushQuad(HMidL, ShipHalo, HWingTipL, ShipHalo, HWingRearL, ShipHalo, HTailL, ShipHalo);
+				PushQuad(HMidR, ShipHalo, HTailR, ShipHalo, HWingRearR, ShipHalo, HWingTipR, ShipHalo);
+			}
+			const FVector2D Nose(ShipIconCx, ShipIconCy - 17.5f * Sc);
+			const FVector2D MidL(ShipIconCx - 4.2f * Sc, ShipIconCy - 3.0f * Sc);
+			const FVector2D MidR(ShipIconCx + 4.2f * Sc, ShipIconCy - 3.0f * Sc);
+			const FVector2D TailL(ShipIconCx - 5.2f * Sc, ShipIconCy + 13.0f * Sc);
+			const FVector2D TailR(ShipIconCx + 5.2f * Sc, ShipIconCy + 13.0f * Sc);
+			const FVector2D TailC(ShipIconCx, ShipIconCy + 10.0f * Sc);
+			// Fuselage
+			PushTri(Nose, HullCore, MidL, HullFill, MidR, HullFill);
+			PushQuad(MidL, HullFill, MidR, HullFill, TailR, HullFill, TailL, HullFill);
+			PushTri(TailL, HullFill, TailR, HullFill, TailC, HullCore);
+			// Swept outer wings
+			const FVector2D WingTipL(ShipIconCx - 16.5f * Sc, ShipIconCy + 9.5f * Sc);
+			const FVector2D WingRearL(ShipIconCx - 13.5f * Sc, ShipIconCy + 13.5f * Sc);
+			const FVector2D WingTipR(ShipIconCx + 16.5f * Sc, ShipIconCy + 9.5f * Sc);
+			const FVector2D WingRearR(ShipIconCx + 13.5f * Sc, ShipIconCy + 13.5f * Sc);
+			PushQuad(MidL, HullFill, WingTipL, HullFill, WingRearL, HullCore, TailL, HullFill);
+			PushQuad(MidR, HullFill, TailR, HullFill, WingRearR, HullCore, WingTipR, HullFill);
+			// Canopy highlight
+			PushTri(
+				FVector2D(ShipIconCx, ShipIconCy - 8.5f * Sc), IceWhite,
+				FVector2D(ShipIconCx - 2.0f * Sc, ShipIconCy - 1.0f * Sc), CyanBright,
+				FVector2D(ShipIconCx + 2.0f * Sc, ShipIconCy - 1.0f * Sc), CyanBright
+			);
+		}
+
+		// Compact graduated Shield & Hull bars to the right of the Viper silhouette
+		const float DefBarX = RightX + 74.0f * S;
+		const float DefBarW = ClusterW - 74.0f * S;
+		DrawGraduatedGauge(DefBarX, RightY + 42.0f * S, DefBarW, 4.8f * S, ShieldRatio, 4, ShieldCol);
+		DrawGraduatedGauge(DefBarX, RightY + 80.0f * S, DefBarW, 4.8f * S, HullRatio, 4, HullCol);
+
+		// Ordnance divider + sleek translucent missile tube cells with dark understroke
+		const float OrdY = RightY + 106.0f * S;
+		PushUnderstrokedLine(FVector2D(RightX + ClusterW * 0.22f, OrdY - 6.0f * S), FVector2D(RightX + ClusterW, OrdY - 6.0f * S), 0.58f * S, FLinearColor(0.24f, 0.66f, 0.92f, 0.0f), CyanHairline);
+
+		const int32 MslAmmo = Pawn->GetMissileAmmo();
+		const int32 MaxMsl = FMath::Max(Pawn->GetMaxMissiles(), 1);
+		const float CellGap = 6.0f * S;
+		const float CellW = (ClusterW - CellGap * static_cast<float>(MaxMsl - 1)) / static_cast<float>(MaxMsl);
+		const float CellY = OrdY + 22.0f * S;
+		const float CellH = 6.5f * S;
+		const float CellRim = 1.25f * S;
+		const FLinearColor CellHalo(0.01f, 0.025f, 0.055f, 0.78f);
+		for (int32 i = 0; i < MaxMsl; ++i)
+		{
+			const float Mx = RightX + static_cast<float>(i) * (CellW + CellGap);
+			const FLinearColor CellBg(0.02f, 0.06f, 0.12f, 0.70f);
+			PushQuad(
+				FVector2D(Mx - CellRim, CellY - CellRim), CellHalo,
+				FVector2D(Mx + CellW + CellRim, CellY - CellRim), CellHalo,
+				FVector2D(Mx + CellW + CellRim, CellY + CellH + CellRim), CellHalo,
+				FVector2D(Mx - CellRim, CellY + CellH + CellRim), CellHalo
+			);
+			PushQuad(
+				FVector2D(Mx, CellY), CellBg,
+				FVector2D(Mx + CellW, CellY), CellBg,
+				FVector2D(Mx + CellW, CellY + CellH), CellBg,
+				FVector2D(Mx, CellY + CellH), CellBg
+			);
+			if (i < MslAmmo)
+			{
+				const FLinearColor MslL(0.95f, 0.56f, 0.16f, 0.92f);
+				const FLinearColor MslR(1.0f, 0.82f, 0.34f, 1.0f);
+				PushQuad(
+					FVector2D(Mx, CellY), MslL,
+					FVector2D(Mx + CellW, CellY), MslR,
+					FVector2D(Mx + CellW, CellY + CellH), MslR,
+					FVector2D(Mx, CellY + CellH), MslL
+				);
+			}
+			else if (i == MslAmmo)
+			{
+				const float RegenW = CellW * FMath::Clamp(Pawn->GetMissileRegenProgress(), 0.0f, 1.0f);
+				if (RegenW > 1.0f)
+				{
+					const FLinearColor RegenCol(1.0f, 0.72f, 0.24f, 0.70f);
+					PushQuad(
+						FVector2D(Mx, CellY), RegenCol,
+						FVector2D(Mx + RegenW, CellY), RegenCol,
+						FVector2D(Mx + RegenW, CellY + CellH), RegenCol,
+						FVector2D(Mx, CellY + CellH), RegenCol
+					);
+				}
+			}
+			const FLinearColor RimCol = (i < MslAmmo)
+				? FLinearColor(1.0f, 0.80f, 0.34f, 0.78f)
+				: FLinearColor(0.42f, 0.82f, 1.0f, 0.52f);
+			PushUnderstrokedLine(FVector2D(Mx, CellY + CellH + 1.5f * S), FVector2D(Mx + CellW, CellY + CellH + 1.5f * S), 0.55f * S, RimCol, RimCol);
+		}
+
+		// Flush side avionics + collimator translucent triangles before drawing crisp text
+		FlushBatchTris();
+
+		// Left cluster text (deliberate hierarchy: micro-header, bold primary speed, concise target telemetry)
+		DrawOpticalText(TEXT("PROPULSION"), CyanLabel, LeftX, LeftY + 4.0f * S, 0.74f * S);
+		DrawOpticalText(
+			FString::Printf(TEXT("%d M/S"), FMath::RoundToInt(SpeedMs)),
+			IceWhite, LeftX, LeftY + 18.0f * S, 1.08f * S
+		);
+		const FString ThrState = FString::Printf(
+			TEXT("THR %d%%%s"),
+			ThrPct,
+			Pawn->IsBoosting() ? TEXT("  AB") : (bMatchingSpeed ? TEXT("  MATCH") : TEXT(""))
+		);
+		DrawOpticalText(ThrState, ThrColor, LeftX + 94.0f * S, LeftY + 23.0f * S, 0.84f * S);
+
+		DrawOpticalText(TEXT("TARGET  [T]"), CyanLabel, LeftX, TgtY, 0.74f * S);
+		if (bHasLockedShip)
+		{
+			const float DistM = FVector::Distance(Pawn->GetActorLocation(), LockedDisp.PositionCm) * 0.01f;
+			const float TargetSpdMps = Pawn->GetTargetSpeedMps();
+			const FLinearColor TgtCol = LockedDisp.bIsFriendly ? EmeraldBright : AmberBright;
+			const FString TgtName = Pawn->GetRemoteShipDisplayName(LockedId);
+			DrawOpticalText(TgtName, TgtCol, LeftX, TgtY + 17.0f * S, 0.90f * S);
+			DrawOpticalText(
+				FString::Printf(TEXT("%.0fM"), DistM),
+				IceWhite, LeftX + 136.0f * S, TgtY + 17.0f * S, 0.92f * S
+			);
+			const FString MatchStr = bMatchingSpeed
+				? FString::Printf(TEXT("RV %d M/S  [M] LOCKED"), FMath::RoundToInt(TargetSpdMps))
+				: FString::Printf(TEXT("SPD %d M/S  [M] MATCH"), FMath::RoundToInt(TargetSpdMps));
+			DrawOpticalText(MatchStr, bMatchingSpeed ? EmeraldBright : CyanLabel, LeftX, TgtY + 38.0f * S, 0.78f * S);
+
+			if (!LockedDisp.bIsFriendly && (LockProg > 0.01f || bMslLocked))
+			{
+				const FString LockLabel = bMslLocked
+					? FString::Printf(TEXT("MSL LOCK  %.1fS"), Pawn->GetMissileLockRemainingSeconds())
+					: FString::Printf(TEXT("ACQUIRING  %d%%"), FMath::RoundToInt(LockProg * 100.0f));
+				DrawOpticalText(LockLabel, bMslLocked ? AmberBright : FLinearColor(1.0f, 0.84f, 0.36f, 0.94f), LeftX, TgtY + 59.0f * S, 0.80f * S);
+			}
+			else
+			{
+				DrawOpticalText(TEXT("TRACKING"), CyanDim, LeftX, TgtY + 59.0f * S, 0.76f * S);
+			}
+		}
+		else
+		{
+			DrawOpticalText(TEXT("NO TARGET"), FLinearColor(0.62f, 0.80f, 0.90f, 0.76f), LeftX, TgtY + 19.0f * S, 0.88f * S);
+			DrawOpticalText(TEXT("[T] ACQUIRE   [M] MATCH"), CyanDim, LeftX, TgtY + 40.0f * S, 0.76f * S);
+		}
+
+		// Right cluster text
+		DrawOpticalText(TEXT("SHIP STATUS"), CyanLabel, RightX, RightY + 4.0f * S, 0.74f * S);
+		DrawOpticalText(TEXT("SHLD"), CyanLabel, DefBarX, RightY + 23.0f * S, 0.76f * S);
+		DrawOpticalText(
+			FString::Printf(TEXT("%3d%%"), FMath::RoundToInt(ShieldRatio * 100.0f)),
+			ShieldCol, DefBarX + 46.0f * S, RightY + 21.0f * S, 0.92f * S
+		);
+		DrawOpticalText(TEXT("HULL"), CyanLabel, DefBarX, RightY + 61.0f * S, 0.76f * S);
+		DrawOpticalText(
+			FString::Printf(TEXT("%3d%%"), FMath::RoundToInt(HullRatio * 100.0f)),
+			HullCol, DefBarX + 46.0f * S, RightY + 59.0f * S, 0.92f * S
+		);
+
+		DrawOpticalText(TEXT("ORDNANCE"), CyanLabel, RightX, OrdY, 0.74f * S);
+		DrawOpticalText(
+			FString::Printf(TEXT("MSL %d/%d"), MslAmmo, MaxMsl),
+			MslAmmo > 0 ? AmberBright : FLinearColor(1.0f, 0.36f, 0.28f, 0.94f),
+			RightX + 132.0f * S, OrdY - 1.0f * S, 0.84f * S
+		);
+		const FString OrdStatus = bMslLocked
+			? TEXT("[RMB] FIRE HOMING")
+			: (MslAmmo > 0 ? TEXT("LMB LASER  |  RMB MSL") : TEXT("REARMING TUBES..."));
+		DrawOpticalText(OrdStatus, bMslLocked ? AmberBright : CyanLabel, RightX, CellY + 14.0f * S, 0.76f * S);
+
+		// =====================================================================
+		// SMOOTH TRANSLUCENT COBALT-BLUE 3D HOLOGRAPHIC SPHERE RADAR
+		// =====================================================================
+		FVector2D ProjectorAnchor(Cx, H * 0.91f);
+		ProjectAnchor(FVector(90.0f, 0.0f, -38.5f), ProjectorAnchor);
+
+		FVector2D SphereAnchorScreen(Cx, H * 0.82f);
+		ProjectAnchor(FVector(90.0f, 0.0f, -25.0f), SphereAnchorScreen);
+		FVector2D SphereEdgeScreen(Cx + 96.0f * S, SphereAnchorScreen.Y);
+		ProjectAnchor(FVector(90.0f, 10.2f, -25.0f), SphereEdgeScreen);
+
+		constexpr float TiltRad = 24.0f * (PI / 180.0f);
+		const float CosTilt = FMath::Cos(TiltRad);
+		const float SinTilt = FMath::Sin(TiltRad);
+		constexpr float PerspDist = 4.2f;
+		const float LimbRatio = PerspDist / FMath::Sqrt(PerspDist * PerspDist - 1.0f);
+
+		const float TopClearanceY = Cy + RingRadius + 10.0f * S;
+		const float BottomLabelReserve = 19.0f * S;
+		const float BottomClearanceY = H - BottomLabelReserve;
+		const float AvailBandH = FMath::Max(72.0f * S, BottomClearanceY - TopClearanceY);
+		const float MaxFitR = FMath::Max(34.0f * S, (AvailBandH - 6.0f * S) / (2.0f * LimbRatio));
+		const float ProjectedR = FMath::Abs(SphereEdgeScreen.X - SphereAnchorScreen.X);
+		const float SphereR = FMath::Clamp(ProjectedR, 44.0f * S, FMath::Min(MaxFitR, 108.0f * S));
+		const float LimbR = SphereR * LimbRatio;
+
+		const float SphereCx = FMath::Clamp(SphereAnchorScreen.X, LimbR + 18.0f * S, W - LimbR - 18.0f * S);
+		const float MinSphereCy = TopClearanceY + LimbR + 2.0f * S;
+		const float MaxSphereCy = BottomClearanceY - LimbR;
+		const float IdealSphereCy = FMath::Min(SphereAnchorScreen.Y, ProjectorAnchor.Y - LimbR * 0.80f);
+		const float SphereCy = (MinSphereCy <= MaxSphereCy)
+			? FMath::Clamp(IdealSphereCy, MinSphereCy, MaxSphereCy)
+			: MaxSphereCy;
+
+		// Project 3D unit-sphere coordinates (Nx=+Right, Ny=+Forward, Nz=+Up) with tilted view + perspective
+		auto ProjectSpherePt = [&](float Nx, float Ny, float Nz, FVector2D& OutPt, float& OutDepthY)
+		{
+			const float Vy = Ny * CosTilt - Nz * SinTilt;
+			const float Vz = Ny * SinTilt + Nz * CosTilt;
+			const float Persp = PerspDist / FMath::Max(1.0f, PerspDist + Vy);
+			OutPt.X = SphereCx + Nx * SphereR * Persp;
+			OutPt.Y = SphereCy - Vz * SphereR * Persp;
+			OutDepthY = Vy;
+		};
+
+		// Precompute static sphere polar shading mesh & dashed equator segments once (zero per-frame trig/heap churn)
+		struct FHoloSphereCache
+		{
+			enum
+			{
+				Segs = 64,
+				Rings = 8, // 0..6 interior+limb (r <= 1.0), 7 outer luminous halo (r = 1.11)
+				EqDashes = 44
+			};
+
+			float CosA[Segs];
+			float SinA[Segs];
+			float RingR[Rings];
+			FLinearColor RingCol[Rings][Segs];
+			FLinearColor CenterCol;
+
+			FVector EqDashA[EqDashes];
+			FVector EqDashB[EqDashes];
+		};
+
+		static const FHoloSphereCache HoloCache = []()
+		{
+			FHoloSphereCache Cache;
+			const float Radii[FHoloSphereCache::Rings] = { 0.22f, 0.44f, 0.64f, 0.80f, 0.91f, 0.975f, 1.00f, 1.11f };
+			for (int32 r = 0; r < FHoloSphereCache::Rings; ++r)
+			{
+				Cache.RingR[r] = Radii[r];
+			}
+
+			// Key light from upper-left front, giving rich dimensional glass shading
+			const FVector KeyDir = FVector(-0.38f, 0.54f, 0.75f).GetSafeNormal();
+			const FVector HalfDir = (KeyDir + FVector(0.0f, 0.0f, 1.0f)).GetSafeNormal();
+
+			auto EvalSphereVertexColor = [&](float U, float V, float Rad) -> FLinearColor
+			{
+				if (Rad > 1.0001f)
+				{
+					// Soft outer luminous bloom falloff to zero alpha (no hard outline)
+					return FLinearColor(0.18f, 0.62f, 1.0f, 0.0f);
+				}
+				const float R2 = FMath::Min(Rad * Rad, 1.0f);
+				const float Nz = FMath::Sqrt(FMath::Max(0.0f, 1.0f - R2));
+				const FVector N(U, V, Nz);
+
+				// Fresnel rim glow (stronger near spherical limb, transparent in interior)
+				const float Fresnel = FMath::Pow(1.0f - Nz, 2.05f);
+				// Directional diffuse + soft glossy glass highlight
+				const float NdotL = FMath::Max(0.0f, FVector::DotProduct(N, KeyDir));
+				const float Spec = FMath::Pow(FMath::Max(0.0f, FVector::DotProduct(N, HalfDir)), 7.0f);
+				// Soft lower projector uplight entering from bottom emitter well (V < 0)
+				const float LowerLight = FMath::Pow(FMath::Max(0.0f, -V), 1.45f) * (0.35f + 0.65f * (1.0f - Nz * 0.55f));
+
+				// Deep translucent cobalt-blue base transitioning to luminous ice-cobalt at rim & uplight
+				const float Cr = 0.04f + 0.13f * Fresnel + 0.18f * Spec + 0.11f * LowerLight;
+				const float Cg = 0.20f + 0.42f * Fresnel + 0.26f * Spec + 0.34f * LowerLight + 0.06f * NdotL;
+				const float Cb = 0.64f + 0.36f * Fresnel + 0.22f * Spec + 0.32f * LowerLight + 0.10f * NdotL;
+				const float Alpha = FMath::Clamp(
+					0.19f + 0.38f * Fresnel + 0.11f * Spec + 0.22f * LowerLight,
+					0.16f, 0.68f
+				);
+				return FLinearColor(FMath::Min(Cr, 1.0f), FMath::Min(Cg, 1.0f), FMath::Min(Cb, 1.0f), Alpha);
+			};
+
+			Cache.CenterCol = EvalSphereVertexColor(0.0f, 0.0f, 0.0f);
+			for (int32 s = 0; s < FHoloSphereCache::Segs; ++s)
+			{
+				const float Ang = (static_cast<float>(s) / static_cast<float>(FHoloSphereCache::Segs)) * 2.0f * PI;
+				const float C = FMath::Cos(Ang);
+				const float Sn = FMath::Sin(Ang);
+				Cache.CosA[s] = C;
+				Cache.SinA[s] = Sn;
+				for (int32 r = 0; r < FHoloSphereCache::Rings; ++r)
+				{
+					const float Rad = Cache.RingR[r];
+					// Screen-up V is +Sn (screen Y = Cy - V*R)
+					Cache.RingCol[r][s] = EvalSphereVertexColor(C * Rad, Sn * Rad, Rad);
+				}
+			}
+
+			// Precompute 44 warm amber equatorial dashes (each dash spans ~58% of its pitch)
+			for (int32 d = 0; d < FHoloSphereCache::EqDashes; ++d)
+			{
+				const float Step = (2.0f * PI) / static_cast<float>(FHoloSphereCache::EqDashes);
+				const float Phi0 = static_cast<float>(d) * Step;
+				const float Phi1 = Phi0 + Step * 0.56f;
+				Cache.EqDashA[d] = FVector(FMath::Sin(Phi0), FMath::Cos(Phi0), 0.0f);
+				Cache.EqDashB[d] = FVector(FMath::Sin(Phi1), FMath::Cos(Phi1), 0.0f);
+			}
+			return Cache;
+		}();
+
+		// 1. Soft lower projector light plume rising from emitter well into the lower sphere (no hard rays)
+		{
+			const float EmitterY = FMath::Clamp(ProjectorAnchor.Y, SphereCy + LimbR * 0.72f, H - 2.0f);
+			const float BaseHalfW = LimbR * 0.54f;
+			const float TopHalfW = LimbR * 0.86f;
+			const float TopY = SphereCy + LimbR * 0.18f;
+			const FLinearColor PlumeCenterBot(0.24f, 0.76f, 1.0f, 0.34f);
+			const FLinearColor PlumeCenterTop(0.14f, 0.56f, 1.0f, 0.0f);
+			const FLinearColor PlumeEdge(0.10f, 0.46f, 0.96f, 0.0f);
+
+			const FVector2D BotC(SphereCx, EmitterY);
+			const FVector2D BotL(SphereCx - BaseHalfW, EmitterY);
+			const FVector2D BotR(SphereCx + BaseHalfW, EmitterY);
+			const FVector2D TopC(SphereCx, TopY);
+			const FVector2D TopL(SphereCx - TopHalfW, TopY);
+			const FVector2D TopR(SphereCx + TopHalfW, TopY);
+			PushQuad(BotL, PlumeEdge, BotC, PlumeCenterBot, TopC, PlumeCenterTop, TopL, PlumeEdge);
+			PushQuad(BotC, PlumeCenterBot, BotR, PlumeEdge, TopR, PlumeEdge, TopC, PlumeCenterTop);
+		}
+
+		// 2. Smooth translucent cobalt-blue floating glass sphere (non-overlapping polar triangle strips)
+		{
+			const FVector2D CenterPt(SphereCx, SphereCy);
+			// Inner fan (center -> ring 0)
+			const float R0 = LimbR * HoloCache.RingR[0];
+			for (int32 s = 0; s < FHoloSphereCache::Segs; ++s)
+			{
+				const int32 sn = (s + 1) % FHoloSphereCache::Segs;
+				const FVector2D P0(SphereCx + HoloCache.CosA[s] * R0, SphereCy - HoloCache.SinA[s] * R0);
+				const FVector2D P1(SphereCx + HoloCache.CosA[sn] * R0, SphereCy - HoloCache.SinA[sn] * R0);
+				PushTri(CenterPt, HoloCache.CenterCol, P0, HoloCache.RingCol[0][s], P1, HoloCache.RingCol[0][sn]);
+			}
+			// Concentric non-overlapping rings (0..6 interior/limb, 6..7 soft outer glow skirt)
+			for (int32 r = 0; r < FHoloSphereCache::Rings - 1; ++r)
+			{
+				const float Ra = LimbR * HoloCache.RingR[r];
+				const float Rb = LimbR * HoloCache.RingR[r + 1];
+				for (int32 s = 0; s < FHoloSphereCache::Segs; ++s)
+				{
+					const int32 sn = (s + 1) % FHoloSphereCache::Segs;
+					const FVector2D A0(SphereCx + HoloCache.CosA[s] * Ra, SphereCy - HoloCache.SinA[s] * Ra);
+					const FVector2D A1(SphereCx + HoloCache.CosA[sn] * Ra, SphereCy - HoloCache.SinA[sn] * Ra);
+					const FVector2D B1(SphereCx + HoloCache.CosA[sn] * Rb, SphereCy - HoloCache.SinA[sn] * Rb);
+					const FVector2D B0(SphereCx + HoloCache.CosA[s] * Rb, SphereCy - HoloCache.SinA[s] * Rb);
+					PushQuad(
+						A0, HoloCache.RingCol[r][s],
+						A1, HoloCache.RingCol[r][sn],
+						B1, HoloCache.RingCol[r + 1][sn],
+						B0, HoloCache.RingCol[r + 1][s]
+					);
+				}
+			}
+		}
+
+		// 3. Warm amber dashed equator helper (Pass 0 = receding far half, Pass 1 = near half)
+		auto PushAmberEquatorPass = [&](int32 Pass)
+		{
+			for (int32 d = 0; d < FHoloSphereCache::EqDashes; ++d)
+			{
+				FVector2D Pa, Pb;
+				float Da = 0.0f, Db = 0.0f;
+				ProjectSpherePt(HoloCache.EqDashA[d].X, HoloCache.EqDashA[d].Y, 0.0f, Pa, Da);
+				ProjectSpherePt(HoloCache.EqDashB[d].X, HoloCache.EqDashB[d].Y, 0.0f, Pb, Db);
+				const float MidD = 0.5f * (Da + Db);
+				const bool bIsNear = (MidD <= 0.0f);
+				if ((Pass == 0 && bIsNear) || (Pass == 1 && !bIsNear))
+				{
+					continue;
+				}
+				const float T = FMath::Clamp(0.5f - MidD * 0.5f, 0.0f, 1.0f);
+				const FLinearColor DashCol(
+					FMath::Lerp(0.72f, 1.0f, T),
+					FMath::Lerp(0.36f, 0.64f, T),
+					FMath::Lerp(0.12f, 0.22f, T),
+					FMath::Lerp(0.30f, 0.94f, T)
+				);
+				const float HalfW = FMath::Lerp(0.85f, 1.35f, T) * S;
+				if (bIsNear)
+				{
+					const FLinearColor GlowCol(1.0f, 0.56f, 0.16f, 0.22f * T);
+					PushLineQuad(Pa, Pb, HalfW * 2.1f, GlowCol, GlowCol);
+				}
+				PushLineQuad(Pa, Pb, HalfW, DashCol, DashCol);
+			}
+		};
+
+		// Back-half warm amber dashed equator behind interior contacts
+		PushAmberEquatorPass(0);
+
+		// 4. Compact original own-ship Viper glyph at projected sphere origin (0, 0, 0)
+		{
+			FVector2D OriginPt;
+			float DummyD = 0.0f;
+			ProjectSpherePt(0.0f, 0.0f, 0.0f, OriginPt, DummyD);
+			const float Sc = 1.0f * S;
+			const FLinearColor HaloCol(0.32f, 0.88f, 1.0f, 0.26f);
+			PushDiamondFilled(OriginPt, 9.5f * Sc, HaloCol, FLinearColor(0.20f, 0.72f, 1.0f, 0.0f));
+
+			const FLinearColor OwnHull(0.78f, 0.96f, 1.0f, 0.96f);
+			const FLinearColor OwnWing(0.42f, 0.86f, 1.0f, 0.88f);
+			const FVector2D Nose(OriginPt.X, OriginPt.Y - 6.8f * Sc);
+			const FVector2D WingL(OriginPt.X - 6.2f * Sc, OriginPt.Y + 4.0f * Sc);
+			const FVector2D WingR(OriginPt.X + 6.2f * Sc, OriginPt.Y + 4.0f * Sc);
+			const FVector2D Tail(OriginPt.X, OriginPt.Y + 2.2f * Sc);
+			PushTri(Nose, OwnHull, WingL, OwnWing, Tail, OwnHull);
+			PushTri(Nose, OwnHull, Tail, OwnHull, WingR, OwnWing);
+			PushDiamondFilled(FVector2D(OriginPt.X, OriginPt.Y + 3.2f * Sc), 2.1f * Sc, AmberBright, FLinearColor(1.0f, 0.52f, 0.14f, 0.0f));
+		}
+
+		// 5. Collect all real 3D contacts (stations, gates, beacons, remote ships) in ship-relative XYZ clamped at 600 m
+		struct FSphereContact
+		{
+			FVector2D BlipPt;
+			FVector2D FootPt;
+			float DepthY = 0.0f;
+			FLinearColor Color;
+			float SizePx = 4.0f;
+			bool bLocked = false;
+		};
+
+		static TArray<FSphereContact> Contacts;
+		Contacts.Reset();
+		const FVector LocalPos = Pawn->GetActorLocation();
+		const FQuat InvShipQuat = Pawn->GetShipQuat().Inverse();
+
+		auto AddSphereContact = [&](const FVector& WorldPos, const FLinearColor& Col, float SizePx, bool bLocked)
+		{
+			const FVector Rel = InvShipQuat.RotateVector(WorldPos - LocalPos);
+			float Nx = Rel.Y / GravidarRangeCm; // +Right
+			float Ny = Rel.X / GravidarRangeCm; // +Forward
+			float Nz = Rel.Z / GravidarRangeCm; // +Up
+			const float Len = FMath::Sqrt(Nx * Nx + Ny * Ny + Nz * Nz);
+			if (Len > 1.0f)
+			{
+				Nx /= Len;
+				Ny /= Len;
+				Nz /= Len;
+			}
+			FSphereContact& C = Contacts.AddDefaulted_GetRef();
+			ProjectSpherePt(Nx, Ny, Nz, C.BlipPt, C.DepthY);
+			float FootDepth = 0.0f;
+			ProjectSpherePt(Nx, Ny, 0.0f, C.FootPt, FootDepth);
+			C.Color = Col;
+			C.SizePx = SizePx;
+			C.bLocked = bLocked;
+		};
+
+		const ASpaceArenaGameMode* GameMode = GetWorld() ? Cast<ASpaceArenaGameMode>(GetWorld()->GetAuthGameMode()) : nullptr;
+		if (GameMode)
+		{
+			for (const FVector& GateLoc : GameMode->GetGateLocationsCm())
+			{
+				AddSphereContact(GateLoc, FLinearColor(0.32f, 0.90f, 1.0f, 0.90f), 4.2f * S, false);
+			}
+			for (const FVector& BeaconLoc : GameMode->GetBeaconLocationsCm())
+			{
+				AddSphereContact(BeaconLoc, FLinearColor(0.96f, 0.76f, 0.24f, 0.90f), 3.8f * S, false);
+			}
+		}
+
+		// Vanguard & Syndicate stations
+		AddSphereContact(USpaceArenaVisualAssets::ServerPosToUe(FVector(-320.0f, 20.0f, 0.0f)), FLinearColor(0.34f, 0.76f, 1.0f, 0.94f), 5.2f * S, false);
+		AddSphereContact(USpaceArenaVisualAssets::ServerPosToUe(FVector(320.0f, -20.0f, 0.0f)), FLinearColor(1.0f, 0.48f, 0.22f, 0.94f), 5.2f * S, false);
+
+		for (const FPopgunEntity& Entity : Client->GetEntities())
+		{
+			if (Entity.bIsOwn)
+			{
+				continue;
+			}
+			FDisplayedRemoteShip Disp;
+			if (!Pawn->TryGetDisplayedRemoteShip(Entity.Id, Disp) || !Disp.bAlive)
+			{
+				continue;
+			}
+			const bool bLocked = (!Disp.bIsFriendly && Entity.Id == LockedId);
+			const FLinearColor Col = bLocked
+				? FLinearColor(1.0f, 0.84f, 0.22f, 1.0f)
+				: (Disp.bIsFriendly ? FLinearColor(0.26f, 0.96f, 0.56f, 0.96f) : FLinearColor(1.0f, 0.30f, 0.24f, 0.98f));
+			AddSphereContact(Disp.PositionCm, Col, (bLocked ? 5.8f : 4.6f) * S, bLocked);
+		}
+
+		// Sort far-to-near so nearer 3D contacts cleanly overdraw receding ones
+		Contacts.Sort([](const FSphereContact& A, const FSphereContact& B)
+		{
+			return A.DepthY > B.DepthY;
+		});
+
+		for (const FSphereContact& C : Contacts)
+		{
+			const float Depth01 = FMath::Clamp(0.5f - C.DepthY * 0.5f, 0.0f, 1.0f);
+			const float Alpha = C.bLocked ? FMath::Lerp(0.84f, 1.0f, Depth01) : FMath::Lerp(0.52f, 0.98f, Depth01);
+			const FLinearColor CoreCol(C.Color.R, C.Color.G, C.Color.B, Alpha);
+			const FLinearColor HaloCol(C.Color.R, C.Color.G, C.Color.B, Alpha * 0.38f);
+			const FLinearColor ZeroCol(C.Color.R, C.Color.G, C.Color.B, 0.0f);
+			const FLinearColor StalkCol(C.Color.R, C.Color.G, C.Color.B, Alpha * 0.52f);
+
+			// Elevation stalk from equatorial foot to 3D contact position
+			if (FVector2D::DistSquared(C.FootPt, C.BlipPt) > 2.25f)
+			{
+				PushLineQuad(C.FootPt, C.BlipPt, 0.65f * S, StalkCol, CoreCol);
+				PushDiamondFilled(C.FootPt, 2.0f * S, StalkCol, ZeroCol);
+			}
+
+			// Luminous contact halo + crisp core diamond glyph
+			const float R = C.SizePx * FMath::Lerp(0.82f, 1.15f, Depth01);
+			PushDiamondFilled(C.BlipPt, R * 1.95f, HaloCol, ZeroCol);
+			PushDiamondFilled(C.BlipPt, R * 0.88f, IceWhite, CoreCol);
+
+			// Selected target: crisp luminous amber outer diamond bracket
+			if (C.bLocked)
+			{
+				const float DR = R + 4.2f * S;
+				const FLinearColor SelCol(1.0f, 0.88f, 0.28f, 0.98f);
+				const FVector2D Top(C.BlipPt.X, C.BlipPt.Y - DR);
+				const FVector2D Right(C.BlipPt.X + DR, C.BlipPt.Y);
+				const FVector2D Bot(C.BlipPt.X, C.BlipPt.Y + DR);
+				const FVector2D Left(C.BlipPt.X - DR, C.BlipPt.Y);
+				const float Thick = 0.85f * S;
+				PushLineQuad(Top, Right, Thick, SelCol, SelCol);
+				PushLineQuad(Right, Bot, Thick, SelCol, SelCol);
+				PushLineQuad(Bot, Left, Thick, SelCol, SelCol);
+				PushLineQuad(Left, Top, Thick, SelCol, SelCol);
+			}
+		}
+
+		// 6. Front-half warm amber dashed equator wrapping over the near hemisphere
+		PushAmberEquatorPass(1);
+
+		// Flush entire translucent 3D holographic sphere + equator + contacts in one batched draw
+		FlushBatchTris();
+
+		// Minimal range caption anchored cleanly below the sphere
+		const float CaptionY = FMath::Min(SphereCy + LimbR + 4.0f * S, H - 14.0f * S);
+		DrawOpticalText(TEXT("GRAVIDAR 600M"), CyanLabel, SphereCx - 42.0f * S, CaptionY, 0.74f * S);
+		return;
+	}
+
 	const FVector2D Sway = Pawn->GetCockpitSwayPx() * S;
 
 	const FLinearColor StrutDark(0.05f, 0.08f, 0.14f, 0.94f);
@@ -881,13 +2071,21 @@ void ASpaceArenaHud::DrawTopBar(
 )
 {
 	const bool bInvertY = Pawn->IsMouseYInverted();
+	const bool bOptical3D = Pawn->IsUsing3DCockpit();
 	const float BarW = (bInvertY ? 780.0f : 680.0f) * S;
 	const float BarH = 30.0f * S;
 	const float BarX = (Canvas->SizeX - BarW) * 0.5f;
 	const float BarY = 14.0f * S;
 
-	DrawRect(FLinearColor(0.03f, 0.05f, 0.11f, 0.80f), BarX, BarY, BarW, BarH);
-	DrawLine(BarX, BarY + BarH, BarX + BarW, BarY + BarH, FLinearColor(0.18f, 0.86f, 0.98f, 0.65f), 1.5f * S);
+	if (!bOptical3D)
+	{
+		DrawRect(FLinearColor(0.03f, 0.05f, 0.11f, 0.80f), BarX, BarY, BarW, BarH);
+		DrawLine(BarX, BarY + BarH, BarX + BarW, BarY + BarH, FLinearColor(0.18f, 0.86f, 0.98f, 0.65f), FMath::Max(1.0f, 1.5f * S));
+	}
+	else
+	{
+		DrawLine(BarX + 24.0f * S, BarY + BarH - 2.0f * S, BarX + BarW - 24.0f * S, BarY + BarH - 2.0f * S, FLinearColor(0.26f, 0.92f, 1.0f, 0.42f), FMath::Max(1.0f, 1.2f * S));
+	}
 
 	const FLinearColor DotColor = Client->IsConnected()
 		? FLinearColor(0.25f, 0.95f, 0.65f)
@@ -904,6 +2102,10 @@ void ASpaceArenaHud::DrawTopBar(
 		Pawn->IsCockpitView() ? TEXT("COCKPIT") : TEXT("CHASE"),
 		bInvertY ? TEXT("  |  [I] INV-Y") : TEXT("")
 	);
+	if (bOptical3D)
+	{
+		DrawText(Info, FLinearColor(0.0f, 0.0f, 0.0f, 0.85f), BarX + 29.0f * S, BarY + 8.0f * S, Font, 0.98f * S);
+	}
 	DrawText(Info, FLinearColor(0.88f, 0.96f, 1.0f), BarX + 28.0f * S, BarY + 7.0f * S, Font, 0.98f * S);
 }
 
@@ -918,12 +2120,13 @@ void ASpaceArenaHud::DrawGravidar(
 {
 	const float Rx = 115.0f * S;
 	const float Ry = 56.0f * S;
-	const FLinearColor RingCol(0.18f, 0.86f, 1.0f, 0.45f);
+	const float ElevSpan = 36.0f * S;
+	const FLinearColor RingCol(0.18f, 0.88f, 1.0f, 0.45f);
 	const FLinearColor DimRing(0.18f, 0.86f, 1.0f, 0.22f);
 
 	// Elliptical tilted disc rings (250m & 500m) + axes + forward FOV V-lines
-	DrawEllipseOutline(CenterX, CenterY, Rx, Ry, 36, RingCol, 1.6f * S);
-	DrawEllipseOutline(CenterX, CenterY, Rx * 0.55f, Ry * 0.55f, 24, DimRing, 1.1f * S);
+	DrawEllipseOutline(CenterX, CenterY, Rx, Ry, 40, RingCol, 1.5f * S);
+	DrawEllipseOutline(CenterX, CenterY, Rx * 0.62f, Ry * 0.62f, 28, DimRing, 1.1f * S);
 	DrawLine(CenterX - Rx, CenterY, CenterX + Rx, CenterY, DimRing, 1.0f * S);
 	DrawLine(CenterX, CenterY - Ry, CenterX, CenterY + Ry, DimRing, 1.0f * S);
 	DrawLine(CenterX, CenterY, CenterX - Rx * 0.45f, CenterY - Ry * 0.90f, FLinearColor(0.24f, 0.95f, 1.0f, 0.42f), 1.3f * S);
@@ -945,7 +2148,7 @@ void ASpaceArenaHud::DrawGravidar(
 		}
 		const float BaseX = CenterX + Planar.X * Rx;
 		const float BaseY = CenterY + Planar.Y * Ry;
-		const float ElevPx = FMath::Clamp(RelLocal.Z / (GravidarRangeCm * 0.55f), -1.0f, 1.0f) * (36.0f * S);
+		const float ElevPx = FMath::Clamp(RelLocal.Z / (GravidarRangeCm * 0.55f), -1.0f, 1.0f) * ElevSpan;
 		const float BlipY = BaseY - ElevPx;
 
 		// Vertical elevation stalk connecting disc plane to blip
@@ -993,7 +2196,7 @@ void ASpaceArenaHud::DrawGravidar(
 		PlotBlip(Disp.PositionCm, Col, 5.0f * S, Entity.Id == LockedId);
 	}
 
-	DrawText(TEXT("GRAVIDAR 600M"), FLinearColor(0.45f, 0.86f, 0.98f, 0.80f), CenterX - 44.0f * S, CenterY + Ry + 4.0f * S, Font, 0.78f * S);
+	DrawText(TEXT("GRAVIDAR 600M"), FLinearColor(0.45f, 0.86f, 0.98f, 0.86f), CenterX - 44.0f * S, CenterY + Ry + 4.0f * S, Font, 0.78f * S);
 }
 
 void ASpaceArenaHud::DrawStatusBanners(
@@ -1111,3 +2314,131 @@ void ASpaceArenaHud::DrawTelemetry(
 		LabelColor, X, Y, Font, Ts
 	);
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FSpaceArenaHudSegmentRectClippingTest,
+	"SpaceArena.Hud.SegmentRectClipping",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter
+)
+
+bool FSpaceArenaHudSegmentRectClippingTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	const FHudRect Panel{ 100.0f, 200.0f, 300.0f, 380.0f };
+
+	// Both endpoints outside, diagonal crossing straight through the panel (boost streak case)
+	TestTrue(TEXT("Diagonal crossing with both endpoints outside intersects"),
+		SegmentIntersectsRect(FVector2D(20.0f, 150.0f), FVector2D(380.0f, 430.0f), Panel));
+	TestTrue(TEXT("Horizontal crossing with both endpoints outside intersects"),
+		SegmentIntersectsRect(FVector2D(10.0f, 290.0f), FVector2D(500.0f, 290.0f), Panel));
+	TestTrue(TEXT("Vertical crossing with both endpoints outside intersects"),
+		SegmentIntersectsRect(FVector2D(200.0f, 50.0f), FVector2D(200.0f, 500.0f), Panel));
+
+	// Endpoints inside / partial overlap
+	TestTrue(TEXT("Segment wholly inside rect intersects"),
+		SegmentIntersectsRect(FVector2D(120.0f, 220.0f), FVector2D(260.0f, 340.0f), Panel));
+	TestTrue(TEXT("Segment starting inside and exiting intersects"),
+		SegmentIntersectsRect(FVector2D(200.0f, 290.0f), FVector2D(450.0f, 290.0f), Panel));
+	TestTrue(TEXT("Grazing segment on panel edge intersects"),
+		SegmentIntersectsRect(FVector2D(100.0f, 150.0f), FVector2D(100.0f, 420.0f), Panel));
+	TestTrue(TEXT("Zero-length point inside panel intersects"),
+		SegmentIntersectsRect(FVector2D(150.0f, 250.0f), FVector2D(150.0f, 250.0f), Panel));
+
+	// Non-intersecting cases (miss corner, parallel outside, zero-length outside)
+	TestFalse(TEXT("Diagonal missing top-left corner does not intersect"),
+		SegmentIntersectsRect(FVector2D(20.0f, 220.0f), FVector2D(120.0f, 120.0f), Panel));
+	TestFalse(TEXT("Segment wholly above panel does not intersect"),
+		SegmentIntersectsRect(FVector2D(50.0f, 190.0f), FVector2D(350.0f, 190.0f), Panel));
+	TestFalse(TEXT("Zero-length point outside panel does not intersect"),
+		SegmentIntersectsRect(FVector2D(99.0f, 250.0f), FVector2D(99.0f, 250.0f), Panel));
+
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FSpaceArenaHudViperPanelBoundsTest,
+	"SpaceArena.Hud.ViperOpticalPanelBoundsAndAvoidance",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter
+)
+
+bool FSpaceArenaHudViperPanelBoundsTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+
+	// Verify 1080p, 720p, and 16:10 (1440x900) shared optical panel bounds stay on-screen and clear of center ring
+	const FVector2D Viewports[] = {
+		FVector2D(1920.0f, 1080.0f),
+		FVector2D(1280.0f, 720.0f),
+		FVector2D(1440.0f, 900.0f)
+	};
+	for (const FVector2D& Vp : Viewports)
+	{
+		const float S = FMath::Clamp(Vp.Y / 1080.0f, 0.75f, 2.4f);
+		const FViperOpticalLayout Layout = ComputeViperOpticalLayoutFromAnchors(
+			Vp.X, Vp.Y, S,
+			FVector2D(Vp.X * 0.18f, Vp.Y * 0.28f),
+			FVector2D(Vp.X * 0.82f, Vp.Y * 0.28f)
+		);
+		TestTrue(TEXT("Layout valid"), Layout.bValid);
+		TestTrue(TEXT("Left panel inside viewport"), Layout.LeftPanel.MinX >= 0.0f && Layout.LeftPanel.MaxY <= Vp.Y);
+		TestTrue(TEXT("Right panel inside viewport"), Layout.RightPanel.MaxX <= Vp.X && Layout.RightPanel.MaxY <= Vp.Y);
+		TestFalse(TEXT("Left and right panels do not overlap"), Layout.LeftPanel.Intersects(Layout.RightPanel));
+		const float Cx = Vp.X * 0.5f;
+		const float RingR = FMath::Clamp(Vp.Y * 0.185f, 96.0f, 220.0f);
+		TestTrue(TEXT("Left cluster stays left of steering ring"), Layout.LeftX + Layout.ClusterW < Cx - RingR);
+		TestTrue(TEXT("Right cluster stays right of steering ring"), Layout.RightX > Cx + RingR);
+	}
+
+	// Extreme projected anchors still clamp cleanly without colliding with center ring
+	{
+		const float W = 1920.0f;
+		const float H = 1080.0f;
+		const float S = 1.0f;
+		const FViperOpticalLayout Clamped = ComputeViperOpticalLayoutFromAnchors(
+			W, H, S,
+			FVector2D(900.0f, -200.0f),
+			FVector2D(1020.0f, 900.0f)
+		);
+		TestTrue(TEXT("Clamped layout valid"), Clamped.bValid);
+		TestFalse(TEXT("Clamped panels do not overlap"), Clamped.LeftPanel.Intersects(Clamped.RightPanel));
+		TestTrue(TEXT("Clamped left Y >= 62"), Clamped.LeftY >= 62.0f);
+		TestTrue(TEXT("Clamped right Y <= 0.34*H"), Clamped.RightY <= H * 0.34f + 0.01f);
+	}
+
+	// Label avoidance: colliding preferred position offsets cleanly outside the panel
+	{
+		const float W = 1920.0f;
+		const float H = 1080.0f;
+		const FViperOpticalLayout Layout = ComputeViperOpticalLayoutFromAnchors(
+			W, H, 1.0f,
+			FVector2D(W * 0.18f, H * 0.28f),
+			FVector2D(W * 0.82f, H * 0.28f)
+		);
+		const FHudRect AnchorJustAbove{ Layout.RightPanel.MinX + 20.0f, Layout.RightPanel.MinY - 40.0f, Layout.RightPanel.MinX + 60.0f, Layout.RightPanel.MinY - 2.0f };
+		bool bVisible = false;
+		const FVector2D Resolved = ResolveLabelAvoidance(
+			FVector2D(Layout.RightPanel.MinX + 20.0f, Layout.RightPanel.MinY + 6.0f),
+			60.0f, 16.0f,
+			AnchorJustAbove, Layout, W, H, 10.0f, bVisible
+		);
+		TestTrue(TEXT("Offset label remains visible when clear slot exists"), bVisible);
+		const FHudRect ResolvedRect{ Resolved.X, Resolved.Y, Resolved.X + 60.0f, Resolved.Y + 16.0f };
+		TestFalse(TEXT("Offset label does not overlap either panel"), RectOverlapsViperPanels(ResolvedRect, Layout));
+
+		// Label anchored deep inside the panel with no clear nearby candidate is suppressed
+		const FHudRect DeepInside{ Layout.RightPanel.MinX + 60.0f, Layout.RightPanel.MinY + 60.0f, Layout.RightPanel.MaxX - 60.0f, Layout.RightPanel.MaxY - 60.0f };
+		bool bDeepVisible = true;
+		ResolveLabelAvoidance(
+			FVector2D(DeepInside.MinX, DeepInside.MinY),
+			80.0f, 20.0f,
+			DeepInside, Layout, W, H, 10.0f, bDeepVisible
+		);
+		TestFalse(TEXT("Label trapped deep inside panel is suppressed"), bDeepVisible);
+	}
+
+	return true;
+}
+
+#endif // WITH_DEV_AUTOMATION_TESTS
