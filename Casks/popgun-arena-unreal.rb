@@ -1,10 +1,10 @@
 cask "popgun-arena-unreal" do
-  version "0.23.1"
-  sha256 "e4d1930426225e0f22f2032ef11db755bfda122d98516798613e80f8363bb2ad"
+  version "0.23.2"
+  sha256 "fa1c3fcc01edcdeff7c7db49837d5890e825deceaecd48ad794e8ab2170a74de"
 
   url "https://github.com/Open-Makers/popgun-unreal-sdk/releases/download/v#{version}/popgun-arena-unreal-v#{version}-macos.zip"
   name "PopGun Arena Unreal"
-  desc "PopGun Arena Unreal — Space Arena 3D multiplayer demo"
+  desc "Standalone Unreal Engine 5 Space Arena multiplayer game powered by PopGun"
   homepage "https://github.com/Open-Makers/popgun-unreal-sdk"
 
   depends_on :macos
@@ -17,7 +17,12 @@ cask "popgun-arena-unreal" do
         must_succeed: false
   end
 
-  zap trash: "~/Library/Application Support/Epic/SpaceArena"
+  zap trash: [
+    "~/Library/Application Support/Epic/SpaceArena",
+    "~/Library/Logs/SpaceArena",
+    "~/Library/Preferences/gg.maxc.popgun.arena.unreal.plist",
+    "~/Library/Saved Application State/gg.maxc.popgun.arena.unreal.savedState",
+  ]
 
   caveats <<~EOS
     PopGun Arena Unreal is currently ad-hoc signed. If macOS Gatekeeper blocks launch:
