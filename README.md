@@ -2,14 +2,21 @@
 
 Official **Unreal Engine 5.3–5.9** plugin (`PopgunSDK`), Rust FFI core (`crates/sdk-ffi` — `renet` UDP networking, wire protocol, deterministic simulation/prediction, local AI bots, C ABI `v2`), and pure-C++ **SpaceArena** demo project.
 
+## Start Here: Build Your First Multiplayer Game in 10 Minutes
+
+Follow the illustrated tutorial: [`unreal/Plugins/PopgunSDK/Docs/getting-started.md`](unreal/Plugins/PopgunSDK/Docs/getting-started.md).
+
+Connect to the hosted server shown in your PopGun Server Panel (`<YOUR_SERVER_HOST>:<PORT>`). The SDK does not run or bundle a game server.
+
 ## Quick Install (Prebuilt Release)
 
-1. Download `popgun-unreal-sdk-v0.24.1.zip` and `SHA256SUMS.txt` from [Releases](https://github.com/Open-Makers/popgun-unreal-sdk/releases/latest) and verify checksums below.
-2. Extract `PopgunSDK/` into `<YourProject>/Plugins/PopgunSDK`. On macOS, clear Gatekeeper quarantine if needed:
+1. Download `popgun-unreal-sdk-<version>.zip` and `SHA256SUMS.txt` from [Releases](https://github.com/Open-Makers/popgun-unreal-sdk/releases/latest) and verify checksums below.
+2. The release contains the plugin source and the prebuilt native network library, but **no compiled Unreal editor modules** (`Binaries/`). Compile it once with Unreal's `RunUAT BuildPlugin` using the same UE version as your project, as described in [Step 0 of the tutorial](unreal/Plugins/PopgunSDK/Docs/getting-started.md#step-0--get-your-server-address-and-install-the-plugin). Extracting the zip straight into a project fails to load the plugin.
+3. Copy the built folder to `<YourProject>/Plugins/PopgunSDK`. On macOS, clear Gatekeeper quarantine if needed:
    ```bash
    xattr -dr com.apple.quarantine Plugins/PopgunSDK
    ```
-3. Enable `PopgunSDK` in your `.uproject` or add `"PopgunSDK"` to `PublicDependencyModuleNames`.
+4. Enable `PopgunSDK` in your `.uproject` or add `"PopgunSDK"` to `PublicDependencyModuleNames`.
 
 ### Homebrew Tap (Standalone Space Arena on macOS)
 ```bash
@@ -40,7 +47,7 @@ c++ -std=c++20 -Wall -Wextra -Werror -Iunreal/Plugins/PopgunSDK/Source/ThirdPart
 
 ## Running `unreal/SpaceArena`
 
-Open `unreal/SpaceArena/SpaceArena.uproject` in UE 5.3–5.9. Supports `--server 127.0.0.1:7777`, `popgun-unreal://127.0.0.1:7777`, and `--bots 4`.
+Open `unreal/SpaceArena/SpaceArena.uproject` in UE 5.3–5.9. Supports `--server <YOUR_SERVER_HOST>:<PORT>`, `popgun-unreal://<YOUR_SERVER_HOST>:<PORT>`, and `--bots 4`.
 
 ## Verification
 
