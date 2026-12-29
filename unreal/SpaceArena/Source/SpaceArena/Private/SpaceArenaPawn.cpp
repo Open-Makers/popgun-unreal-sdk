@@ -38,6 +38,7 @@ namespace
 	const TCHAR* ConfigSection = TEXT("SpaceArena");
 
 	constexpr float OutOfBoundsRadiusCm = 300000.0f; // 3000 m
+	constexpr float CarriersOutOfBoundsRadiusCm = 600000.0f; // 6000 m (carriers/v4)
 
 	constexpr float FullDeflectionUeDeltaUnits = 14.0f;
 	constexpr double VirtualStickDeadzone = 0.05;
@@ -1523,20 +1524,6 @@ void ASpaceArenaPawn::CycleTarget(bool bNearestUnderReticle, bool bPlayAudio, Sp
 	int64 BestReticleId = -1;
 	float BestScore = -FLT_MAX;
 
-	if (!bNearestUnderReticle && Filter != SpaceArenaAssault::ETargetFilter::ShipsOnly && IsCarriersAssault() && IsEnemyStage1Alive())
-	{
-		for (const TPair<int64, FRemoteShipState>& Entry : RemoteShips)
-		{
-			const FRemoteShipState& Core = Entry.Value;
-			if (Core.EntityKind == SpaceArenaAssault::Core && Core.bClientAlive && !Core.bIsFriendly && Core.Actor.IsValid()
-				&& FVector::DotProduct(Fwd, SafeUnitDir(Core.Actor->GetActorLocation() - LocalPos)) > 0.985f)
-			{
-				ShowMissileDenied(TEXT("[2] CORE LOCKED — DESTROY [1] FIRST"));
-				break;
-			}
-		}
-	}
-
 	for (const TPair<int64, FRemoteShipState>& Entry : RemoteShips)
 	{
 		const FRemoteShipState& State = Entry.Value;
@@ -1600,6 +1587,7 @@ void ASpaceArenaPawn::CycleTarget(bool bNearestUnderReticle, bool bPlayAudio, Sp
 	{
 		ResetMissileLock(NextTargetId);
 	}
+	bManualTargetPinned = !bNearestUnderReticle && NextTargetId >= 0;
 	if (bPlayAudio && Audio)
 	{
 		Audio->PlayLockBeep(World, 0.35f);
@@ -1675,7 +1663,7 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 	{
 		RespawnTimer = FMath::Max(0.0f, RespawnTimer - SafeDt);
 	}
-	else
+	else if (!IsCarriersAssault())
 	{
 		if (PlayerShieldRegenTimer > 0.0f)
 		{
@@ -1882,6 +1870,7 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 
 		if (PC->WasInputKeyJustPressed(EKeys::Y))
 		{
+			bManualTargetPinned = false;
 			CycleTarget(true, true, SpaceArenaAssault::ETargetFilter::All);
 		}
 
@@ -2164,16 +2153,9 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 
 			if (GameMode && GameMode->IsCarriersLayout())
 			{
-				// Carriers aim is a full 3D direction; on the torpedo tick it points at the locked target.
+				// Carriers aim is a full 3D direction; TryFireHomingMissile latches the ordnance target across the 20 Hz send window.
 				const FVector Origin = GetActorLocation();
-				// The SDK holds the torpedo latch until the next 20 Hz send, so keep aiming at the target across frames
-				const FRemoteShipState* Locked = (bMissileQueuedThisTick && LockedTargetId >= 0) ? RemoteShips.Find(LockedTargetId) : nullptr;
-				if (Locked && Locked->Actor.IsValid() && SpaceArenaAssault::IsSubsystem(Locked->EntityKind))
-				{
-					LatchedTorpedoAimWorld = Locked->Actor->GetActorLocation();
-					LatchedTorpedoAimTimerSec = SpaceArenaAssault::TorpedoAimLatchSec;
-				}
-				else
+				if (!bMissileQueuedThisTick)
 				{
 					LatchedTorpedoAimTimerSec = FMath::Max(0.0f, LatchedTorpedoAimTimerSec - DeltaSeconds);
 				}
@@ -2265,7 +2247,8 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 	}
 
 	// Out-of-bounds check
-	bOutOfBounds = bHasLocalPosition && (GetActorLocation().Size() > OutOfBoundsRadiusCm);
+	const float ActiveOutOfBoundsRadiusCm = IsCarriersMode(World) ? CarriersOutOfBoundsRadiusCm : OutOfBoundsRadiusCm;
+	bOutOfBounds = bHasLocalPosition && (GetActorLocation().Size() > ActiveOutOfBoundsRadiusCm);
 
 	// Continuous engine audio
 	if (Audio && World)
@@ -2604,7 +2587,7 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 		State.EntityKind = Entity.Character;
 		State.Team = Entity.Team;
 		State.MaxHp = SpaceArenaAssault::MaxHp(Entity.Character);
-		State.MaxShield = bCarriers ? 50.0f : 100.0f;
+		State.MaxShield = (Entity.Character <= SpaceArenaAssault::Bomber) ? 100.0f : 0.0f;
 		State.ShipId = static_cast<uint8>(FMath::Abs(Entity.Id) % 4);
 		if (bFriendly && LockedTargetId == Entity.Id)
 		{
@@ -2744,7 +2727,74 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 		}
 		else
 		{
-			// Friendly ships (and every ship on carriers) mirror server state
+			// Friendly ships (and every ship on carriers) mirror server state.
+			// Server-confirmed hitmarkers and kill credit on Carriers: attribute enemy HP/shield drops to the local player.
+			if (bCarriers && !State.bIsFriendly && State.bHasSnap)
+			{
+				const float SrvShieldDrop = FMath::Max(0.0f, State.LastSrvShield - Entity.Shield);
+				const float SrvHpDrop = FMath::Max(0.0f, State.LastSrvHp - Entity.Hp);
+				if (SrvShieldDrop > 0.25f || SrvHpDrop > 0.25f)
+				{
+					const bool bRecentLaser = (NowSec - LastPlayerLaserFireWorldTimeSec) <= 0.40;
+					const bool bRecentOrdnance = (NowSec - LastPlayerOrdnanceFireWorldTimeSec) <= 12.0;
+					const bool bRecentBoltHitThis = (LastPlayerBoltHitTargetId == Entity.Id)
+						&& ((NowSec - LastPlayerBoltHitWorldTimeSec) <= 0.45);
+					const bool bOrdnanceTargetThis = bRecentOrdnance && (LastPlayerOrdnanceTargetId == Entity.Id);
+					bool bNearAimRay = false;
+					if (bRecentLaser && bHasLocalPosition)
+					{
+						const FVector LocalPos = GetActorLocation();
+						const FVector TargetPos = State.Actor.IsValid() ? State.Actor->GetActorLocation() : Entity.PositionCm;
+						if (!LocalPos.ContainsNaN() && !TargetPos.ContainsNaN())
+						{
+							const FVector ToTarget = TargetPos - LocalPos;
+							const float DistCm = ToTarget.Size();
+							if (DistCm <= 82000.0f && DistCm > 1.0f)
+							{
+								const FVector AimDir = GetGimbalAimDirWorld();
+								const FVector DirToTarget = ToTarget / DistCm;
+								const float CosAngle = FVector::DotProduct(AimDir, DirToTarget);
+								const float RadiusMargin = SpaceArenaAssault::HitRadiusCm(Entity.Character) + 800.0f;
+								const float PerpDist = FVector::CrossProduct(ToTarget, AimDir).Size();
+								bNearAimRay = (CosAngle > 0.96f) || (CosAngle > 0.0f && PerpDist <= RadiusMargin);
+							}
+						}
+					}
+					const bool bLockedAndRecentFire = (LockedTargetId == Entity.Id) && (bRecentLaser || bRecentOrdnance);
+					if (bRecentBoltHitThis || bOrdnanceTargetThis || bNearAimRay || bLockedAndRecentFire)
+					{
+						const bool bShieldHit = (Entity.Character <= SpaceArenaAssault::Bomber)
+							&& ((SrvShieldDrop > 0.25f && SrvHpDrop <= 0.25f) || Entity.Shield > 0.5f);
+						const SpaceArenaAssault::EHitFeedback Feedback = SpaceArenaAssault::ClassifyHit(Entity.Character, bShieldHit);
+						const TCHAR* Label = TEXT("HULL HIT");
+						switch (Entity.Character)
+						{
+						case SpaceArenaAssault::ShieldGen: Label = TEXT("SHIELD GEN HIT"); break;
+						case SpaceArenaAssault::Turret:    Label = TEXT("TURRET HIT"); break;
+						case SpaceArenaAssault::Core:      Label = TEXT("CORE HIT"); break;
+						case SpaceArenaAssault::Torpedo:   Label = TEXT("TORPEDO HIT"); break;
+						default:                           Label = bShieldHit ? TEXT("SHIELD HIT") : TEXT("HULL HIT"); break;
+						}
+						RegisterHitFeedback(Feedback, Label);
+						if (Entity.Character <= SpaceArenaAssault::Bomber)
+						{
+							State.bHitByPlayer = true;
+						}
+						if (Audio)
+						{
+							if (SpaceArenaAssault::IsSubsystem(Entity.Character))
+							{
+								Audio->PlayCapitalShipHit(World, true, false);
+							}
+							else
+							{
+								Audio->PlayEnemyShipHit(World, bShieldHit, Entity.Character == SpaceArenaAssault::Bomber);
+							}
+						}
+					}
+				}
+			}
+
 			if (State.bClientAlive && !Entity.bAlive)
 			{
 				const FVector DeathPos = State.Actor.IsValid() ? State.Actor->GetActorLocation() : Entity.PositionCm;
@@ -2790,7 +2840,7 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 			{
 				SpaceArenaAssault::UpdateObjectiveVisual(
 					State.Objective, Entity.Character, State.MaxHp > 0.0f ? State.ClientHp / State.MaxHp : 1.0f,
-					State.bClientAlive, Assault.Stage1Alive[FMath::Clamp(Entity.Team, 0, 2)] == 0, static_cast<float>(NowSec)
+					State.bClientAlive, static_cast<float>(NowSec)
 				);
 				if (State.bClientAlive && State.ClientHp < State.MaxHp * 0.66f && NowSec >= State.NextDamageSparkTime)
 				{
@@ -3228,8 +3278,8 @@ bool FSpaceArenaCarrierHullPredictionTest::RunTest(const FString& Parameters)
 		return false;
 	}
 
-	// v3 Aurora hangar: carrier origin UE (-950, 0, -450) m, interior y -158..-42, inboard wall y -42..-36, open exit at +X.
-	auto Hangar = [](double X, double Y, double Z) { return FVector(-950.0 + X, Y, -450.0 + Z) * 100.0; };
+	// v4 Aurora hangar: carrier origin UE (-1985, -80, -915) m, interior y -158..-42, inboard wall y -42..-36, open exit at +X.
+	auto Hangar = [](double X, double Y, double Z) { return FVector(-1985.0 + X, -80.0 + Y, -915.0 + Z) * 100.0; };
 	const FVector Inside = Hangar(0.0, -100.0, 100.0);
 	constexpr float Dt = 1.0f / 60.0f;
 

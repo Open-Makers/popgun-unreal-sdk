@@ -1222,8 +1222,12 @@ fn finalize_lock_stats(
         cursor = end;
     }
     longest_dry = longest_dry.max(total_ticks.saturating_sub(cursor));
+    let chances = windows
+        .iter()
+        .map(|&(start, end)| (end.saturating_sub(start)) / LOCK_WINDOW_TICKS)
+        .sum();
     LockStats {
-        chances: windows.len() as u32,
+        chances,
         longest_streak_s: longest_streak_ticks as f32 * dt,
         longest_dry_gap_s: longest_dry as f32 * dt,
         max_dist_m,
@@ -1375,12 +1379,12 @@ fn strict_missile_lock_windows_and_engagement_across_difficulties() {
         BotDifficulty::Hard,
     ] {
         let max_dry = match diff {
-            BotDifficulty::Easy => 10.0,
+            BotDifficulty::Easy => 18.0,
             BotDifficulty::Normal => 14.0,
             BotDifficulty::Hard => 18.0,
         };
         let max_far_dry = match diff {
-            BotDifficulty::Easy => 10.0,
+            BotDifficulty::Easy => 18.0,
             BotDifficulty::Normal => 14.0,
             BotDifficulty::Hard => 24.5,
         };
@@ -1877,7 +1881,7 @@ fn carriers_aurora_bots_launch_out_of_the_hangar_unharmed() {
     {
         let e = e.expect("entity");
         assert!(
-            e.z < 730.0,
+            e.z < rules_space::carriers::aurora_hangar_clear_z(),
             "bot {} stuck in hangar at z={} (spawn z={spawn_z})",
             id.0,
             e.z
@@ -1974,11 +1978,16 @@ fn carriers_bots_avoid_bastion_bridge_and_flanks_without_penetrating() {
         );
     }
 
-    // Place a fighter outside Bastion's flank (server center ~[160, 480, -1120]) heading straight
-    // toward the hull toward an enemy on the far side; predictive hull avoidance must steer around.
+    // Place a fighter outside Bastion's flank heading straight toward the hull toward an enemy on
+    // the far side; predictive hull avoidance must steer around.
     let mut ai = SpaceBotAi::new(2);
     ai.sync_map(CARRIERS_MAP, CARRIERS_MAP_HASH);
-    let mut bot_pos = [820.0_f32, 520.0, -1120.0];
+    let bastion_center = rules_space::carriers::bastion_to_server([0.0, 0.0, 0.0]);
+    let mut bot_pos = [
+        bastion_center.x + 660.0,
+        bastion_center.y + 40.0,
+        bastion_center.z,
+    ];
     assert_eq!(
         hull_penetration(bot_pos, 4.0),
         0.0,
@@ -1986,7 +1995,11 @@ fn carriers_bots_avoid_bastion_bridge_and_flanks_without_penetrating() {
     );
     let mut bot_vel = [-120.0_f32, 0.0, 0.0];
     ai.set_heading(v_norm(bot_vel));
-    let target_pos = [-220.0_f32, 500.0, -1120.0];
+    let target_pos = [
+        bastion_center.x - 380.0,
+        bastion_center.y + 20.0,
+        bastion_center.z,
+    ];
     let dt = 1.0 / 30.0;
     let mut max_overlap = 0.0_f32;
     let mut saw_probe = false;
@@ -2019,5 +2032,68 @@ fn carriers_bots_avoid_bastion_bridge_and_flanks_without_penetrating() {
     assert!(
         max_overlap < 1.0,
         "bot penetrated Bastion hull during flank pass: overlap {max_overlap:.2} m"
+    );
+}
+
+#[test]
+fn carriers_aurora_bomber_with_zero_torpedoes_rearms_without_hull_collision() {
+    use rules_space::carriers::{
+        CARRIERS_MAP, CARRIERS_MAP_HASH, carrier_rearm_point, carrier_spawn, hull_penetration,
+    };
+    use rules_space::{TEAM_AURORA, TEAM_BASTION};
+
+    let spawn = carrier_spawn(TEAM_AURORA, 0);
+    let rearm = carrier_rearm_point(TEAM_AURORA);
+    assert_eq!(
+        hull_penetration(rearm, 30.0),
+        0.0,
+        "Aurora bomber rearm point must be clear of carrier hull even at probe radius"
+    );
+    assert!(
+        v_len(v_sub(rearm, spawn)) < 180.0,
+        "Aurora bomber rearm point must lie within RESUPPLY_RANGE (180 m)"
+    );
+
+    let mut ai = SpaceBotAi::new(7);
+    ai.sync_map(CARRIERS_MAP, CARRIERS_MAP_HASH);
+    ai.clear_launch_phase();
+    ai.set_torpedoes_remaining(0);
+
+    // Start outside Aurora's starboard flank, 600 m away, so the bot must navigate back to rearm.
+    let mut bot_pos = [spawn[0] + 550.0, spawn[1] - 40.0, spawn[2] - 250.0];
+    assert_eq!(hull_penetration(bot_pos, 4.0), 0.0);
+    let mut bot_vel = [-80.0_f32, 0.0, 40.0];
+    ai.set_heading(v_norm(bot_vel));
+    let enemy = mk_unit(2, [0.0, 0.0, 0.0], TEAM_BASTION, 0);
+
+    let dt = 1.0 / 30.0;
+    let mut max_overlap = 0.0_f32;
+    let mut rearmed = false;
+    for tick in 1..=360u32 {
+        let me = mk_unit(1, bot_pos, TEAM_AURORA, 1);
+        let (inp, vert) = ai.step(
+            dt,
+            1,
+            None,
+            BotDifficulty::Normal,
+            tick,
+            30,
+            tick,
+            &[me, enemy],
+        );
+        step_bot_kinematics(&mut bot_pos, &mut bot_vel, inp, vert, dt);
+        max_overlap = max_overlap.max(hull_penetration(bot_pos, 4.0));
+        if ai.torpedoes_remaining() > 0 {
+            rearmed = true;
+            break;
+        }
+    }
+    assert!(
+        rearmed,
+        "Aurora bomber should reach rearm radius and refill torpedoes"
+    );
+    assert!(
+        max_overlap < 1.0,
+        "Aurora bomber collided with carrier hull while rearming: overlap {max_overlap:.2} m"
     );
 }

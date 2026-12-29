@@ -23,9 +23,9 @@ DEFINE_LOG_CATEGORY_STATIC(LogSpaceArenaCarriers, Log, All);
 namespace SpaceArenaCarriers
 {
 	const TCHAR* const MapName = TEXT("carriers");
-	// FNV-1a 64 of "popgun-space/carriers/v3"; older servers send the name with hash 0 and stay on the legacy layout
+	// FNV-1a 64 of "popgun-space/carriers/v4"; older servers send the name with hash 0 and stay on the legacy layout
 	constexpr float HangarFillIntensity = 5.8f;
-	constexpr uint64 MapHash = 0xcbdf10d948f4d0cbULL;
+	constexpr uint64 MapHash = 0xcbdf15d948f4d94aULL;
 
 	FVector BlenderToLocalCm(double X, double Y, double Z)
 	{
@@ -34,13 +34,13 @@ namespace SpaceArenaCarriers
 
 	FTransform AuroraTransform()
 	{
-		return FTransform(FRotator::ZeroRotator, FVector(-95000.0, 0.0, -45000.0));
+		return FTransform(FRotator::ZeroRotator, FVector(-198500.0, -8000.0, -91500.0));
 	}
 
 	// Yaw -72 degrees turns local +X toward world -Y, so the local -Y flank (hangar side) faces Aurora
 	FTransform BastionTransform()
 	{
-		return FTransform(FRotator(0.0, -72.0, 0.0), FVector(112000.0, 16000.0, 48000.0));
+		return FTransform(FRotator(0.0, -72.0, 0.0), FVector(215500.0, 24000.0, 94500.0));
 	}
 
 	// Mirrors the server's hangar grid (hull-local metres, 4 x 8 x 8 slots); every slot faces out along +X
@@ -291,7 +291,7 @@ namespace SpaceArenaCarriers
 		Light.Period = 5.6;
 		Light.GroupStagger = 0.22;
 		Light.BarrelStagger = 0.07;
-		Light.SpeedCmPerSec = 55000.0f;
+		Light.SpeedCmPerSec = 110000.0f;
 		Light.Color = AuroraColor;
 
 		FCarrierBattery BowFlank = Light;
@@ -317,7 +317,7 @@ namespace SpaceArenaCarriers
 		Heavy.BarrelStagger = 0.0;
 		Heavy.RoundGap = 1.1;
 		Heavy.Rounds = 2;
-		Heavy.SpeedCmPerSec = 40000.0f;
+		Heavy.SpeedCmPerSec = 110000.0f;
 		Heavy.TracerLengthCm = 4500.0f;
 		Heavy.TracerWidthCm = 420.0f;
 		Heavy.MuzzleFlashCm = 2200.0f;
@@ -338,11 +338,11 @@ namespace SpaceArenaCarriers
 		{
 			FCarrierBattery B;
 			B.bBastion = false;
-			B.SpeedCmPerSec = 175000.0f;
-			B.TracerLengthCm = 1100.0f;
-			B.TracerWidthCm = 22.0f;
-			B.MuzzleFlashCm = 260.0f;
-			B.ImpactScale = 0.30f;
+			B.SpeedCmPerSec = 120000.0f;
+			B.TracerLengthCm = 2600.0f;
+			B.TracerWidthCm = 95.0f;
+			B.MuzzleFlashCm = 900.0f;
+			B.ImpactScale = 0.45f;
 			B.Color = FLinearColor(0.35f, 0.85f, 1.0f);
 			return B;
 		}();
@@ -350,11 +350,11 @@ namespace SpaceArenaCarriers
 		{
 			FCarrierBattery B;
 			B.bBastion = true;
-			B.SpeedCmPerSec = 175000.0f;
-			B.TracerLengthCm = 1100.0f;
-			B.TracerWidthCm = 22.0f;
-			B.MuzzleFlashCm = 260.0f;
-			B.ImpactScale = 0.30f;
+			B.SpeedCmPerSec = 120000.0f;
+			B.TracerLengthCm = 2600.0f;
+			B.TracerWidthCm = 95.0f;
+			B.MuzzleFlashCm = 900.0f;
+			B.ImpactScale = 0.45f;
 			B.Color = FLinearColor(1.0f, 0.38f, 0.14f);
 			return B;
 		}();
@@ -468,7 +468,7 @@ namespace SpaceArenaCarriers
 	}
 
 	constexpr int32 TracerPoolSize = 40;
-	constexpr int32 FlakTracerPoolSize = 16;
+	constexpr int32 FlakTracerPoolSize = 32;
 	constexpr int32 FlashPoolSize = 40;
 	constexpr int32 RingPoolSize = 24;
 	constexpr int32 SparkPoolSize = 64;
@@ -624,6 +624,115 @@ namespace SpaceArenaCarriers
 			Light->SetSourceRadius(1500.0f);
 			Light->SetRelativeLocation(FVector(X, -112.0, 126.0) * 100.0);
 			Light->SetupAttachment(Aurora->GetRootComponent());
+			Light->RegisterComponent();
+		}
+	}
+
+	// Bright plasma engine apertures and emissive nozzle cores on capital ship sterns (no flame cones)
+	void AddCarrierPlasmaEngines(AActor* Carrier, bool bBastion)
+	{
+		if (!Carrier || !Carrier->GetRootComponent())
+		{
+			return;
+		}
+
+		const FLinearColor CoreColor = bBastion
+			? FLinearColor(1.0f, 0.78f, 0.45f)
+			: FLinearColor(0.68f, 0.94f, 1.0f);
+		const FLinearColor HaloColor = bBastion
+			? FLinearColor(1.0f, 0.42f, 0.10f)
+			: FLinearColor(0.14f, 0.52f, 1.0f);
+
+		if (UStaticMeshComponent* Hull = Carrier->FindComponentByClass<UStaticMeshComponent>())
+		{
+			if (UStaticMesh* Mesh = Hull->GetStaticMesh())
+			{
+				const TArray<FStaticMaterial>& Mats = Mesh->GetStaticMaterials();
+				int32 EngineSlot = INDEX_NONE;
+				for (int32 i = 0; i < Mats.Num(); ++i)
+				{
+					if (Mats[i].MaterialSlotName.ToString().Contains(TEXT("emit_eng"), ESearchCase::IgnoreCase))
+					{
+						EngineSlot = i;
+						break;
+					}
+				}
+				if (EngineSlot == INDEX_NONE && Mats.Num() > 3)
+				{
+					EngineSlot = 3;
+				}
+				if (EngineSlot != INDEX_NONE)
+				{
+					if (UMaterialInstanceDynamic* CoreMat = USpaceArenaVisualAssets::CreateUnlitEmissiveMaterial(Carrier, CoreColor, 22.0f))
+					{
+						Hull->SetMaterial(EngineSlot, CoreMat);
+					}
+				}
+			}
+		}
+
+		const USpaceArenaVisualAssets* Assets = GetDefault<USpaceArenaVisualAssets>();
+		struct FNozzleSpec
+		{
+			FVector LocalM;
+			FVector PlaneScale;
+		};
+		TArray<FNozzleSpec> Nozzles;
+		if (bBastion)
+		{
+			Nozzles.Add({ FVector(-1454.0, 70.0, 22.0), FVector(185.0f, 98.0f, 1.0f) });
+			Nozzles.Add({ FVector(-1454.0, -70.0, 22.0), FVector(185.0f, 98.0f, 1.0f) });
+		}
+		else
+		{
+			for (const double Y : { -170.0, -60.0, 60.0, 170.0 })
+			{
+				Nozzles.Add({ FVector(-1366.0, Y, 0.0), FVector(96.0f, 96.0f, 1.0f) });
+			}
+		}
+
+		if (Assets && Assets->PlaneMesh)
+		{
+			for (const FNozzleSpec& Nozzle : Nozzles)
+			{
+				UMaterialInstanceDynamic* GlowMat = USpaceArenaVisualAssets::CreateViperPlasmaGlowMaterial(
+					Carrier, CoreColor, HaloColor, 8.5f
+				);
+				if (!GlowMat)
+				{
+					continue;
+				}
+				UStaticMeshComponent* Aperture = NewObject<UStaticMeshComponent>(Carrier);
+				Aperture->SetMobility(EComponentMobility::Movable);
+				Aperture->bDisallowNanite = true;
+				Aperture->SetStaticMesh(Assets->PlaneMesh);
+				Aperture->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+				Aperture->SetCastShadow(false);
+				Aperture->SetRelativeLocation(Nozzle.LocalM * 100.0);
+				Aperture->SetRelativeRotation(FRotator(90.0f, 0.0f, 0.0f));
+				Aperture->SetRelativeScale3D(Nozzle.PlaneScale);
+				Aperture->SetMaterial(0, GlowMat);
+				Aperture->SetupAttachment(Carrier->GetRootComponent());
+				Aperture->RegisterComponent();
+			}
+		}
+
+		const double LightX = bBastion ? -1480.0 : -1395.0;
+		const double LightZ = bBastion ? 22.0 : 0.0;
+		const double LightYs[2] = { bBastion ? -70.0 : -115.0, bBastion ? 70.0 : 115.0 };
+		for (const double Y : LightYs)
+		{
+			UPointLightComponent* Light = NewObject<UPointLightComponent>(Carrier);
+			Light->SetMobility(EComponentMobility::Movable);
+			Light->SetLightColor(CoreColor);
+			Light->SetIntensity(18.0f);
+			Light->SetAttenuationRadius(24000.0f);
+			Light->SetCastShadows(false);
+			Light->bUseInverseSquaredFalloff = false;
+			Light->LightFalloffExponent = 2.0f;
+			Light->SetSourceRadius(4500.0f);
+			Light->SetRelativeLocation(FVector(LightX, Y, LightZ) * 100.0);
+			Light->SetupAttachment(Carrier->GetRootComponent());
 			Light->RegisterComponent();
 		}
 	}
@@ -1217,7 +1326,9 @@ void ASpaceArenaGameMode::SpawnCarrierShips()
 	CarrierBattle = MakeShared<FCarrierBattleState>();
 	CarrierBattle->AuroraActor = SpaceArenaCarriers::SpawnCarrierActor(World, SpaceArenaCarriers::AuroraTransform(), TEXT("aurora"));
 	SpaceArenaCarriers::AddHangarFillLights(CarrierBattle->AuroraActor.Get());
+	SpaceArenaCarriers::AddCarrierPlasmaEngines(CarrierBattle->AuroraActor.Get(), false);
 	CarrierBattle->BastionActor = SpaceArenaCarriers::SpawnCarrierActor(World, SpaceArenaCarriers::BastionTransform(), TEXT("bastion"));
+	SpaceArenaCarriers::AddCarrierPlasmaEngines(CarrierBattle->BastionActor.Get(), true);
 }
 
 void ASpaceArenaGameMode::CreateCarrierEffectPools()
@@ -1403,7 +1514,7 @@ void ASpaceArenaGameMode::UpdateCarrierSalvos(float DeltaSeconds)
 				for (const FPopgunEntity* Turret : Turrets)
 				{
 					const FVector UpDir = TurretDeckUpDir(Turret->Team);
-					const FVector MuzzleCm = Turret->PositionCm + UpDir * 150.0;
+					const FVector MuzzleCm = Turret->PositionCm + UpDir * 400.0;
 					const FVector LosStartCm = Turret->PositionCm + UpDir * 200.0;
 					const bool bBastionTurret = (Turret->Team == 2);
 					const FCarrierBattery& FlakSpec = FlakBatterySpec(bBastionTurret);
@@ -1520,9 +1631,9 @@ bool FSpaceArenaCarrierLayoutTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Chains are never station-kind so the legacy filter cannot drop them twice"), Chains.FilterByPredicate([](const FPopgunObstacle& O) { return O.Kind != 0; }).IsEmpty());
 
 	// First Aurora sphere (x=-1200,y=-150,z=-48, r=100) and last Bastion sphere (x=1200, r=125) in world cm
-	TestTrue(TEXT("Aurora first sphere center"), Chains[0].PositionCm.Equals(FVector(-95000.0 - 120000.0, -15000.0, -45000.0 - 4800.0), 0.5));
+	TestTrue(TEXT("Aurora first sphere center"), Chains[0].PositionCm.Equals(FVector(-198500.0 - 120000.0, -8000.0 - 15000.0, -91500.0 - 4800.0), 0.5));
 	TestEqual(TEXT("Aurora grid radius"), Chains[0].RadiusCm, 10700.0f);
-	TestTrue(TEXT("Aurora bow cap center and radius"), Chains[52].PositionCm.Equals(FVector(-95000.0 + 130000.0, 0.0, -49800.0), 0.5) && Chains[52].RadiusCm == 10000.0f);
+	TestTrue(TEXT("Aurora bow cap center and radius"), Chains[52].PositionCm.Equals(FVector(-198500.0 + 130000.0, -8000.0, -91500.0 - 4800.0), 0.5) && Chains[52].RadiusCm == 10000.0f);
 	const FVector BastionFirst = BastionTransform().TransformPosition(FVector(-120000.0, 0.0, 0.0));
 	TestTrue(TEXT("Bastion chain starts at x=-1200"), Chains[53].PositionCm.Equals(BastionFirst, 0.5) && Chains[53].RadiusCm == 12500.0f);
 	const FVector BastionBowCap = BastionTransform().TransformPosition(FVector(127500.0, 0.0, 0.0));
@@ -1535,7 +1646,7 @@ bool FSpaceArenaCarrierLayoutTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("No station or gate pylon (<=10 m) remains"), Composed.FilterByPredicate([](const FPopgunObstacle& O) { return O.RadiusCm <= 1000.0f && O.Kind != 0; }).IsEmpty());
 	TestTrue(TEXT("Legacy list is untouched"), Legacy.Num() > 16);
 
-	TestEqual(TEXT("Map hash is the v3 FNV-1a of popgun-space/carriers/v3"), MapHash, 0xcbdf10d948f4d0cbULL);
+	TestEqual(TEXT("Map hash is the v4 FNV-1a of popgun-space/carriers/v4"), MapHash, 0xcbdf15d948f4d94aULL);
 	TestEqual(TEXT("Map name"), FString(MapName), FString(TEXT("carriers")));
 
 	// Server samples: ids 0, 8, 63, 64 and 255 in hull-local metres

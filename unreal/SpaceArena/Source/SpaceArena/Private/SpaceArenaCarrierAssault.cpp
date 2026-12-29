@@ -155,9 +155,9 @@ namespace SpaceArenaAssault
 	{
 		switch (Kind)
 		{
-		case ShieldGen: return 1200.0f;
-		case Turret: return 700.0f;
-		case Core: return 3500.0f;
+		case ShieldGen: return 600.0f;
+		case Turret: return 350.0f;
+		case Core: return 2800.0f;
 		case Torpedo: return 30.0f;
 		default: return 100.0f;
 		}
@@ -191,28 +191,30 @@ namespace SpaceArenaAssault
 	{
 		if (Team == 1)
 		{
-			if (FVector::Dist(PosCm, FVector(-104000.0, -13500.0, -35000.0)) <= ResupplyRangeCm)
+			const FVector AuroraOrigin(-198500.0, -8000.0, -91500.0);
+			if (FVector::Dist(PosCm, AuroraOrigin + FVector(-9000.0, -13500.0, 10000.0)) <= ResupplyRangeCm)
 			{
 				return true;
 			}
-			return PosCm.X >= -109800.0 && PosCm.X <= -76400.0
-				&& PosCm.Y >= -16600.0 && PosCm.Y <= -3400.0
-				&& PosCm.Z >= -39200.0 && PosCm.Z <= -29800.0;
+			const FVector Local = PosCm - AuroraOrigin;
+			return Local.X >= -14800.0 && Local.X <= 18600.0
+				&& Local.Y >= -16600.0 && Local.Y <= -3400.0
+				&& Local.Z >= 5800.0 && Local.Z <= 15200.0;
 		}
 		if (Team == 2)
 		{
-			const FVector Spawn = FVector(112000.0, 16000.0, 48000.0) + FRotator(0.0, -72.0, 0.0).RotateVector(FVector(14000.0, -17500.0, -1500.0));
+			const FVector Spawn = FVector(215500.0, 24000.0, 94500.0) + FRotator(0.0, -72.0, 0.0).RotateVector(FVector(14000.0, -17500.0, -1500.0));
 			return FVector::Dist(PosCm, Spawn) <= ResupplyRangeCm;
 		}
 		return false;
 	}
 
-	EHitFeedback ClassifyHit(int32 Kind, bool bHasShield, bool bEnemyStage1Alive)
+	EHitFeedback ClassifyHit(int32 Kind, bool bHasShield)
 	{
 		switch (Kind)
 		{
-		case HullSurface: return bEnemyStage1Alive ? EHitFeedback::DeflectedShielded : EHitFeedback::DeflectedArmor;
-		case Core: return bEnemyStage1Alive ? EHitFeedback::DeflectedShielded : EHitFeedback::Subsystem;
+		case HullSurface: return EHitFeedback::DeflectedArmor;
+		case Core:
 		case ShieldGen:
 		case Turret: return EHitFeedback::Subsystem;
 		case Torpedo: return EHitFeedback::Hull;
@@ -285,7 +287,7 @@ namespace SpaceArenaAssault
 		return Actor;
 	}
 
-	void UpdateObjectiveVisual(FObjectiveVisual& Visual, int32 Kind, float HpFraction, bool bAlive, bool bStage1Down, float TimeSec)
+	void UpdateObjectiveVisual(FObjectiveVisual& Visual, int32 Kind, float HpFraction, bool bAlive, float TimeSec)
 	{
 		if (!bAlive)
 		{
@@ -316,14 +318,13 @@ namespace SpaceArenaAssault
 		}
 		if (Kind == Core)
 		{
-			const bool bExposed = bStage1Down;
 			if (UStaticMeshComponent* Shutter = Visual.Shutter.Get())
 			{
-				Shutter->SetVisibility(!bExposed);
+				Shutter->SetVisibility(false);
 			}
 			if (UStaticMeshComponent* Reactor = Visual.Reactor.Get())
 			{
-				Reactor->SetVisibility(bExposed);
+				Reactor->SetVisibility(true);
 			}
 			if (UMaterialInstanceDynamic* Mat = Visual.ReactorMat.Get())
 			{
@@ -427,23 +428,25 @@ bool FSpaceArenaCarrierStageGateFeedbackTest::RunTest(const FString& Parameters)
 	(void)Parameters;
 	using namespace SpaceArenaAssault;
 
-	TestTrue(TEXT("Core gated while Stage 1 stands"), IsCoreGated(Core, true));
-	TestFalse(TEXT("Core open once Stage 1 is down"), IsCoreGated(Core, false));
-	TestFalse(TEXT("Shield generators are never gated"), IsCoreGated(ShieldGen, true));
+	TestTrue(TEXT("ShieldGen max HP is 600"), FMath::IsNearlyEqual(MaxHp(ShieldGen), 600.0f));
+	TestTrue(TEXT("Turret max HP is 350"), FMath::IsNearlyEqual(MaxHp(Turret), 350.0f));
+	TestTrue(TEXT("Core max HP is 2800"), FMath::IsNearlyEqual(MaxHp(Core), 2800.0f));
+	TestTrue(TEXT("Torpedo max HP is 30"), FMath::IsNearlyEqual(MaxHp(Torpedo), 30.0f));
+	TestTrue(TEXT("Fighter max HP is 100"), FMath::IsNearlyEqual(MaxHp(Fighter), 100.0f));
 
-	TestTrue(TEXT("Hull + Stage 1 up deflects shielded"), ClassifyHit(HullSurface, false, true) == EHitFeedback::DeflectedShielded);
-	TestTrue(TEXT("Hull + Stage 1 down deflects armor"), ClassifyHit(HullSurface, false, false) == EHitFeedback::DeflectedArmor);
-	TestTrue(TEXT("Core shielded deflects"), ClassifyHit(Core, false, true) == EHitFeedback::DeflectedShielded);
-	TestTrue(TEXT("Core open is a subsystem hit"), ClassifyHit(Core, false, false) == EHitFeedback::Subsystem);
-	TestTrue(TEXT("Turret is a subsystem hit"), ClassifyHit(Turret, false, true) == EHitFeedback::Subsystem);
-	TestTrue(TEXT("Fighter with shield"), ClassifyHit(Fighter, true, true) == EHitFeedback::Shield);
-	TestTrue(TEXT("Fighter hull"), ClassifyHit(Bomber, false, true) == EHitFeedback::Hull);
-	TestTrue(TEXT("Aurora slot 0 resupplies"), IsInResupplyZone(1, FVector(-104000.0, -13500.0, -35000.0)));
-	TestTrue(TEXT("Aurora hangar resupplies"), IsInResupplyZone(1, FVector(-90000.0, -10000.0, -33000.0)));
-	TestFalse(TEXT("Bastion cannot use the Aurora hangar"), IsInResupplyZone(2, FVector(-90000.0, -10000.0, -33000.0)));
-	TestTrue(TEXT("Bastion slot 0 resupplies"), IsInResupplyZone(2, FVector(99682.7, -2722.6, 46500.0)));
-	TestFalse(TEXT("Old Bastion anchor is out of range"), IsInResupplyZone(2, FVector(103832.8, 76122.7, 36500.0)));
-	TestTrue(TEXT("Torpedo hit is hull feedback"), ClassifyHit(Torpedo, false, true) == EHitFeedback::Hull);
+	TestTrue(TEXT("Hull always deflects armor"), ClassifyHit(HullSurface, false) == EHitFeedback::DeflectedArmor);
+	TestTrue(TEXT("Core is always a subsystem hit"), ClassifyHit(Core, false) == EHitFeedback::Subsystem);
+	TestTrue(TEXT("ShieldGen is a subsystem hit"), ClassifyHit(ShieldGen, false) == EHitFeedback::Subsystem);
+	TestTrue(TEXT("Turret is a subsystem hit"), ClassifyHit(Turret, false) == EHitFeedback::Subsystem);
+	TestTrue(TEXT("Fighter with shield"), ClassifyHit(Fighter, true) == EHitFeedback::Shield);
+	TestTrue(TEXT("Fighter hull"), ClassifyHit(Bomber, false) == EHitFeedback::Hull);
+	TestTrue(TEXT("Aurora slot 0 resupplies"), IsInResupplyZone(1, FVector(-207500.0, -21500.0, -81500.0)));
+	TestTrue(TEXT("Aurora hangar resupplies"), IsInResupplyZone(1, FVector(-193500.0, -18000.0, -79500.0)));
+	TestFalse(TEXT("Bastion cannot use the Aurora hangar"), IsInResupplyZone(2, FVector(-193500.0, -18000.0, -79500.0)));
+	const FVector BastionSlot0 = FVector(215500.0, 24000.0, 94500.0) + FRotator(0.0, -72.0, 0.0).RotateVector(FVector(14000.0, -17500.0, -1500.0));
+	TestTrue(TEXT("Bastion slot 0 resupplies"), IsInResupplyZone(2, BastionSlot0));
+	TestFalse(TEXT("Old Bastion anchor is out of range"), IsInResupplyZone(2, FVector(99682.7, -2722.6, 46500.0)));
+	TestTrue(TEXT("Torpedo hit is hull feedback"), ClassifyHit(Torpedo, false) == EHitFeedback::Hull);
 	return true;
 }
 

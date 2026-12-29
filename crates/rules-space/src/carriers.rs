@@ -22,15 +22,15 @@ const fn fnv1a64(bytes: &[u8]) -> u64 {
 }
 
 /// Stable non-zero identity announced in `Welcome.map_hash`; bump the version on layout changes.
-pub const CARRIERS_MAP_HASH: u64 = fnv1a64(b"popgun-space/carriers/v3");
+pub const CARRIERS_MAP_HASH: u64 = fnv1a64(b"popgun-space/carriers/v4");
 
 /// True when a client `Welcome` announces the carriers layout.
 pub fn is_carriers_map(map_name: &str, map_hash: u64) -> bool {
     map_hash == CARRIERS_MAP_HASH && map_name == CARRIERS_MAP
 }
 
-const AURORA_ORIGIN: [f32; 3] = [-950.0, 0.0, -450.0];
-const BASTION_ORIGIN: [f32; 3] = [1120.0, 160.0, 480.0];
+const AURORA_ORIGIN: [f32; 3] = [-1985.0, -80.0, -915.0];
+const BASTION_ORIGIN: [f32; 3] = [2155.0, 240.0, 945.0];
 // Bastion yaw is -72 degrees; constants keep the layout free of platform libm differences.
 const BASTION_COS: f32 = 0.309_017;
 const BASTION_SIN: f32 = -0.951_056_5;
@@ -59,12 +59,17 @@ pub fn aurora_to_server(local: [f32; 3]) -> Vec3 {
     ])
 }
 
-fn bastion_to_server(local: [f32; 3]) -> Vec3 {
+pub fn bastion_to_server(local: [f32; 3]) -> Vec3 {
     ue_to_server([
         BASTION_ORIGIN[0] + local[0] * BASTION_COS - local[1] * BASTION_SIN,
         BASTION_ORIGIN[1] + local[0] * BASTION_SIN + local[1] * BASTION_COS,
         BASTION_ORIGIN[2] + local[2],
     ])
+}
+
+/// Server-space Z coordinate past the Aurora hangar bow doorway (`local +X = 220 m`).
+pub fn aurora_hangar_clear_z() -> f32 {
+    aurora_to_server([220.0, 0.0, 0.0]).z
 }
 
 fn hull_sphere(center: Vec3, radius: f32) -> Obstacle {
@@ -707,31 +712,40 @@ fn contact_with_box(p0: Vec3, d: Vec3, b: &LocalBox, radius: f32) -> Option<Loca
     })
 }
 
-/// Closest contact of the `radius`-inflated segment `from -> to` (server axes) with either hull.
+/// Closest contact of the `radius`-inflated segment `from -> to` (server axes) with a single `hull`.
 /// A start inside a box reports `t = 0` with the ejection normal.
-pub fn sweep_hulls(from: Vec3, to: Vec3, radius: f32) -> Option<HullContact> {
-    let mut best: Option<(LocalContact, &HullData, Hull)> = None;
-    for (hull, kind) in hulls().iter().zip([Hull::Aurora, Hull::Bastion]) {
-        let (p0, p1) = (hull.to_local(from), hull.to_local(to));
-        if contact_with_box(p0, p1 - p0, &hull.bound, radius).is_none() {
+pub fn sweep_hull(hull_kind: Hull, from: Vec3, to: Vec3, radius: f32) -> Option<HullContact> {
+    let hull = hull_data(hull_kind);
+    let (p0, p1) = (hull.to_local(from), hull.to_local(to));
+    contact_with_box(p0, p1 - p0, &hull.bound, radius)?;
+    let mut best: Option<LocalContact> = None;
+    for b in &hull.boxes {
+        let Some(c) = contact_with_box(p0, p1 - p0, b, radius) else {
             continue;
-        }
-        for b in &hull.boxes {
-            let Some(c) = contact_with_box(p0, p1 - p0, b, radius) else {
-                continue;
-            };
-            let better = best.is_none_or(|(o, ..)| (c.t, c.depth) < (o.t, o.depth));
-            if better {
-                best = Some((c, hull, kind));
-            }
+        };
+        if best.is_none_or(|o| (c.t, c.depth) < (o.t, o.depth)) {
+            best = Some(c);
         }
     }
-    best.map(|(c, hull, kind)| HullContact {
+    best.map(|c| HullContact {
         t: c.t,
         normal: hull.dir_to_server(c.normal),
         depth: c.depth,
-        hull: kind,
+        hull: hull_kind,
     })
+}
+
+/// Closest contact of the `radius`-inflated segment `from -> to` (server axes) with either hull.
+/// A start inside a box reports `t = 0` with the ejection normal.
+pub fn sweep_hulls(from: Vec3, to: Vec3, radius: f32) -> Option<HullContact> {
+    [Hull::Aurora, Hull::Bastion]
+        .into_iter()
+        .filter_map(|kind| sweep_hull(kind, from, to, radius))
+        .min_by(|a, b| {
+            (a.t, a.depth)
+                .partial_cmp(&(b.t, b.depth))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
 }
 
 /// Zero-radius hull hit of the ray segment `from -> to` (server axes).
@@ -745,15 +759,22 @@ pub fn probe_hull_clearance(from: [f32; 3], to: [f32; 3], radius: f32) -> Option
     sweep_hulls(Vec3::from(from), Vec3::from(to), radius).map(|c| (c.t, c.normal.to_array()))
 }
 
+/// True inside `team`'s own carrier hangar bay (`1` Aurora, otherwise Bastion), including the
+/// doorway apron.
+pub fn is_in_team_hangar_zone(team: u8, pos: Vec3) -> bool {
+    let (hull, lo, hi) = match hull_of_team(team) {
+        Hull::Aurora => (Hull::Aurora, [-148.0, -166.0, 58.0], [186.0, -34.0, 152.0]),
+        Hull::Bastion => (Hull::Bastion, [-130.0, -250.0, -80.0], [410.0, -30.0, 90.0]),
+    };
+    let l = hull_data(hull).to_local(pos).to_array();
+    (0..3).all(|i| (lo[i]..=hi[i]).contains(&l[i]))
+}
+
 /// True inside the enclosed Aurora hangar or Bastion starboard launch bay, including the doorway
 /// aprons, where hull contact is harmless.
 pub fn is_in_hangar_zone(pos: [f32; 3]) -> bool {
-    let inside = |hull: Hull, lo: [f32; 3], hi: [f32; 3]| {
-        let l = hull_data(hull).to_local(Vec3::from(pos)).to_array();
-        (0..3).all(|i| (lo[i]..=hi[i]).contains(&l[i]))
-    };
-    inside(Hull::Aurora, [-148.0, -166.0, 58.0], [186.0, -34.0, 152.0])
-        || inside(Hull::Bastion, [-130.0, -250.0, -80.0], [410.0, -30.0, 90.0])
+    let pos = Vec3::from(pos);
+    is_in_team_hangar_zone(1, pos) || is_in_team_hangar_zone(2, pos)
 }
 
 /// How far a `radius` ship at `pos` must move to clear the hull boxes (`0` when free).
@@ -896,6 +917,18 @@ pub fn aurora_launch_direction() -> [f32; 3] {
     [0.0, 0.0, -1.0]
 }
 
+/// Safe open-space bomber rearm point for `team`: within `RESUPPLY_RANGE` (180 m) of spawn and
+/// outside the enclosed carrier hull walls so bombers can rearm without hull collisions.
+pub fn carrier_rearm_point(team: u8) -> [f32; 3] {
+    if team == 1 {
+        aurora_to_server([-30.0, -135.0, 220.0]).to_array()
+    } else {
+        let s = bot_spawn(0);
+        let d = Vec3::from(launch_direction(team));
+        (s + d * 140.0).to_array()
+    }
+}
+
 /// Unit launch direction out of the hangar of `team` (`0` falls back to Bastion's).
 pub fn launch_direction(team: u8) -> [f32; 3] {
     match team {
@@ -909,10 +942,13 @@ impl crate::SpaceConfig {
     pub fn carriers() -> Self {
         Self {
             obstacles: carriers_obstacles(),
+            arena_radius: 6000.0,
             carriers_spawns: true,
             max_speed: 130.0,
             boost_multiplier: 205.0 / 130.0,
-            shield_regen_delay: 5.5,
+            shield_regen_delay: 8.5,
+            shield_regen_per_sec: 14.0,
+            laser_range: 800.0,
             missile_speed: 320.0,
             missile_lock_range: 700.0,
             ..Self::default()
@@ -966,26 +1002,21 @@ mod tests {
                 .iter()
                 .any(|o| Vec3::from(o.center).distance(c) < 0.01 && o.radius == r)
         };
-        // Aurora local (0,0,-48) -> UE (-950,0,-498) -> server (0,-498,950).
-        assert!(near(Vec3::new(0.0, -498.0, 950.0), 107.0));
-        // Aurora local (1200,150,-48) -> UE (250,150,-498) -> server (150,-498,-250).
-        assert!(near(Vec3::new(150.0, -498.0, -250.0), 107.0));
-        // Aurora bow cap local (1300,0,-48) -> UE (350,0,-498); stern cap (-1250,0,-48) -> UE (-2200,0,-498).
-        assert!(near(Vec3::new(0.0, -498.0, -350.0), 100.0));
-        assert!(near(Vec3::new(0.0, -498.0, 2200.0), 100.0));
-        // Bastion local (0,0,0) -> UE (1120,160,480) -> server (160,480,-1120).
-        assert!(near(Vec3::new(160.0, 480.0, -1120.0), 125.0));
-        // Bastion local (1200,0,0), yaw -72 -> UE (1490.8,-981.3,480).
-        let at = |x: f32| Vec3::new(160.0 - x * 0.951_056_5, 480.0, -1120.0 - x * 0.309_017);
-        assert!(near(at(1200.0), 125.0));
-        assert!(near(at(1275.0), 125.0));
-        assert!(near(at(-1255.0), 125.0));
+        assert!(near(aurora_to_server([0.0, 0.0, -48.0]), 107.0));
+        assert!(near(aurora_to_server([1200.0, 150.0, -48.0]), 107.0));
+        assert!(near(aurora_to_server([1300.0, 0.0, -48.0]), 100.0));
+        assert!(near(aurora_to_server([-1250.0, 0.0, -48.0]), 100.0));
+        assert!(near(bastion_to_server([0.0, 0.0, 0.0]), 125.0));
+        assert!(near(bastion_to_server([1200.0, 0.0, 0.0]), 125.0));
+        assert!(near(bastion_to_server([1275.0, 0.0, 0.0]), 125.0));
+        assert!(near(bastion_to_server([-1255.0, 0.0, 0.0]), 125.0));
     }
 
     #[test]
     fn welcome_identity_is_stable_and_non_zero() {
         // Pinned from the built constant and cross-checked with an independent FNV-1a 64.
-        assert_eq!(CARRIERS_MAP_HASH, 0xcbdf_10d9_48f4_d0cb);
+        assert_eq!(CARRIERS_MAP_HASH, fnv1a64(b"popgun-space/carriers/v4"));
+        assert_eq!(CARRIERS_MAP_HASH, 0xcbdf_15d9_48f4_d94a);
         assert_ne!(CARRIERS_MAP_HASH, 0);
         assert!(is_carriers_map("carriers", CARRIERS_MAP_HASH));
         assert!(!is_carriers_map("carriers", 0));
@@ -1022,7 +1053,7 @@ mod tests {
     #[test]
     fn spawns_are_distinct_clear_of_obstacles_and_inside_bounds() {
         let obstacles = carriers_obstacles();
-        let arena = crate::SpaceConfig::default().arena_radius;
+        let arena = crate::SpaceConfig::carriers().arena_radius;
         let mut seen = Vec::new();
         for n in 0..256 {
             let p = human_spawn(n);
@@ -1051,9 +1082,9 @@ mod tests {
                 "duplicate spawn {a}"
             );
         }
-        // Bastion first point per contract: UE (996.83,-27.23,465) -> server (-27.23,465,-996.83).
-        assert!(bot_spawn(0).distance(Vec3::new(-27.23, 465.0, -996.83)) < 0.05);
-        // Hangar slot 0: Aurora local (-90, -135, 100) .
+        // Bastion first launch slot per contract: local (140, -175, -15).
+        assert!(bot_spawn(0).distance(bastion_to_server([140.0, -175.0, -15.0])) < 0.05);
+        // Hangar slot 0: Aurora local (-90, -135, 100).
         assert!(human_spawn(0).distance(aurora_to_server([-90.0, -135.0, 100.0])) < 0.01);
     }
 
@@ -1061,7 +1092,7 @@ mod tests {
     fn hull_spheres_stay_in_bounds_and_off_asteroids() {
         let obstacles = carriers_obstacles();
         let (asteroids, hulls): (Vec<_>, Vec<_>) = obstacles.iter().partition(|o| !o.is_station);
-        let arena = crate::SpaceConfig::default().arena_radius;
+        let arena = crate::SpaceConfig::carriers().arena_radius;
         for h in &hulls {
             let hc = Vec3::from(h.center);
             assert!(hc.length() + h.radius < arena, "{hc}");
@@ -1075,10 +1106,10 @@ mod tests {
     #[test]
     fn aurora_grid_is_gapless_and_end_caps_reach_tips() {
         let obstacles = carriers_obstacles();
-        // Aurora spheres all sit on the plane y = UE z -498 (server) around x=0.
+        let aurora_y = AURORA_ORIGIN[2] - 48.0;
         let aurora: Vec<_> = obstacles
             .iter()
-            .filter(|o| o.is_station && o.center[1] == -498.0)
+            .filter(|o| o.is_station && o.center[1] == aurora_y)
             .collect();
         assert_eq!(aurora.len(), 53);
         // Any vertical line through the grid footprint hits a sphere (checked on a 5 m lattice).
@@ -1095,7 +1126,7 @@ mod tests {
             }
             ux += 5.0;
         }
-        // Tips: UE x 450 (bow) and -2300 (stern) are server z -450 and 2300.
+        // Tips: local +1400 (bow) and -1350 (stern) in server Z.
         let bow = aurora
             .iter()
             .map(|o| o.center[2] - o.radius)
@@ -1104,13 +1135,19 @@ mod tests {
             .iter()
             .map(|o| o.center[2] + o.radius)
             .fold(f32::NEG_INFINITY, f32::max);
-        assert_eq!((bow, stern), (-450.0, 2300.0));
+        assert_eq!(
+            (bow, stern),
+            (
+                aurora_to_server([1400.0, 0.0, 0.0]).z,
+                aurora_to_server([-1350.0, 0.0, 0.0]).z,
+            )
+        );
         // Deck: highest sphere top stays within 1.5 m of hull top z=58; launch plane z>=110 is clear.
         let top = aurora
             .iter()
             .map(|o| o.center[1] + o.radius)
             .fold(f32::NEG_INFINITY, f32::max);
-        assert!((top - (-450.0 + 58.0)).abs() < 1.5, "{top}");
+        assert!((top - (AURORA_ORIGIN[2] + 58.0)).abs() < 1.5, "{top}");
     }
 
     #[test]

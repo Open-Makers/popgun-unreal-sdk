@@ -26,7 +26,6 @@ namespace SpaceArenaAssault
 		Shield,
 		Hull,
 		Subsystem,
-		DeflectedShielded,
 		DeflectedArmor,
 	};
 
@@ -36,7 +35,7 @@ namespace SpaceArenaAssault
 	constexpr float TorpedoCooldownSec = 12.0f;
 	constexpr float TorpedoLockRangeCm = 70000.0f;
 	constexpr float TorpedoLockCos = 0.80f;
-	constexpr float CarriersMissileLockRangeCm = 32000.0f;
+	constexpr float CarriersMissileLockRangeCm = 70000.0f;
 	constexpr float ResupplyRangeCm = 18000.0f;
 	constexpr float TorpedoAimLatchSec = 0.12f;
 
@@ -88,7 +87,6 @@ namespace SpaceArenaAssault
 	};
 
 	inline bool IsSubsystem(int32 Kind) { return Kind >= ShieldGen && Kind <= Core; }
-	inline bool IsStage1Kind(int32 Kind) { return Kind == ShieldGen || Kind == Turret; }
 	inline bool MatchesTargetFilter(int32 Kind, ETargetFilter Filter)
 	{
 		switch (Filter)
@@ -136,12 +134,10 @@ namespace SpaceArenaAssault
 	// Mirrors rules-space carriers::carrier_spawn(team, 0) and (Aurora only) is_in_hangar_zone.
 	SPACEARENA_API bool IsInResupplyZone(int32 Team, const FVector& PosCm);
 	SPACEARENA_API float MaxHp(int32 Kind);
-	// The core is invulnerable (and cannot be missile-locked) while its team's Stage 1 stands.
-	inline bool IsCoreGated(int32 Kind, bool bStage1Alive) { return Kind == Core && bStage1Alive; }
 	// Torpedo, then bomber, then fighter; nearest first inside a class. Returns -1 when nothing qualifies.
 	SPACEARENA_API int64 SelectHighestPriorityThreat(const TArray<FThreatCandidate>& Candidates, const FVector& LocalPosCm);
 	// Kind is an entity kind, or HullSurface for a carrier hull.
-	SPACEARENA_API EHitFeedback ClassifyHit(int32 Kind, bool bHasShield, bool bEnemyStage1Alive);
+	SPACEARENA_API EHitFeedback ClassifyHit(int32 Kind, bool bHasShield);
 
 	SPACEARENA_API AActor* SpawnObjectiveActor(
 		UWorld* World,
@@ -156,7 +152,6 @@ namespace SpaceArenaAssault
 		int32 Kind,
 		float HpFraction,
 		bool bAlive,
-		bool bStage1Down,
 		float TimeSec
 	);
 }

@@ -39,8 +39,8 @@ struct FDisplayedRemoteShip
 struct FCarrierAssaultHud
 {
 	float RemainingSecs = SpaceArenaAssault::MatchSecs;
-	int32 Stage1Alive[3] = {};
-	int32 Stage1Total[3] = {};
+	bool bShieldGenAlive[3] = {};
+	bool bShieldGenSeen[3] = {};
 	int32 TurretAlive[3] = {};
 	int32 TurretTotal[3] = {};
 	float CoreHp[3] = {};
@@ -152,8 +152,9 @@ public:
 	bool IsCarriersAssault() const;
 	int32 GetLocalTeam() const { return LocalTeam; }
 	const FCarrierAssaultHud& GetAssaultHud() const { return Assault; }
-	bool IsEnemyStage1Alive() const;
+	bool IsSelectedTargetMissileLockEligible() const;
 	void GatherAssaultMarkers(TArray<FDisplayedRemoteShip>& OutMarkers) const;
+	void GatherCarrierSubsystems(int32 Team, TArray<FDisplayedRemoteShip>& OutSubsystems) const;
 	int32 GetTorpedoAmmo() const { return TorpedoAmmo; }
 	int32 GetMaxTorpedoes() const { return SpaceArenaAssault::MaxTorpedoes; }
 	float GetTorpedoReloadRemainingSec() const { return TorpedoCooldown; }
@@ -328,7 +329,6 @@ private:
 	bool IsMissileGameplayActive() const;
 	bool HasContinuousMissileLockTick() const;
 	bool IsTargetInCameraViewport(const FVector& TargetPosCm) const;
-	bool IsSelectedTargetMissileLockEligible() const;
 	void UpdateMissileLockAndRack(float DeltaSeconds);
 	void TryFireHomingMissile();
 	void UpdateHomingMissiles(float DeltaSeconds);
@@ -489,6 +489,12 @@ private:
 	int32 TorpedoAmmo = SpaceArenaAssault::MaxTorpedoes;
 	float TorpedoCooldown = 0.0f;
 	int64 LockedTargetId = -1;
+	bool bManualTargetPinned = false;
+	double LastPlayerLaserFireWorldTimeSec = -10.0;
+	double LastPlayerOrdnanceFireWorldTimeSec = -10.0;
+	int64 LastPlayerOrdnanceTargetId = -1;
+	int64 LastPlayerBoltHitTargetId = -1;
+	double LastPlayerBoltHitWorldTimeSec = -10.0;
 	float MissileLockProgress = 0.0f;
 	float MissileLockRemainingSec = 0.0f;
 	uint64 LastMissileLockUpdateFrame = MAX_uint64;

@@ -72,15 +72,15 @@ impl DifficultyProfile {
                 patrol_speed: 80.0,
                 attack_speed: 95.0,
                 evade_speed: 92.0,
-                max_turn_rate_rad: 0.55,
-                turn_smoothing_rate: 2.6,
-                speed_accel: 48.0,
-                tail_patience_secs: 5.5,
-                stalemate_secs: 6.0,
-                evade_damage_threshold: 85.0,
-                evade_cooldown: 8.5,
-                evade_weave_amp: 0.04,
-                evade_side_weight: 0.40,
+                max_turn_rate_rad: 0.54,
+                turn_smoothing_rate: 2.1,
+                speed_accel: 52.0,
+                tail_patience_secs: 6.5,
+                stalemate_secs: 7.5,
+                evade_damage_threshold: 95.0,
+                evade_cooldown: 9.5,
+                evade_weave_amp: 0.0,
+                evade_side_weight: 0.35,
                 close_pass_dist: 72.0,
                 close_pass_climb: 0.18,
                 head_on_min_speed: 65.0,
@@ -100,15 +100,15 @@ impl DifficultyProfile {
                 patrol_speed: 112.0,
                 attack_speed: 135.0,
                 evade_speed: 134.0,
-                max_turn_rate_rad: 1.08,
-                turn_smoothing_rate: 4.6,
-                speed_accel: 95.0,
-                tail_patience_secs: 2.4,
-                stalemate_secs: 4.2,
-                evade_damage_threshold: 45.0,
-                evade_cooldown: 4.5,
-                evade_weave_amp: 0.08,
-                evade_side_weight: 0.48,
+                max_turn_rate_rad: 1.24,
+                turn_smoothing_rate: 4.5,
+                speed_accel: 85.0,
+                tail_patience_secs: 2.8,
+                stalemate_secs: 4.8,
+                evade_damage_threshold: 55.0,
+                evade_cooldown: 5.0,
+                evade_weave_amp: 0.04,
+                evade_side_weight: 0.45,
                 close_pass_dist: 64.0,
                 close_pass_climb: 0.22,
                 head_on_min_speed: 78.0,
@@ -477,12 +477,18 @@ pub(crate) fn hash_unit_f32(x: u32) -> f32 {
 }
 
 pub(crate) fn deterministic_aim_error(seed: u32, bot_tick: u32, error_m: f32) -> [f32; 3] {
-    let bucket = bot_tick / 10;
-    let h = seed ^ bucket.wrapping_mul(0x9e37_79b9);
-    let dx = hash_unit_f32(h) * 2.0 - 1.0;
-    let dy = hash_unit_f32(h.wrapping_add(1)) * 2.0 - 1.0;
-    let dz = hash_unit_f32(h.wrapping_add(2)) * 2.0 - 1.0;
-    v_scale(v_clamp_len([dx, dy, dz], 1.0), error_m)
+    const BUCKET_TICKS: u32 = 10;
+    let bucket = bot_tick / BUCKET_TICKS;
+    let t = (bot_tick % BUCKET_TICKS) as f32 / BUCKET_TICKS as f32;
+    let smooth = t * t * (3.0 - 2.0 * t);
+    let sample = |b: u32| {
+        let h = seed ^ b.wrapping_mul(0x9e37_79b9);
+        let dx = hash_unit_f32(h) * 2.0 - 1.0;
+        let dy = hash_unit_f32(h.wrapping_add(1)) * 2.0 - 1.0;
+        let dz = hash_unit_f32(h.wrapping_add(2)) * 2.0 - 1.0;
+        v_scale(v_clamp_len([dx, dy, dz], 1.0), error_m)
+    };
+    v_lerp(sample(bucket), sample(bucket.wrapping_add(1)), smooth)
 }
 
 pub(crate) fn compute_obstacle_avoidance(

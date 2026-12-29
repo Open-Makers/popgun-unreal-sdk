@@ -49,18 +49,9 @@ bool ASpaceArenaPawn::IsCarriersAssault() const
 	return GameMode && GameMode->IsCarriersLayout();
 }
 
-bool ASpaceArenaPawn::IsEnemyStage1Alive() const
-{
-	return LocalTeam > 0 && Assault.Stage1Alive[LocalTeam == 1 ? 2 : 1] > 0;
-}
-
 bool ASpaceArenaPawn::IsHostileTargetSelectable(const FRemoteShipState& State) const
 {
-	if (!State.bClientAlive || State.bIsFriendly || !State.Actor.IsValid())
-	{
-		return false;
-	}
-	return !(IsCarriersAssault() && SpaceArenaAssault::IsCoreGated(State.EntityKind, IsEnemyStage1Alive()));
+	return State.bClientAlive && !State.bIsFriendly && State.Actor.IsValid();
 }
 
 void ASpaceArenaPawn::GatherAssaultMarkers(TArray<FDisplayedRemoteShip>& OutMarkers) const
@@ -77,6 +68,26 @@ void ASpaceArenaPawn::GatherAssaultMarkers(TArray<FDisplayedRemoteShip>& OutMark
 			OutMarkers.Add(Marker);
 		}
 	}
+}
+
+void ASpaceArenaPawn::GatherCarrierSubsystems(int32 Team, TArray<FDisplayedRemoteShip>& OutSubsystems) const
+{
+	for (const TPair<int64, FRemoteShipState>& Entry : RemoteShips)
+	{
+		const FRemoteShipState& State = Entry.Value;
+		if (State.Team == Team && SpaceArenaAssault::IsSubsystem(State.EntityKind))
+		{
+			FDisplayedRemoteShip Sub;
+			if (TryGetDisplayedRemoteShip(Entry.Key, Sub))
+			{
+				OutSubsystems.Add(Sub);
+			}
+		}
+	}
+	OutSubsystems.Sort([](const FDisplayedRemoteShip& A, const FDisplayedRemoteShip& B)
+	{
+		return A.EntityId < B.EntityId;
+	});
 }
 
 bool ASpaceArenaPawn::IsNearResupply() const
@@ -116,7 +127,10 @@ void ASpaceArenaPawn::RegisterHitFeedback(SpaceArenaAssault::EHitFeedback Kind, 
 	HitFeedbackKind = Kind;
 	HitFeedbackLabel = Label;
 	HitFeedbackAlpha = 1.0f;
-	HitmarkerAlpha = 1.0f;
+	if (Kind != SpaceArenaAssault::EHitFeedback::DeflectedArmor)
+	{
+		HitmarkerAlpha = 1.0f;
+	}
 }
 
 void ASpaceArenaPawn::CyclePriorityThreat()
@@ -149,6 +163,7 @@ void ASpaceArenaPawn::CyclePriorityThreat()
 		return;
 	}
 	ResetMissileLock(ThreatId);
+	bManualTargetPinned = true;
 	if (Audio)
 	{
 		Audio->PlayLockBeep(World, 1.0f);
@@ -161,8 +176,8 @@ void ASpaceArenaPawn::UpdateAssaultState(const TArray<FPopgunEntity>& Entities, 
 	FCarrierAssaultHud Next = Prev;
 	for (int32 Team = 0; Team < 3; ++Team)
 	{
-		Next.Stage1Alive[Team] = 0;
-		Next.Stage1Total[Team] = 0;
+		Next.bShieldGenAlive[Team] = false;
+		Next.bShieldGenSeen[Team] = false;
 		Next.TurretAlive[Team] = 0;
 		Next.TurretTotal[Team] = 0;
 		Next.CoreHp[Team] = 0.0f;
@@ -173,15 +188,15 @@ void ASpaceArenaPawn::UpdateAssaultState(const TArray<FPopgunEntity>& Entities, 
 	for (const FPopgunEntity& Entity : Entities)
 	{
 		const int32 Team = TeamIndex(Entity.Team);
-		if (SpaceArenaAssault::IsStage1Kind(Entity.Character))
+		if (Entity.Character == SpaceArenaAssault::ShieldGen)
 		{
-			++Next.Stage1Total[Team];
-			Next.Stage1Alive[Team] += Entity.bAlive ? 1 : 0;
-			if (Entity.Character == SpaceArenaAssault::Turret)
-			{
-				++Next.TurretTotal[Team];
-				Next.TurretAlive[Team] += Entity.bAlive ? 1 : 0;
-			}
+			Next.bShieldGenSeen[Team] = true;
+			Next.bShieldGenAlive[Team] = Next.bShieldGenAlive[Team] || Entity.bAlive;
+		}
+		else if (Entity.Character == SpaceArenaAssault::Turret)
+		{
+			++Next.TurretTotal[Team];
+			Next.TurretAlive[Team] += Entity.bAlive ? 1 : 0;
 		}
 		else if (Entity.Character == SpaceArenaAssault::Core)
 		{
@@ -198,13 +213,14 @@ void ASpaceArenaPawn::UpdateAssaultState(const TArray<FPopgunEntity>& Entities, 
 
 	for (int32 Team = 1; Team <= 2; ++Team)
 	{
-		const bool bStage1JustFell = Prev.Stage1Total[Team] > 0 && Prev.Stage1Alive[Team] > 0 && Next.Stage1Alive[Team] == 0;
-		if (bStage1JustFell && LocalTeam > 0)
+		const bool bShieldGenJustFell = Prev.bShieldGenSeen[Team] && Prev.bShieldGenAlive[Team]
+			&& Next.bShieldGenSeen[Team] && !Next.bShieldGenAlive[Team];
+		if (bShieldGenJustFell && LocalTeam > 0)
 		{
 			ShieldsDownBannerTimer = ShieldsDownBannerSecs;
 			ShieldsDownBannerText = (Team != LocalTeam)
-				? TEXT("ENEMY SHIELDS DOWN — HIT THE [2] CORE")
-				: TEXT("OUR SHIELDS DOWN — PROTECT [2] CORE");
+				? TEXT("ENEMY SHIELD GENERATOR DESTROYED")
+				: TEXT("OUR SHIELD GENERATOR DESTROYED");
 		}
 	}
 
@@ -235,6 +251,8 @@ void ASpaceArenaPawn::UpdateAssaultState(const TArray<FPopgunEntity>& Entities, 
 			MissileCooldown = 0.0f;
 			TorpedoAmmo = SpaceArenaAssault::MaxTorpedoes;
 			TorpedoCooldown = 0.0f;
+			bManualTargetPinned = false;
+			ResetMissileLock(-1);
 			ApplyLaunchFacing();
 		}
 	}
@@ -272,7 +290,6 @@ void ASpaceArenaPawn::UpdateCarrierLaserHits(
 	USpaceArenaAudioSubsystem* Audio = World ? USpaceArenaAudioSubsystem::Get(World) : nullptr;
 	const FVector Dir = (InOutNextPos - PrevPos).GetSafeNormal();
 	const float SegLen = (InOutNextPos - PrevPos).Size();
-	const bool bEnemyStage1Alive = IsEnemyStage1Alive();
 	bOutHit = false;
 	if (!GameMode || Dir.IsNearlyZero())
 	{
@@ -282,36 +299,53 @@ void ASpaceArenaPawn::UpdateCarrierLaserHits(
 	enum class ESurface : uint8 { None, Entity, EnemyHull, FriendlyHull, Asteroid };
 	ESurface Surface = ESurface::None;
 	float BestT = SegLen;
+	int64 HitEntityId = -1;
 	FRemoteShipState* HitState = nullptr;
 	FVector HitNormal = FVector::UpVector;
+
+	FVector HullHit = FVector::ZeroVector;
+	FVector HullNormal = FVector::UpVector;
+	int32 HullTeam = 0;
+	const bool bHasHullHit = GameMode->RaycastCarrierHull(PrevPos, InOutNextPos, HullHit, HullNormal, HullTeam);
+	const float HullT = bHasHullHit ? FVector::Dist(PrevPos, HullHit) : SegLen;
+	constexpr float SubsystemHullGrazeCm = 400.0f;
 
 	for (TPair<int64, FRemoteShipState>& Entry : RemoteShips)
 	{
 		FRemoteShipState& Target = Entry.Value;
 		float T = 0.0f;
-		if (Entry.Key != Bolt.OwnerEntityId && Target.bClientAlive && !Target.bIsFriendly && Target.Actor.IsValid()
-			&& SegmentSphereEntry(PrevPos, InOutNextPos, Target.Actor->GetActorLocation(), SpaceArenaAssault::HitRadiusCm(Target.EntityKind), T)
-			&& T <= BestT)
+		if (Entry.Key != Bolt.OwnerEntityId && Target.bClientAlive && !Target.bIsFriendly && Target.Actor.IsValid())
 		{
-			BestT = T;
-			Surface = ESurface::Entity;
-			HitState = &Target;
+			const FVector TargetPos = Target.Actor->GetActorLocation();
+			if (SegmentSphereEntry(PrevPos, InOutNextPos, TargetPos, SpaceArenaAssault::HitRadiusCm(Target.EntityKind), T)
+				&& T <= BestT)
+			{
+				const bool bSubsystem = SpaceArenaAssault::IsSubsystem(Target.EntityKind);
+				if (bHasHullHit && T > (bSubsystem ? (HullT + SubsystemHullGrazeCm) : HullT))
+				{
+					continue;
+				}
+				const FVector CandidateHitPos = PrevPos + Dir * T;
+				// Match server's outward hit-point check so visual sparks never trigger from underneath the carrier belly
+				if (bSubsystem && (CandidateHitPos - TargetPos).Z < -400.0f)
+				{
+					continue;
+				}
+				BestT = T;
+				Surface = ESurface::Entity;
+				HitEntityId = Entry.Key;
+				HitState = &Target;
+			}
 		}
 	}
 
-	FVector HullHit = FVector::ZeroVector;
-	FVector HullNormal = FVector::UpVector;
-	int32 HullTeam = 0;
-	if (GameMode->RaycastCarrierHull(PrevPos, InOutNextPos, HullHit, HullNormal, HullTeam))
+	if (Surface == ESurface::None && bHasHullHit && HullT <= BestT)
 	{
-		const float T = FVector::Dist(PrevPos, HullHit);
-		if (T < BestT)
-		{
-			BestT = T;
-			Surface = (HullTeam == LocalTeam) ? ESurface::FriendlyHull : ESurface::EnemyHull;
-			HitNormal = HullNormal;
-			HitState = nullptr;
-		}
+		BestT = HullT;
+		Surface = (HullTeam == LocalTeam) ? ESurface::FriendlyHull : ESurface::EnemyHull;
+		HitNormal = HullNormal;
+		HitEntityId = -1;
+		HitState = nullptr;
 	}
 
 	FVector ObstacleHit = FVector::ZeroVector;
@@ -319,6 +353,7 @@ void ASpaceArenaPawn::UpdateCarrierLaserHits(
 	{
 		BestT = FVector::Dist(PrevPos, ObstacleHit);
 		Surface = ESurface::Asteroid;
+		HitEntityId = -1;
 		HitState = nullptr;
 	}
 
@@ -337,44 +372,30 @@ void ASpaceArenaPawn::UpdateCarrierLaserHits(
 	{
 	case ESurface::Entity:
 	{
+		// Visual impact only; server-confirmed hitmarkers and kill credit are driven by ReconcileEntities.
+		LastPlayerBoltHitTargetId = HitEntityId;
+		LastPlayerBoltHitWorldTimeSec = World ? World->GetTimeSeconds() : -10.0;
 		const int32 Kind = HitState->EntityKind;
-		if (Kind <= SpaceArenaAssault::Bomber)
+		if (SpaceArenaAssault::IsSubsystem(Kind))
 		{
-			HitState->bHitByPlayer = true;
-		}
-		const bool bBomber = (Kind == SpaceArenaAssault::Bomber);
-		const EHitFeedback Feedback = SpaceArenaAssault::ClassifyHit(Kind, HitState->ClientShield > 0.0f, bEnemyStage1Alive);
-		switch (Feedback)
-		{
-		case EHitFeedback::Shield:
-			SpawnHitSparks(HitPos, FLinearColor(0.2f, 0.75f, 1.0f), 5);
-			if (Audio) { Audio->PlayEnemyShipHit(World, true, bBomber); }
-			RegisterHitFeedback(Feedback, TEXT("SHIELD"));
-			break;
-		case EHitFeedback::Subsystem:
 			if (MutableGameMode) { MutableGameMode->SpawnCarrierSurfaceImpact(HitPos, -Dir, false, 0.72f, Seed); }
-			if (Audio) { Audio->PlayCapitalShipHit(World, true, false); }
-			RegisterHitFeedback(Feedback, Kind == SpaceArenaAssault::Core ? TEXT("[2] CORE HIT") : TEXT("[1] SUBSYSTEM HIT"));
-			break;
-		case EHitFeedback::DeflectedShielded:
-			if (MutableGameMode) { MutableGameMode->SpawnCarrierSurfaceImpact(HitPos, -Dir, true, 0.60f, Seed); }
-			if (Audio && DeflectSoundCooldown <= 0.0f) { Audio->PlayCapitalShipHit(World, false, true); DeflectSoundCooldown = 0.14f; }
-			RegisterHitFeedback(Feedback, TEXT("CORE SHIELDED — DESTROY [1] FIRST"));
-			break;
-		default:
+		}
+		else if (HitState->ClientShield > 0.5f)
+		{
+			SpawnHitSparks(HitPos, FLinearColor(0.2f, 0.75f, 1.0f), 5);
+		}
+		else
+		{
 			if (MutableGameMode) { MutableGameMode->SpawnCarrierSurfaceImpact(HitPos, -Dir, false, 0.50f, Seed); }
-			if (Audio) { Audio->PlayEnemyShipHit(World, false, bBomber); }
-			RegisterHitFeedback(EHitFeedback::Hull, Kind == SpaceArenaAssault::Torpedo ? TEXT("TORPEDO HIT") : TEXT("HULL"));
-			break;
 		}
 		break;
 	}
 	case ESurface::EnemyHull:
-		if (MutableGameMode) { MutableGameMode->SpawnCarrierSurfaceImpact(HitPos, HitNormal, bEnemyStage1Alive, 0.60f, Seed); }
+		if (MutableGameMode) { MutableGameMode->SpawnCarrierSurfaceImpact(HitPos, HitNormal, false, 0.60f, Seed); }
 		if (Audio && DeflectSoundCooldown <= 0.0f) { Audio->PlayCapitalShipHit(World, false, true); DeflectSoundCooldown = 0.14f; }
 		RegisterHitFeedback(
-			SpaceArenaAssault::ClassifyHit(SpaceArenaAssault::HullSurface, false, bEnemyStage1Alive),
-			bEnemyStage1Alive ? TEXT("SHIELDED — DESTROY [1] FIRST") : TEXT("ARMOR DEFLECTS"));
+			SpaceArenaAssault::ClassifyHit(SpaceArenaAssault::HullSurface, false),
+			TEXT("ARMOR DEFLECTED — AIM FOR SUBSYSTEM"));
 		break;
 	default:
 		SpawnHitSparks(HitPos, Bolt.Color, 4);

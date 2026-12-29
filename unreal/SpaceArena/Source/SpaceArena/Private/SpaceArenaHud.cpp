@@ -10,7 +10,9 @@
 #include "Framework/Application/SlateApplication.h"
 #include "Rendering/SlateRenderer.h"
 #include "GameFramework/PlayerController.h"
+#include "ImageUtils.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/Paths.h"
 #include "PopgunClientComponent.h"
 #include "PopgunTypes.h"
 #include "SpaceArenaAudio.h"
@@ -20,7 +22,8 @@
 
 namespace
 {
-	constexpr float GravidarRangeCm = 60000.0f; // 600 m radar range
+	constexpr float GravidarRangeCm = 60000.0f; // 600 m arena radar range
+	constexpr float CarriersGravidarRangeCm = 250000.0f; // 2500 m carriers radar range
 	const FLinearColor GaugeBackingColor(0.012f, 0.020f, 0.038f, 0.90f);
 	const FLinearColor TextShadowColor(0.0f, 0.0f, 0.0f, 0.95f);
 
@@ -202,7 +205,7 @@ namespace
 		FHudRect ChaseGaugesRect;
 		FHudRect GravidarRect;
 		FHudRect BottomHintRect;
-		FHudRect TorpedoRackRect;
+		FHudRect GhostHoloRect;
 	};
 
 	FCarrierAssaultHudLayout ComputeCarrierAssaultHudLayout(
@@ -217,31 +220,34 @@ namespace
 		const float HalfW = SizeX * 0.5f;
 		const float BarW = 620.0f * S;
 		const float BarX = HalfW - BarW * 0.5f;
-		const float BarY = 50.0f * S;
-		const float BarH = 64.0f * S;
+		const float BarY = 10.0f * S;
+		const float BarH = 68.0f * S;
 
 		Out.TopBannerRect = FHudRect{ BarX, BarY, BarX + BarW, BarY + BarH };
-		Out.AuroraHpBarRect = FHudRect{ HalfW - 300.0f * S, BarY + 25.0f * S, HalfW - 70.0f * S, BarY + 35.0f * S };
-		Out.BastionHpBarRect = FHudRect{ HalfW + 70.0f * S, BarY + 25.0f * S, HalfW + 300.0f * S, BarY + 35.0f * S };
-		Out.ObjectiveRowY = BarY + 41.0f * S;
+		Out.AuroraHpBarRect = FHudRect{ HalfW - 300.0f * S, BarY + 26.0f * S, HalfW - 64.0f * S, BarY + 36.0f * S };
+		Out.BastionHpBarRect = FHudRect{ HalfW + 64.0f * S, BarY + 26.0f * S, HalfW + 300.0f * S, BarY + 36.0f * S };
+		Out.ObjectiveRowY = BarY + 44.0f * S;
 
+		Out.BottomHintRect = FHudRect{ 0.0f, SizeY - 34.0f * S, SizeX, SizeY };
+
+		const float HoloW = 364.0f * S;
+		const float HoloH = 248.0f * S;
+		float HoloX = 30.0f * S;
+		float HoloMaxY = SizeY - 48.0f * S;
 		if (!bCockpitView)
 		{
 			Out.ChaseGaugesRect = FHudRect{ 24.0f * S, SizeY - 170.0f * S, 314.0f * S, SizeY - 42.0f * S };
 			Out.GravidarRect = FHudRect{ SizeX - 270.0f * S, SizeY - 212.0f * S, SizeX - 40.0f * S, SizeY - 64.0f * S };
-			Out.TorpedoRackRect = FHudRect{ 24.0f * S, SizeY - 258.0f * S, 314.0f * S, SizeY - 180.0f * S };
+			HoloX = Out.ChaseGaugesRect.MinX;
+			HoloMaxY = Out.ChaseGaugesRect.MinY - 12.0f * S;
 		}
-		else if (bUsing3DCockpit)
+		else if (!bUsing3DCockpit)
 		{
-			Out.TorpedoRackRect = FHudRect{ 30.0f * S, SizeY - 150.0f * S, 280.0f * S, SizeY - 72.0f * S };
-		}
-		else
-		{
-			const float RackY = SizeY * 0.77f - 104.0f * S;
-			Out.TorpedoRackRect = FHudRect{ 30.0f * S, RackY, 280.0f * S, RackY + 78.0f * S };
+			HoloMaxY = SizeY * 0.77f - 30.0f * S;
 		}
 
-		Out.BottomHintRect = FHudRect{ 0.0f, SizeY - 36.0f * S, SizeX, SizeY };
+		const float HoloMinY = FMath::Max(Out.TopBannerRect.MaxY + 12.0f * S, HoloMaxY - HoloH);
+		Out.GhostHoloRect = FHudRect{ HoloX, HoloMinY, HoloX + HoloW, HoloMaxY };
 		return Out;
 	}
 
@@ -296,7 +302,7 @@ namespace
 		Edge.X = FMath::Clamp(Edge.X, SafeMinX, SafeMaxX);
 		Edge.Y = FMath::Clamp(Edge.Y, SafeMinY, SafeMaxY);
 
-		const FHudRect Panels[] = { Layout.ChaseGaugesRect, Layout.TorpedoRackRect, Layout.GravidarRect };
+		const FHudRect Panels[] = { Layout.ChaseGaugesRect, Layout.GravidarRect };
 		for (int32 Pass = 0; Pass < 2; ++Pass)
 		{
 			for (const FHudRect& Panel : Panels)
@@ -673,10 +679,14 @@ void ASpaceArenaHud::DrawHUD()
 		const float RadarCy = Canvas->SizeY - 120.0f * S;
 		DrawGravidar(Pawn, Client, SmallFont, RadarCx, RadarCy, S);
 	}
-	DrawTopBar(Pawn, Client, SmallFont, S);
+	DrawControlsStrip(Pawn, SmallFont, S);
 	if (Pawn->IsCarriersAssault())
 	{
 		DrawCarrierAssaultHud(Pawn, SmallFont, S);
+	}
+	else
+	{
+		DrawTopBar(Pawn, Client, SmallFont, S);
 	}
 
 	// 6. Status & Warning Banners
@@ -838,7 +848,7 @@ void ASpaceArenaHud::DrawScreenVignettes(const ASpaceArenaPawn* Pawn, float S)
 		UFont* WarnFont = GEngine ? GEngine->GetSmallFont() : nullptr;
 		if (WarnFont)
 		{
-			const FString WarnText = TEXT("AA FLAK — DESTROY [1] TURRETS");
+			const FString WarnText = TEXT("AA FLAK — DESTROY TURRETS");
 			float TW = 0.0f;
 			float TH = 0.0f;
 			GetTextSize(WarnText, TW, TH, WarnFont, 1.05f * S);
@@ -998,10 +1008,13 @@ void ASpaceArenaHud::DrawTargetBracketsAndLeadPip(
 			{
 				const float MiniW = HalfBox * 2.0f;
 				const float BarH = 4.0f * S;
-				const float HpRatio = FMath::Clamp(Disp.Hp / 100.0f, 0.0f, 1.0f);
-				const float ShRatio = FMath::Clamp(Disp.Shield / 100.0f, 0.0f, 1.0f);
-				DrawRect(GaugeBackingColor, X - HalfBox, Y - HalfBox - 13.0f * S, MiniW, BarH);
-				DrawRect(FLinearColor(0.20f, 0.84f, 1.0f, 0.95f), X - HalfBox, Y - HalfBox - 13.0f * S, MiniW * ShRatio, BarH);
+				const float HpRatio = FMath::Clamp(Disp.Hp / FMath::Max(Disp.MaxHp, 1.0f), 0.0f, 1.0f);
+				if (Disp.MaxShield > 0.5f)
+				{
+					const float ShRatio = FMath::Clamp(Disp.Shield / FMath::Max(Disp.MaxShield, 1.0f), 0.0f, 1.0f);
+					DrawRect(GaugeBackingColor, X - HalfBox, Y - HalfBox - 13.0f * S, MiniW, BarH);
+					DrawRect(FLinearColor(0.20f, 0.84f, 1.0f, 0.95f), X - HalfBox, Y - HalfBox - 13.0f * S, MiniW * ShRatio, BarH);
+				}
 				DrawRect(GaugeBackingColor, X - HalfBox, Y - HalfBox - 7.5f * S, MiniW, BarH);
 				DrawRect(Color, X - HalfBox, Y - HalfBox - 7.5f * S, MiniW * HpRatio, BarH);
 			}
@@ -1059,45 +1072,49 @@ void ASpaceArenaHud::DrawTargetBracketsAndLeadPip(
 				}
 			}
 
-			// Unified Ballistic Lead Pip + Missile Lock Diamond on selected or magnet-snapped hostile
+			// Unified Ballistic Lead Pip + Missile Lock Diamond on selected or magnet-snapped hostile.
+			// Carriers mode uses instant hitscan lasers, so skip the lead pip there to avoid teaching players to miss.
 			const bool bSnappedToThisShip = (bAnySnappedToLead && Entity.Id == SnappedTargetId && !bFriendly);
 			if (bIsTarget || bSnappedToThisShip)
 			{
-				const bool bSnappedToLead = bSnappedToThisShip;
-				const FVector LeadWorld = Pawn->ComputeTargetLeadPosition(Disp.PositionCm, Disp.VelocityCm);
-				if (!LeadWorld.ContainsNaN() && FVector::DotProduct(CamForward, LeadWorld - CamLoc) > 100.0f)
+				if (!Pawn->IsCarriersAssault())
 				{
-					const FVector LeadProj = Canvas->Project(LeadWorld);
-					const FLinearColor PipOutline(0.0f, 0.0f, 0.0f, 0.92f);
-					const FLinearColor PipColor = bSnappedToLead
-						? FLinearColor(0.55f, 1.0f, 0.30f, 1.0f)
-						: FLinearColor(0.32f, 1.0f, 0.42f, 0.98f);
-					const FLinearColor PipAmber = bSnappedToLead
-						? FLinearColor(1.0f, 0.94f, 0.32f, 1.0f)
-						: FLinearColor(1.0f, 0.82f, 0.24f, 0.96f);
-
-					// Subtle leader line from target box to lead pip (skip if crossing an optical panel)
-					const FVector2D Start2D(X, Y);
-					const FVector2D End2D(LeadProj.X, LeadProj.Y);
-					const float SegDist = FVector2D::Distance(Start2D, End2D);
-					if (SegDist > 12.0f * S && !SegmentOverlapsViperPanels(Start2D, End2D, Optical))
+					const bool bSnappedToLead = bSnappedToThisShip;
+					const FVector LeadWorld = Pawn->ComputeTargetLeadPosition(Disp.PositionCm, Disp.VelocityCm);
+					if (!LeadWorld.ContainsNaN() && FVector::DotProduct(CamForward, LeadWorld - CamLoc) > 100.0f)
 					{
-						DrawLine(Start2D.X, Start2D.Y, End2D.X, End2D.Y, FLinearColor(0.14f, 0.44f, 0.20f, 0.34f), 1.2f * S);
-					}
+						const FVector LeadProj = Canvas->Project(LeadWorld);
+						const FLinearColor PipOutline(0.0f, 0.0f, 0.0f, 0.92f);
+						const FLinearColor PipColor = bSnappedToLead
+							? FLinearColor(0.55f, 1.0f, 0.30f, 1.0f)
+							: FLinearColor(0.32f, 1.0f, 0.42f, 0.98f);
+						const FLinearColor PipAmber = bSnappedToLead
+							? FLinearColor(1.0f, 0.94f, 0.32f, 1.0f)
+							: FLinearColor(1.0f, 0.82f, 0.24f, 0.96f);
 
-					// High-contrast dark backing outline + crisp open ring & crosshair ticks
-					const float PipR = (bSnappedToLead ? 13.0f : 10.0f) * S;
-					const float TickIn = PipR + 2.0f * S;
-					const float TickOut = PipR + 6.0f * S;
-					DrawEllipseOutline(LeadProj.X, LeadProj.Y, PipR, PipR, 20, PipOutline, (bSnappedToLead ? 4.8f : 4.2f) * S);
-					DrawEllipseOutline(LeadProj.X, LeadProj.Y, PipR, PipR, 20, PipColor, (bSnappedToLead ? 2.6f : 2.0f) * S);
-					DrawLine(LeadProj.X - TickOut, LeadProj.Y, LeadProj.X - TickIn, LeadProj.Y, PipAmber, 1.8f * S);
-					DrawLine(LeadProj.X + TickIn, LeadProj.Y, LeadProj.X + TickOut, LeadProj.Y, PipAmber, 1.8f * S);
-					DrawLine(LeadProj.X, LeadProj.Y - TickOut, LeadProj.X, LeadProj.Y - TickIn, PipAmber, 1.8f * S);
-					DrawLine(LeadProj.X, LeadProj.Y + TickIn, LeadProj.X, LeadProj.Y + TickOut, PipAmber, 1.8f * S);
-					const float DotHalf = (bSnappedToLead ? 2.6f : 1.5f) * S;
-					DrawRect(PipOutline, LeadProj.X - (DotHalf + 1.0f * S), LeadProj.Y - (DotHalf + 1.0f * S), (DotHalf + 1.0f * S) * 2.0f, (DotHalf + 1.0f * S) * 2.0f);
-					DrawRect(PipAmber, LeadProj.X - DotHalf, LeadProj.Y - DotHalf, DotHalf * 2.0f, DotHalf * 2.0f);
+						// Subtle leader line from target box to lead pip (skip if crossing an optical panel)
+						const FVector2D Start2D(X, Y);
+						const FVector2D End2D(LeadProj.X, LeadProj.Y);
+						const float SegDist = FVector2D::Distance(Start2D, End2D);
+						if (SegDist > 12.0f * S && !SegmentOverlapsViperPanels(Start2D, End2D, Optical))
+						{
+							DrawLine(Start2D.X, Start2D.Y, End2D.X, End2D.Y, FLinearColor(0.14f, 0.44f, 0.20f, 0.34f), 1.2f * S);
+						}
+
+						// High-contrast dark backing outline + crisp open ring & crosshair ticks
+						const float PipR = (bSnappedToLead ? 13.0f : 10.0f) * S;
+						const float TickIn = PipR + 2.0f * S;
+						const float TickOut = PipR + 6.0f * S;
+						DrawEllipseOutline(LeadProj.X, LeadProj.Y, PipR, PipR, 20, PipOutline, (bSnappedToLead ? 4.8f : 4.2f) * S);
+						DrawEllipseOutline(LeadProj.X, LeadProj.Y, PipR, PipR, 20, PipColor, (bSnappedToLead ? 2.6f : 2.0f) * S);
+						DrawLine(LeadProj.X - TickOut, LeadProj.Y, LeadProj.X - TickIn, LeadProj.Y, PipAmber, 1.8f * S);
+						DrawLine(LeadProj.X + TickIn, LeadProj.Y, LeadProj.X + TickOut, LeadProj.Y, PipAmber, 1.8f * S);
+						DrawLine(LeadProj.X, LeadProj.Y - TickOut, LeadProj.X, LeadProj.Y - TickIn, PipAmber, 1.8f * S);
+						DrawLine(LeadProj.X, LeadProj.Y + TickIn, LeadProj.X, LeadProj.Y + TickOut, PipAmber, 1.8f * S);
+						const float DotHalf = (bSnappedToLead ? 2.6f : 1.5f) * S;
+						DrawRect(PipOutline, LeadProj.X - (DotHalf + 1.0f * S), LeadProj.Y - (DotHalf + 1.0f * S), (DotHalf + 1.0f * S) * 2.0f, (DotHalf + 1.0f * S) * 2.0f);
+						DrawRect(PipAmber, LeadProj.X - DotHalf, LeadProj.Y - DotHalf, DotHalf * 2.0f, DotHalf * 2.0f);
+					}
 				}
 
 				// Missile lock diamond
@@ -1993,13 +2010,14 @@ void ASpaceArenaHud::DrawCockpitOverlay(
 		Contacts.Reset();
 		const FVector LocalPos = Pawn->GetActorLocation();
 		const FQuat InvShipQuat = Pawn->GetShipQuat().Inverse();
+		const float SphereRangeCm = Pawn->IsCarriersAssault() ? CarriersGravidarRangeCm : GravidarRangeCm;
 
 		auto AddSphereContact = [&](const FVector& WorldPos, const FLinearColor& Col, float SizePx, bool bLocked)
 		{
 			const FVector Rel = InvShipQuat.RotateVector(WorldPos - LocalPos);
-			float Nx = Rel.Y / GravidarRangeCm; // +Right
-			float Ny = Rel.X / GravidarRangeCm; // +Forward
-			float Nz = Rel.Z / GravidarRangeCm; // +Up
+			float Nx = Rel.Y / SphereRangeCm; // +Right
+			float Ny = Rel.X / SphereRangeCm; // +Forward
+			float Nz = Rel.Z / SphereRangeCm; // +Up
 			const float Len = FMath::Sqrt(Nx * Nx + Ny * Ny + Nz * Nz);
 			if (Len > 1.0f)
 			{
@@ -2115,8 +2133,6 @@ void ASpaceArenaHud::DrawCockpitOverlay(
 		FlushBatchTris();
 
 		// Minimal range caption anchored cleanly below the sphere
-		const float CaptionY = FMath::Min(SphereCy + LimbR + 4.0f * S, H - 14.0f * S);
-		DrawOpticalText(TEXT("GRAVIDAR 600M"), CyanLabel, SphereCx - 42.0f * S, CaptionY, 0.74f * S);
 		return;
 	}
 
@@ -2424,103 +2440,289 @@ void ASpaceArenaHud::DrawChaseGauges(
 		DrawText(Str, Col, Tx, Ty, Font, Scale);
 	};
 
+	auto DrawRightAlignedText = [&](const FString& Str, const FLinearColor& Col, float RightX, float Ty, float Scale)
+	{
+		float TW = 0.0f;
+		float TH = 0.0f;
+		GetTextSize(Str, TW, TH, Font, Scale);
+		DrawGaugeText(Str, Col, RightX - TW, Ty, Scale);
+	};
+
+	auto DrawSegmentedBar = [&](float Bx, float By, float Bw, float Bh, float Ratio, int32 NumSegs, const FLinearColor& FillCol)
+	{
+		const float SegGap = 2.0f * S;
+		const float SegW = (Bw - SegGap * static_cast<float>(NumSegs - 1)) / static_cast<float>(NumSegs);
+		const int32 LitSegs = FMath::Clamp(FMath::RoundToInt(Ratio * static_cast<float>(NumSegs)), 0, NumSegs);
+		const FLinearColor EmptyCol(0.08f, 0.14f, 0.22f, 0.78f);
+		for (int32 i = 0; i < NumSegs; ++i)
+		{
+			const float Sx = Bx + static_cast<float>(i) * (SegW + SegGap);
+			DrawRect(i < LitSegs ? FillCol : EmptyCol, Sx, By, SegW, Bh);
+		}
+	};
+
 	const float PanelW = 290.0f * S;
 	const float PanelH = 128.0f * S;
 	const float PanelX = 24.0f * S;
 	const float PanelY = Canvas->SizeY - PanelH - 42.0f * S;
-	const FLinearColor Bg(0.03f, 0.05f, 0.11f, 0.84f);
+	const FLinearColor Bg(0.02f, 0.04f, 0.09f, 0.86f);
 	const FLinearColor Border(0.18f, 0.88f, 1.0f, 0.65f);
+	const FLinearColor LabelCol(0.68f, 0.88f, 0.96f, 0.95f);
 
 	DrawRect(Bg, PanelX, PanelY, PanelW, PanelH);
 	DrawBoxOutline(PanelX, PanelY, PanelW, PanelH, Border, 1.4f * S);
 
-	const float Pad = 14.0f * S;
-	const float BarW = PanelW - Pad * 2.0f;
-	const float BarH = 14.0f * S;
+	const float Pad = 12.0f * S;
+	const float InnerRightX = PanelX + PanelW - Pad;
+	const float SegX = PanelX + Pad + 44.0f * S;
+	const float SegH = 11.0f * S;
 
 	// SHLD
-	DrawProgressBar(PanelX + Pad, PanelY + 12.0f * S, BarW, BarH, ShieldRatio, FLinearColor(0.18f, 0.80f, 1.0f), GaugeBackingColor, Border, S);
-	DrawGaugeText(FString::Printf(TEXT("SHLD  %.0f%%"), ShieldRatio * 100.0f), FLinearColor::White, PanelX + Pad + 6.0f * S, PanelY + 11.0f * S, 0.86f * S);
+	const float ShldRowY = PanelY + 12.0f * S;
+	DrawGaugeText(TEXT("SHLD"), LabelCol, PanelX + Pad, ShldRowY - 1.0f * S, 0.82f * S);
+	DrawSegmentedBar(SegX, ShldRowY + 1.0f * S, 152.0f * S, SegH, ShieldRatio, 14, FLinearColor(0.20f, 0.86f, 1.0f, 0.96f));
+	DrawRightAlignedText(FString::Printf(TEXT("%.0f%%"), ShieldRatio * 100.0f), FLinearColor::White, InnerRightX, ShldRowY - 1.0f * S, 0.84f * S);
 
 	// HULL
+	const float HullRowY = PanelY + 34.0f * S;
 	const FLinearColor HullCol = HullRatio > 0.5f
-		? FLinearColor(0.22f, 0.90f, 0.52f)
-		: (HullRatio > 0.25f ? FLinearColor(0.98f, 0.72f, 0.16f) : FLinearColor(0.98f, 0.24f, 0.22f));
-	DrawProgressBar(PanelX + Pad, PanelY + 34.0f * S, BarW, BarH, HullRatio, HullCol, GaugeBackingColor, Border, S);
-	DrawGaugeText(FString::Printf(TEXT("HULL  %.0f%%"), HullRatio * 100.0f), FLinearColor::White, PanelX + Pad + 6.0f * S, PanelY + 33.0f * S, 0.86f * S);
+		? FLinearColor(0.24f, 0.92f, 0.54f, 0.96f)
+		: (HullRatio > 0.25f ? FLinearColor(0.98f, 0.72f, 0.16f, 0.96f) : FLinearColor(0.98f, 0.24f, 0.22f, 0.96f));
+	DrawGaugeText(TEXT("HULL"), LabelCol, PanelX + Pad, HullRowY - 1.0f * S, 0.82f * S);
+	DrawSegmentedBar(SegX, HullRowY + 1.0f * S, 152.0f * S, SegH, HullRatio, 14, HullCol);
+	DrawRightAlignedText(FString::Printf(TEXT("%.0f%%"), HullRatio * 100.0f), FLinearColor::White, InnerRightX, HullRowY - 1.0f * S, 0.84f * S);
 
 	// THROTTLE + SPEED
+	const float ThrRowY = PanelY + 56.0f * S;
 	const float SpeedMs = Pawn->GetLocalVelocityCm().Size() * 0.01f;
 	const bool bMatchingSpeed = Pawn->IsMatchingTargetSpeed();
 	const int64 LockedId = Pawn->GetLockedTargetId();
 	const float TargetSpdMps = Pawn->GetTargetSpeedMps();
 	const FLinearColor ThrCol = Pawn->IsBoosting()
-		? FLinearColor(1.0f, 0.35f, 0.78f)
-		: (bMatchingSpeed ? FLinearColor(0.20f, 0.95f, 0.68f, 0.96f) : FLinearColor(0.24f, 0.92f, 1.0f));
-	DrawProgressBar(PanelX + Pad, PanelY + 56.0f * S, BarW, BarH, FMath::Abs(Pawn->GetEffectiveThrottle()), ThrCol, GaugeBackingColor, Border, S);
-	DrawGaugeText(
-		FString::Printf(
-			TEXT("THR %.0f%% | %.0f m/s%s%s"),
-			Pawn->GetEffectiveThrottle() * 100.0f,
-			SpeedMs,
-			Pawn->IsBoosting() ? TEXT(" [BOOST]") : TEXT(""),
-			bMatchingSpeed ? TEXT(" [MATCH]") : TEXT("")
-		),
-		FLinearColor::White, PanelX + Pad + 6.0f * S, PanelY + 55.0f * S, 0.80f * S
+		? FLinearColor(1.0f, 0.35f, 0.78f, 0.96f)
+		: (bMatchingSpeed ? FLinearColor(0.20f, 0.95f, 0.68f, 0.96f) : FLinearColor(0.24f, 0.92f, 1.0f, 0.96f));
+	DrawGaugeText(TEXT("THR"), LabelCol, PanelX + Pad, ThrRowY - 1.0f * S, 0.82f * S);
+	DrawSegmentedBar(SegX, ThrRowY + 1.0f * S, 118.0f * S, SegH, FMath::Abs(Pawn->GetEffectiveThrottle()), 11, ThrCol);
+	DrawRightAlignedText(
+		FString::Printf(TEXT("%.0f%% | %.0f m/s"), Pawn->GetEffectiveThrottle() * 100.0f, SpeedMs),
+		FLinearColor::White, InnerRightX, ThrRowY - 1.0f * S, 0.78f * S
 	);
 
-	// SPEED MATCH [M] / TARGET [T]
-	float MatchFill = 0.0f;
-	FLinearColor MatchCol(0.56f, 0.68f, 0.78f, 0.86f);
-	FString MatchText = TEXT("TARGET [T]  NONE - PRESS [T]");
+	// TARGET / SPEED MATCH LINE
+	const float TgtRowY = PanelY + 78.0f * S;
+	DrawRect(FLinearColor(0.18f, 0.88f, 1.0f, 0.22f), PanelX + Pad, TgtRowY - 3.0f * S, PanelW - Pad * 2.0f, 1.0f);
+	FLinearColor MatchCol(0.62f, 0.74f, 0.84f, 0.90f);
+	FString MatchText = TEXT("TARGET [T]  NONE");
 	if (bMatchingSpeed)
 	{
-		MatchFill = 1.0f;
-		MatchCol = FLinearColor(0.20f, 0.95f, 0.68f, 0.96f);
-		MatchText = FString::Printf(TEXT("MATCH [M] ON (%.0f m/s) [W/S]"), FMath::Max(0.0f, TargetSpdMps));
+		MatchCol = FLinearColor(0.22f, 0.96f, 0.68f, 0.98f);
+		MatchText = FString::Printf(TEXT("MATCH [M] ON · %.0f m/s"), FMath::Max(0.0f, TargetSpdMps));
 	}
 	else if (LockedId >= 0)
 	{
-		MatchFill = 0.55f;
-		MatchCol = FLinearColor(1.0f, 0.84f, 0.22f, 0.95f);
-		MatchText = FString::Printf(TEXT("TGT [T] %s (%.0f m/s) [M] MATCH"), *Pawn->GetRemoteShipDisplayName(LockedId), FMath::Max(0.0f, TargetSpdMps));
+		MatchCol = FLinearColor(1.0f, 0.84f, 0.26f, 0.98f);
+		MatchText = FString::Printf(TEXT("TGT [T] %s · %.0f m/s"), *Pawn->GetRemoteShipDisplayName(LockedId), FMath::Max(0.0f, TargetSpdMps));
 	}
-	DrawProgressBar(PanelX + Pad, PanelY + 78.0f * S, BarW, BarH, MatchFill, MatchCol, GaugeBackingColor, Border, S);
-	DrawGaugeText(MatchText, FLinearColor::White, PanelX + Pad + 6.0f * S, PanelY + 77.0f * S, 0.78f * S);
+	DrawGaugeText(MatchText, MatchCol, PanelX + Pad, TgtRowY + 1.0f * S, 0.78f * S);
 
-	// 4 MISSILE RACK TUBES
-	const int32 Ammo = Pawn->GetMissileAmmo();
-	const int32 MaxAmmo = Pawn->GetMaxMissiles();
-	const float Gap = 5.0f * S;
-	const float TubeW = (BarW - Gap * static_cast<float>(MaxAmmo - 1)) / static_cast<float>(FMath::Max(1, MaxAmmo));
-	for (int32 i = 0; i < MaxAmmo; ++i)
+	// BOTTOM ORDNANCE ROW: Torpedo status in Carriers mode, 4 missile rack tubes in Arena mode
+	const float OrdRowY = PanelY + 101.0f * S;
+	const float BarW = PanelW - Pad * 2.0f;
+	if (Pawn->IsCarriersAssault())
 	{
-		const float Tx = PanelX + Pad + static_cast<float>(i) * (TubeW + Gap);
-		const bool bReady = (i < Ammo);
-		const float Ratio = bReady ? 1.0f : ((i == Ammo) ? Pawn->GetMissileRegenProgress() : 0.0f);
-		DrawProgressBar(Tx, PanelY + 102.0f * S, TubeW, 12.0f * S, Ratio, bReady ? FLinearColor(1.0f, 0.62f, 0.16f) : FLinearColor(0.55f, 0.34f, 0.12f), GaugeBackingColor, Border, S);
+		const int32 TorpAmmo = Pawn->GetTorpedoAmmo();
+		const int32 TorpMax = FMath::Max(1, Pawn->GetMaxTorpedoes());
+		const float ReloadRem = Pawn->GetTorpedoReloadRemainingSec();
+		const float ReloadProg = Pawn->GetTorpedoCooldownProgress();
+		const float ResupplyFlash = Pawn->GetResupplyFlashAlpha();
+		const FLinearColor AmberReady(1.0f, 0.68f, 0.16f, 0.98f);
+		const FLinearColor AmberDim(0.42f, 0.26f, 0.09f, 0.75f);
+
+		// Pointed amber warhead icons
+		const float IconW = 24.0f * S;
+		const float IconH = 12.0f * S;
+		const float IconGap = 8.0f * S;
+		const float TipLen = 6.0f * S;
+		for (int32 i = 0; i < TorpMax; ++i)
+		{
+			const float Ix = PanelX + Pad + static_cast<float>(i) * (IconW + IconGap);
+			const float Iy = OrdRowY + 2.0f * S;
+			const bool bReady = (i < TorpAmmo);
+			const float BodyW = IconW - TipLen;
+			DrawRect(FLinearColor(0.06f, 0.08f, 0.13f, 0.90f), Ix, Iy, BodyW, IconH);
+			if (bReady)
+			{
+				DrawRect(AmberReady, Ix + 1.0f * S, Iy + 1.0f * S, BodyW - 1.0f * S, IconH - 2.0f * S);
+			}
+			else if (i == TorpAmmo && ReloadProg > 0.01f)
+			{
+				DrawRect(FLinearColor(0.85f, 0.50f, 0.12f, 0.85f), Ix + 1.0f * S, Iy + 1.0f * S, (BodyW - 1.0f * S) * FMath::Clamp(ReloadProg, 0.0f, 1.0f), IconH - 2.0f * S);
+			}
+			const FLinearColor OutlineCol = bReady ? AmberReady : AmberDim;
+			const float MidY = Iy + IconH * 0.5f;
+			DrawLine(Ix, Iy, Ix + BodyW, Iy, OutlineCol, 1.4f * S);
+			DrawLine(Ix, Iy + IconH, Ix + BodyW, Iy + IconH, OutlineCol, 1.4f * S);
+			DrawLine(Ix, Iy, Ix, Iy + IconH, OutlineCol, 1.4f * S);
+			DrawLine(Ix + BodyW, Iy, Ix + IconW, MidY, OutlineCol, 1.6f * S);
+			DrawLine(Ix + BodyW, Iy + IconH, Ix + IconW, MidY, OutlineCol, 1.6f * S);
+			if (bReady)
+			{
+				DrawLine(Ix + BodyW, MidY, Ix + IconW - 1.5f * S, MidY, AmberReady, 3.0f * S);
+			}
+		}
+
+		const FString TorpLabel = FString::Printf(TEXT("TORP %d/%d"), TorpAmmo, TorpMax);
+		const float LabelX = PanelX + Pad + static_cast<float>(TorpMax) * (IconW + IconGap) + 4.0f * S;
+		DrawGaugeText(TorpLabel, TorpAmmo > 0 ? AmberReady : FLinearColor(0.75f, 0.45f, 0.25f, 0.92f), LabelX, OrdRowY, 0.84f * S);
+
+		if (ResupplyFlash > 0.02f)
+		{
+			DrawRightAlignedText(TEXT("RESUPPLIED"), FLinearColor(0.24f, 1.0f, 0.62f, 0.98f), InnerRightX, OrdRowY + 1.0f * S, 0.76f * S);
+		}
+		else if (TorpAmmo < TorpMax && ReloadRem > 0.05f)
+		{
+			DrawRightAlignedText(FString::Printf(TEXT("RELOAD %.0fs"), ReloadRem), FLinearColor(0.95f, 0.78f, 0.36f, 0.92f), InnerRightX, OrdRowY + 1.0f * S, 0.76f * S);
+		}
+		else if (TorpAmmo < TorpMax)
+		{
+			DrawRightAlignedText(TEXT("RESUPPLY"), FLinearColor(1.0f, 0.72f, 0.26f, 0.92f), InnerRightX, OrdRowY + 1.0f * S, 0.76f * S);
+		}
+	}
+	else
+	{
+		const int32 Ammo = Pawn->GetMissileAmmo();
+		const int32 MaxAmmo = Pawn->GetMaxMissiles();
+		const float Gap = 5.0f * S;
+		const float TubeW = (BarW - Gap * static_cast<float>(MaxAmmo - 1)) / static_cast<float>(FMath::Max(1, MaxAmmo));
+		for (int32 i = 0; i < MaxAmmo; ++i)
+		{
+			const float Tx = PanelX + Pad + static_cast<float>(i) * (TubeW + Gap);
+			const bool bReady = (i < Ammo);
+			const float Ratio = bReady ? 1.0f : ((i == Ammo) ? Pawn->GetMissileRegenProgress() : 0.0f);
+			DrawProgressBar(Tx, OrdRowY + 1.0f * S, TubeW, 12.0f * S, Ratio, bReady ? FLinearColor(1.0f, 0.62f, 0.16f) : FLinearColor(0.55f, 0.34f, 0.12f), GaugeBackingColor, Border, S);
+		}
+	}
+}
+
+void ASpaceArenaHud::DrawControlsStrip(const ASpaceArenaPawn* Pawn, UFont* Font, float S)
+{
+	struct FControlPair
+	{
+		FString Key;
+		FString Action;
+		bool bAmber = false;
+	};
+
+	TArray<FControlPair> Pairs;
+	if (Pawn->IsCarriersAssault())
+	{
+		Pairs = {
+			{ TEXT("LMB"), TEXT("Laser"), false },
+			{ TEXT("RMB"), TEXT("Missile/Torp"), false },
+			{ TEXT("W/S"), TEXT("Throttle"), false },
+			{ TEXT("Shift"), TEXT("Boost"), false },
+			{ TEXT("T"), TEXT("Ship"), false },
+			{ TEXT("R"), TEXT("Capital"), false },
+			{ TEXT("Y"), TEXT("Reticle"), false },
+			{ TEXT("H"), TEXT("Threat"), false },
+			{ TEXT("M"), TEXT("Match"), false },
+			{ TEXT("V"), TEXT("View"), false },
+			{ TEXT("Esc"), TEXT("Menu"), false },
+		};
+	}
+	else
+	{
+		Pairs = {
+			{ TEXT("LMB"), TEXT("Laser"), false },
+			{ TEXT("RMB"), TEXT("Missile"), false },
+			{ TEXT("W/S"), TEXT("Throttle"), false },
+			{ TEXT("Shift"), TEXT("Boost"), false },
+			{ TEXT("T"), TEXT("Target"), false },
+			{ TEXT("Y"), TEXT("Reticle"), false },
+			{ TEXT("M"), TEXT("Match"), false },
+			{ TEXT("V"), TEXT("View"), false },
+			{ TEXT("Esc"), TEXT("Menu"), false },
+		};
+	}
+	if (Pawn->IsMouseYInverted())
+	{
+		Pairs.Add({ TEXT("I"), TEXT("Invert Y: ON"), true });
 	}
 
-	// Bottom controls strip
-	const bool bInvertY = Pawn->IsMouseYInverted();
-	const FString TargetKeys = Pawn->IsCarriersAssault()
-		? TEXT("T Ship | R Capital | Y Reticle | H Threat")
-		: TEXT("T Target | Y Reticle");
-	const FString Hint = FString::Printf(
-		TEXT("W/S Throttle | A/D Turn | %s | M Match | Shift Boost | LMB Laser | RMB Missile | [I] Invert Y%s | V View | Esc Menu"),
-		*TargetKeys,
-		bInvertY ? TEXT(": ON") : TEXT("")
-	);
-	const float HintW = FMath::Min(1160.0f * S, Canvas->SizeX - 40.0f * S);
-	const float HintH = 22.0f * S;
-	const float HintX = (Canvas->SizeX - HintW) * 0.5f;
-	const float HintY = Canvas->SizeY - HintH - 10.0f * S;
-	DrawRect(FLinearColor(0.02f, 0.04f, 0.09f, 0.78f), HintX, HintY, HintW, HintH);
-	DrawGaugeText(
-		Hint,
-		bInvertY ? FLinearColor(1.0f, 0.88f, 0.55f) : FLinearColor(0.78f, 0.88f, 0.96f),
-		HintX + 16.0f * S, HintY + 4.0f * S, 0.86f * S
-	);
+	const float BarH = 34.0f * S;
+	const float BarY = Canvas->SizeY - BarH;
+	DrawRect(FLinearColor(0.015f, 0.025f, 0.055f, 0.88f), 0.0f, BarY, Canvas->SizeX, BarH);
+	DrawRect(FLinearColor(0.24f, 0.42f, 0.56f, 0.35f), 0.0f, BarY, Canvas->SizeX, FMath::Max(1.0f, S));
+
+	const FLinearColor KeyCyan(0.32f, 0.90f, 1.0f, 1.0f);
+	const FLinearColor ActionWhite(0.95f, 0.97f, 1.0f, 1.0f);
+	const FLinearColor SepCol(0.45f, 0.56f, 0.68f, 0.55f);
+	const FLinearColor InvertAmber(1.0f, 0.78f, 0.28f, 1.0f);
+
+	const FString SpaceStr = TEXT(" ");
+	const FString SepStr = TEXT("  |  ");
+	const float BaseScale = 0.88f * S;
+
+	auto MeasureTotalWidth = [&](float Scale, float& OutMaxH) -> float
+	{
+		float TotalW = 0.0f;
+		OutMaxH = 0.0f;
+		float SW = 0.0f, SH = 0.0f;
+		GetTextSize(SpaceStr, SW, SH, Font, Scale);
+		float SepW = 0.0f, SepH = 0.0f;
+		GetTextSize(SepStr, SepW, SepH, Font, Scale);
+		OutMaxH = FMath::Max(SH, SepH);
+		for (int32 i = 0; i < Pairs.Num(); ++i)
+		{
+			if (i > 0)
+			{
+				TotalW += SepW;
+			}
+			float KW = 0.0f, KH = 0.0f;
+			float AW = 0.0f, AH = 0.0f;
+			GetTextSize(Pairs[i].Key, KW, KH, Font, Scale);
+			GetTextSize(Pairs[i].Action, AW, AH, Font, Scale);
+			TotalW += KW + SW + AW;
+			OutMaxH = FMath::Max(OutMaxH, FMath::Max(KH, AH));
+		}
+		return TotalW;
+	};
+
+	float TextH = 0.0f;
+	float TotalW = MeasureTotalWidth(BaseScale, TextH);
+	const float MaxAvailW = FMath::Max(100.0f, Canvas->SizeX - 24.0f * S);
+	float Scale = BaseScale;
+	if (TotalW > MaxAvailW && TotalW > 1.0f)
+	{
+		Scale = BaseScale * (MaxAvailW / TotalW);
+		TotalW = MeasureTotalWidth(Scale, TextH);
+	}
+
+	float CursorX = (Canvas->SizeX - TotalW) * 0.5f;
+	const float TextY = BarY + (BarH - TextH) * 0.5f;
+	float SW = 0.0f, SH = 0.0f;
+	GetTextSize(SpaceStr, SW, SH, Font, Scale);
+	float SepW = 0.0f, SepH = 0.0f;
+	GetTextSize(SepStr, SepW, SepH, Font, Scale);
+
+	for (int32 i = 0; i < Pairs.Num(); ++i)
+	{
+		if (i > 0)
+		{
+			DrawText(SepStr, SepCol, CursorX, TextY, Font, Scale);
+			CursorX += SepW;
+		}
+		const FLinearColor KCol = Pairs[i].bAmber ? InvertAmber : KeyCyan;
+		const FLinearColor ACol = Pairs[i].bAmber ? InvertAmber : ActionWhite;
+		float KW = 0.0f, KH = 0.0f;
+		float AW = 0.0f, AH = 0.0f;
+		GetTextSize(Pairs[i].Key, KW, KH, Font, Scale);
+		GetTextSize(Pairs[i].Action, AW, AH, Font, Scale);
+		DrawText(Pairs[i].Key, KCol, CursorX, TextY, Font, Scale);
+		CursorX += KW + SW;
+		DrawText(Pairs[i].Action, ACol, CursorX, TextY, Font, Scale);
+		CursorX += AW;
+	}
 }
 
 void ASpaceArenaHud::DrawTopBar(
@@ -2591,16 +2793,19 @@ void ASpaceArenaHud::DrawGravidar(
 	DrawLine(CenterX, CenterY - Ry, CenterX, CenterY + Ry, DimRing, 1.0f * S);
 	DrawLine(CenterX, CenterY, CenterX - Rx * 0.45f, CenterY - Ry * 0.90f, FLinearColor(0.24f, 0.95f, 1.0f, 0.42f), 1.3f * S);
 	DrawLine(CenterX, CenterY, CenterX + Rx * 0.45f, CenterY - Ry * 0.90f, FLinearColor(0.24f, 0.95f, 1.0f, 0.42f), 1.3f * S);
-	DrawRect(FLinearColor(0.28f, 0.96f, 1.0f), CenterX - 2.5f * S, CenterY - 2.5f * S, 5.0f * S, 5.0f * S);
+	// Center player chevron
+	DrawLine(CenterX, CenterY - 5.0f * S, CenterX - 4.5f * S, CenterY + 3.5f * S, FLinearColor(0.95f, 0.98f, 1.0f, 0.98f), 1.8f * S);
+	DrawLine(CenterX, CenterY - 5.0f * S, CenterX + 4.5f * S, CenterY + 3.5f * S, FLinearColor(0.95f, 0.98f, 1.0f, 0.98f), 1.8f * S);
 
 	const FVector LocalPos = Pawn->GetActorLocation();
 	const FQuat InvShipQuat = Pawn->GetShipQuat().Inverse();
+	const float RangeCm = Pawn->IsCarriersAssault() ? CarriersGravidarRangeCm : GravidarRangeCm;
 
 	auto PlotBlip = [&](const FVector& WorldPos, const FLinearColor& Color, float SizePx, bool bLocked)
 	{
 		const FVector RelLocal = InvShipQuat.RotateVector(WorldPos - LocalPos);
 		// UE ship local: +X forward (screen -Y), +Y right (screen +X), +Z up (elevation stalk -Y)
-		FVector2D Planar(RelLocal.Y / GravidarRangeCm, -RelLocal.X / GravidarRangeCm);
+		FVector2D Planar(RelLocal.Y / RangeCm, -RelLocal.X / RangeCm);
 		const float PlanarLen = Planar.Size();
 		if (PlanarLen > 1.0f)
 		{
@@ -2608,7 +2813,7 @@ void ASpaceArenaHud::DrawGravidar(
 		}
 		const float BaseX = CenterX + Planar.X * Rx;
 		const float BaseY = CenterY + Planar.Y * Ry;
-		const float ElevPx = FMath::Clamp(RelLocal.Z / (GravidarRangeCm * 0.55f), -1.0f, 1.0f) * ElevSpan;
+		const float ElevPx = FMath::Clamp(RelLocal.Z / (RangeCm * 0.55f), -1.0f, 1.0f) * ElevSpan;
 		const float BlipY = BaseY - ElevPx;
 
 		// Vertical elevation stalk connecting disc plane to blip
@@ -2668,8 +2873,6 @@ void ASpaceArenaHud::DrawGravidar(
 			: FLinearColor(1.0f, 0.24f, 0.24f, 0.98f);
 		PlotBlip(Disp.PositionCm, Col, 5.0f * S, Entity.Id == LockedId);
 	}
-
-	DrawText(TEXT("GRAVIDAR 600M"), FLinearColor(0.45f, 0.86f, 0.98f, 0.86f), CenterX - 44.0f * S, CenterY + Ry + 4.0f * S, Font, 0.78f * S);
 }
 
 void ASpaceArenaHud::DrawFs2SeekerLockIndicator(const ASpaceArenaPawn* Pawn, APlayerController* PC, UFont* Font, float S)
@@ -2760,7 +2963,6 @@ void ASpaceArenaHud::DrawCarrierAssaultHud(const ASpaceArenaPawn* Pawn, UFont* F
 	using namespace SpaceArenaAssault;
 	const FCarrierAssaultHud& Battle = Pawn->GetAssaultHud();
 	const int32 LocalTeam = Pawn->GetLocalTeam();
-	const int32 EnemyTeam = LocalTeam == 1 ? 2 : 1;
 	const FLinearColor AuroraCol(0.34f, 0.76f, 1.0f);
 	const FLinearColor BastionCol(1.0f, 0.48f, 0.22f);
 	const FLinearColor Ink(0.88f, 0.96f, 1.0f);
@@ -2769,38 +2971,56 @@ void ASpaceArenaHud::DrawCarrierAssaultHud(const ASpaceArenaPawn* Pawn, UFont* F
 	const FCarrierAssaultHudLayout Layout = ComputeCarrierAssaultHudLayout(
 		Canvas->SizeX, Canvas->SizeY, S, Pawn->IsCockpitView(), Pawn->IsUsing3DCockpit());
 
-	// Battle bar: 3-row layout (labels + pips, core HP bars, centered objective)
+	// Top Carrier Assault banner: AURORA 84%   06:42   78% BASTION + Core HP bars + centered white objective
 	const float BarX = Layout.TopBannerRect.MinX;
 	const float BarY = Layout.TopBannerRect.MinY;
 	const float BarW = Layout.TopBannerRect.MaxX - Layout.TopBannerRect.MinX;
 	const float BarH = Layout.TopBannerRect.MaxY - Layout.TopBannerRect.MinY;
-	DrawRect(FLinearColor(0.03f, 0.05f, 0.11f, 0.72f), BarX, BarY, BarW, BarH);
+	DrawRect(FLinearColor(0.02f, 0.04f, 0.09f, 0.78f), BarX, BarY, BarW, BarH);
 	for (int32 Team = 1; Team <= 2; ++Team)
 	{
 		const bool bLeft = Team == 1;
 		const FLinearColor Col = bLeft ? AuroraCol : BastionCol;
 		const FHudRect& HpRect = bLeft ? Layout.AuroraHpBarRect : Layout.BastionHpBarRect;
-		const float X = HpRect.MinX;
-		DrawText(bLeft ? TEXT("AURORA") : TEXT("BASTION"), Col, X, BarY + 6.0f * S, Font, 0.95f * S);
-		for (int32 Pip = 0; Pip < Battle.Stage1Total[Team]; ++Pip)
+		const int32 CorePct = FMath::Clamp(FMath::RoundToInt(Battle.CoreHp[Team] * 100.0f), 0, 100);
+		const FString PctText = FString::Printf(TEXT("%d%%"), CorePct);
+		const FString TeamName = bLeft ? TEXT("AURORA") : TEXT("BASTION");
+		const float HeaderScale = 0.96f * S;
+		const float HeaderY = BarY + 6.0f * S;
+		float PctW = 0.0f, PctH = 0.0f;
+		GetTextSize(PctText, PctW, PctH, Font, HeaderScale);
+
+		if (bLeft)
 		{
-			const FLinearColor PipCol = Pip < Battle.Stage1Alive[Team] ? Col : FLinearColor(0.25f, 0.25f, 0.28f, 0.8f);
-			DrawRect(PipCol, X + 70.0f * S + Pip * 16.0f * S, BarY + 8.0f * S, 11.0f * S, 11.0f * S);
+			DrawText(TeamName, Col, HpRect.MinX, HeaderY, Font, HeaderScale);
+			DrawText(PctText, FLinearColor::White, HpRect.MaxX - PctW, HeaderY, Font, HeaderScale);
 		}
+		else
+		{
+			float NameW = 0.0f, NameH = 0.0f;
+			GetTextSize(TeamName, NameW, NameH, Font, HeaderScale);
+			DrawText(PctText, FLinearColor::White, HpRect.MinX, HeaderY, Font, HeaderScale);
+			DrawText(TeamName, Col, HpRect.MaxX - NameW, HeaderY, Font, HeaderScale);
+		}
+
 		DrawProgressBar(HpRect.MinX, HpRect.MinY, HpRect.MaxX - HpRect.MinX, HpRect.MaxY - HpRect.MinY,
 			Battle.CoreHp[Team], Col, FLinearColor(0.05f, 0.06f, 0.1f, 0.9f), Col, S);
 	}
 	const int32 Secs = FMath::Max(0, FMath::CeilToInt(Battle.RemainingSecs));
-	DrawText(FString::Printf(TEXT("%02d:%02d"), Secs / 60, Secs % 60), Ink, HalfW - 22.0f * S, BarY + 6.0f * S, Font, 1.25f * S);
-	const bool bEnemyShielded = LocalTeam > 0 && Battle.Stage1Alive[EnemyTeam] > 0;
-	const FString Objective = bEnemyShielded ? TEXT("DESTROY [1] SHIELD GEN + TURRETS") : TEXT("HIT THE [2] CORE");
+	const FString TimerText = FString::Printf(TEXT("%02d:%02d"), Secs / 60, Secs % 60);
+	const float TimerScale = 1.22f * S;
+	float TimerW = 0.0f, TimerH = 0.0f;
+	GetTextSize(TimerText, TimerW, TimerH, Font, TimerScale);
+	DrawText(TimerText, FLinearColor::White, HalfW - TimerW * 0.5f, BarY + 4.0f * S, Font, TimerScale);
+
+	const FString Objective = TEXT("OBJECTIVE: DESTROY ENEMY CARRIER CORE — ANY TARGET ORDER");
 	const float ObjScale = 0.85f * S;
 	float ObjW = 0.0f;
 	float ObjH = 0.0f;
-	Canvas->TextSize(Font, Objective, ObjW, ObjH);
-	DrawText(Objective, FLinearColor(1.0f, 0.82f, 0.30f), HalfW - 0.5f * ObjW * ObjScale, Layout.ObjectiveRowY, Font, ObjScale);
+	GetTextSize(Objective, ObjW, ObjH, Font, ObjScale);
+	DrawText(Objective, FLinearColor(0.95f, 0.97f, 1.0f, 0.96f), HalfW - ObjW * 0.5f, Layout.ObjectiveRowY, Font, ObjScale);
 
-	// [1] / [2] markers (hostile) and PROTECT markers (friendly), with edge chevrons when off screen
+	// Subsystem markers (hostile) and PROTECT markers (friendly), with edge chevrons when off screen
 	APlayerController* PC = GetOwningPlayerController();
 	TArray<FDisplayedRemoteShip> Markers;
 	Pawn->GatherAssaultMarkers(Markers);
@@ -2815,7 +3035,7 @@ void ASpaceArenaHud::DrawCarrierAssaultHud(const ASpaceArenaPawn* Pawn, UFont* F
 		FLinearColor Col = FLinearColor(1.0f, 0.82f, 0.30f);
 		if (Marker.bIsFriendly)
 		{
-			Tag = Marker.EntityKind == Core ? TEXT("PROTECT [2]") : TEXT("PROTECT [1]");
+			Tag = Marker.EntityKind == Core ? TEXT("PROTECT CORE") : TEXT("PROTECT SUBSYSTEM");
 			Col = FLinearColor(0.30f, 1.0f, 0.62f);
 		}
 		else if (Marker.EntityKind == Torpedo)
@@ -2830,11 +3050,11 @@ void ASpaceArenaHud::DrawCarrierAssaultHud(const ASpaceArenaPawn* Pawn, UFont* F
 		}
 		else if (Marker.EntityKind == Core)
 		{
-			Tag = Pawn->IsEnemyStage1Alive() ? TEXT("[2] CORE — SHIELDED") : TEXT("[2] CORE");
+			Tag = TEXT("CARRIER CORE");
 		}
 		else
 		{
-			Tag = TEXT("[1] ") + FString(Marker.EntityKind == ShieldGen ? TEXT("SHIELD GEN") : TEXT("TURRET"));
+			Tag = Marker.EntityKind == ShieldGen ? TEXT("SHIELD GEN") : TEXT("TURRET");
 		}
 
 		FVector2D Screen;
@@ -2863,11 +3083,13 @@ void ASpaceArenaHud::DrawCarrierAssaultHud(const ASpaceArenaPawn* Pawn, UFont* F
 			FString DisplayTag = Tag;
 			if (bSelected)
 			{
-				DisplayTag = (LockProg >= 1.0f)
-					? FString::Printf(TEXT("%s [TORP LOCK]"), *Tag)
-					: (LockProg > 0.02f
+				const bool bSeekerLocked = !Marker.bIsFriendly && (Pawn->IsMissileLocked() || LockProg >= 1.0f);
+				if (!bSeekerLocked)
+				{
+					DisplayTag = (LockProg > 0.02f)
 						? FString::Printf(TEXT("%s [LOCK %d%%]"), *Tag, FMath::RoundToInt(LockProg * 100.0f))
-						: FString::Printf(TEXT("%s [LOCKED]"), *Tag));
+						: FString::Printf(TEXT("%s [LOCKED]"), *Tag);
+				}
 			}
 			DrawText(DisplayTag, MarkerCol, Screen.X + (bSelected ? 19.0f : 14.0f) * S, Screen.Y - 7.0f * S, Font, (bSelected ? 0.95f : 0.85f) * S);
 			if (Marker.MaxHp > 0.0f)
@@ -2904,26 +3126,6 @@ void ASpaceArenaHud::DrawCarrierAssaultHud(const ASpaceArenaPawn* Pawn, UFont* F
 		}
 	}
 
-	// Torpedo rack block
-	const float RackX = Layout.TorpedoRackRect.MinX;
-	const float RackY = Layout.TorpedoRackRect.MinY;
-	const float RackW = Layout.TorpedoRackRect.MaxX - Layout.TorpedoRackRect.MinX;
-	const float RackH = Layout.TorpedoRackRect.MaxY - Layout.TorpedoRackRect.MinY;
-	DrawRect(FLinearColor(0.03f, 0.05f, 0.11f, 0.72f), RackX, RackY, RackW, RackH);
-	DrawText(FString::Printf(TEXT("TORPEDOES %d/%d"), Pawn->GetTorpedoAmmo(), Pawn->GetMaxTorpedoes()), Ink, RackX + 10.0f * S, RackY + 6.0f * S, Font, 1.05f * S);
-	const float Reload = Pawn->GetTorpedoReloadRemainingSec();
-	DrawProgressBar(RackX + 10.0f * S, RackY + 30.0f * S, RackW - 20.0f * S, 8.0f * S, Pawn->GetTorpedoCooldownProgress(), FLinearColor(1.0f, 0.62f, 0.2f), FLinearColor(0.05f, 0.06f, 0.1f, 0.9f), FLinearColor(1.0f, 0.62f, 0.2f), S);
-	DrawText(Reload > 0.0f ? FString::Printf(TEXT("RELOADING %.0fs"), Reload) : FString(TEXT("READY")), Ink, RackX + 10.0f * S, RackY + 42.0f * S, Font, 0.8f * S);
-	if (Pawn->GetResupplyFlashAlpha() > 0.02f)
-	{
-		DrawText(TEXT("RESUPPLIED"), FLinearColor(0.30f, 1.0f, 0.62f, Pawn->GetResupplyFlashAlpha()), RackX + 120.0f * S, RackY + 42.0f * S, Font, 0.9f * S);
-	}
-	else if (Pawn->GetTorpedoAmmo() < Pawn->GetMaxTorpedoes() && Pawn->IsNearResupply() == false)
-	{
-		DrawText(TEXT("RESUPPLY NEAR CARRIER"), FLinearColor(1.0f, 0.82f, 0.30f), RackX + 10.0f * S, RackY + 58.0f * S, Font, 0.8f * S);
-	}
-	DrawText(TEXT("[H] THREAT"), FLinearColor(0.6f, 0.7f, 0.8f), RackX + RackW - 90.0f * S, RackY + 58.0f * S, Font, 0.75f * S);
-
 	// Hit feedback label under the crosshair
 	if (Pawn->GetHitFeedbackAlpha() > 0.02f)
 	{
@@ -2932,7 +3134,6 @@ void ASpaceArenaHud::DrawCarrierAssaultHud(const ASpaceArenaPawn* Pawn, UFont* F
 		{
 		case EHitFeedback::Shield: Col = FLinearColor(0.25f, 0.8f, 1.0f); break;
 		case EHitFeedback::Subsystem: Col = FLinearColor(1.0f, 0.82f, 0.30f); break;
-		case EHitFeedback::DeflectedShielded: Col = FLinearColor(0.45f, 0.6f, 1.0f); break;
 		case EHitFeedback::DeflectedArmor: Col = FLinearColor(0.7f, 0.7f, 0.72f); break;
 		default: break;
 		}
@@ -2955,6 +3156,399 @@ void ASpaceArenaHud::DrawCarrierAssaultHud(const ASpaceArenaPawn* Pawn, UFont* F
 		DrawText(bDraw ? TEXT("DRAW") : (bWon ? TEXT("VICTORY") : TEXT("DEFEAT")), Col, HalfW - 90.0f * S, HalfH - 55.0f * S, Font, 3.2f * S);
 		DrawText(FString::Printf(TEXT("NEXT SORTIE IN %d"), FMath::CeilToInt(Battle.NextSortieSecs)), Ink, HalfW - 80.0f * S, HalfH + 30.0f * S, Font, 1.3f * S);
 	}
+
+	// Floating translucent ghost cross-section hologram when targeting a capital ship subsystem
+	FDisplayedRemoteShip LockedSub;
+	if (!Battle.bRoundOver && Pawn->GetLockedTargetId() >= 0
+		&& Pawn->TryGetDisplayedRemoteShip(Pawn->GetLockedTargetId(), LockedSub)
+		&& IsSubsystem(LockedSub.EntityKind))
+	{
+		DrawCarrierGhostHologram(
+			Pawn,
+			LockedSub,
+			FVector2D(Layout.GhostHoloRect.MinX, Layout.GhostHoloRect.MinY),
+			FVector2D(Layout.GhostHoloRect.MaxX - Layout.GhostHoloRect.MinX, Layout.GhostHoloRect.MaxY - Layout.GhostHoloRect.MinY),
+			Font,
+			S
+		);
+	}
+}
+
+UTexture2D* ASpaceArenaHud::GetCarrierHoloTexture(bool bBastion)
+{
+	if (bBastion)
+	{
+		if (!bTriedLoadBastionHolo)
+		{
+			bTriedLoadBastionHolo = true;
+			const FString Path = FPaths::ProjectContentDir() / TEXT("UI/HologramBastion.png");
+			BastionHoloTexture = FImageUtils::ImportFileAsTexture2D(Path);
+		}
+		return BastionHoloTexture;
+	}
+	if (!bTriedLoadAuroraHolo)
+	{
+		bTriedLoadAuroraHolo = true;
+		const FString Path = FPaths::ProjectContentDir() / TEXT("UI/HologramAurora.png");
+		AuroraHoloTexture = FImageUtils::ImportFileAsTexture2D(Path);
+	}
+	return AuroraHoloTexture;
+}
+
+void ASpaceArenaHud::DrawCarrierGhostHologram(
+	const ASpaceArenaPawn* Pawn,
+	const FDisplayedRemoteShip& LockedSubsystem,
+	const FVector2D& HoloOrigin,
+	const FVector2D& HoloSize,
+	UFont* Font,
+	float S
+)
+{
+	using namespace SpaceArenaAssault;
+
+	const int32 CarrierTeam = LockedSubsystem.Team;
+	const bool bBastion = (CarrierTeam == 2);
+	TArray<FDisplayedRemoteShip> Subsystems;
+	Pawn->GatherCarrierSubsystems(CarrierTeam, Subsystems);
+	if (Subsystems.Num() == 0)
+	{
+		return;
+	}
+
+	const float HoloX = HoloOrigin.X;
+	const float HoloY = HoloOrigin.Y;
+	const float HoloW = HoloSize.X;
+
+	const float TimeSec = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0f;
+	const float Pulse = 0.72f + 0.28f * FMath::Sin(TimeSec * 5.2f);
+	const FTexture* WhiteTex = (Canvas->DefaultTexture && Canvas->DefaultTexture->GetResource())
+		? Canvas->DefaultTexture->GetResource()
+		: nullptr;
+
+	auto DrawOpticalLabel = [&](const FString& Text, const FLinearColor& Col, float X, float Y, float Scale)
+	{
+		const FLinearColor Shadow(0.01f, 0.02f, 0.05f, 0.85f);
+		DrawText(Text, Shadow, X + 1.2f, Y + 1.2f, Font, Scale);
+		DrawText(Text, Shadow, X - 0.8f, Y + 0.8f, Font, Scale);
+		DrawText(Text, Col, X, Y, Font, Scale);
+	};
+
+	auto DrawFilledDisc = [&](float Cx, float Cy, float Radius, const FLinearColor& CenterCol, const FLinearColor& EdgeCol, int32 Segs = 24)
+	{
+		if (!WhiteTex || Radius <= 0.1f)
+		{
+			return;
+		}
+		TArray<FCanvasUVTri> Tris;
+		Tris.Reserve(Segs);
+		const FVector2D Center(Cx, Cy);
+		const float Step = (2.0f * PI) / static_cast<float>(Segs);
+		for (int32 i = 0; i < Segs; ++i)
+		{
+			const float A0 = Step * static_cast<float>(i);
+			const float A1 = Step * static_cast<float>(i + 1);
+			FCanvasUVTri Tri;
+			Tri.V0_Pos = Center;
+			Tri.V1_Pos = FVector2D(Cx + FMath::Cos(A0) * Radius, Cy + FMath::Sin(A0) * Radius);
+			Tri.V2_Pos = FVector2D(Cx + FMath::Cos(A1) * Radius, Cy + FMath::Sin(A1) * Radius);
+			Tri.V0_UV = FVector2D(0.5f, 0.5f);
+			Tri.V1_UV = FVector2D(0.5f, 0.5f);
+			Tri.V2_UV = FVector2D(0.5f, 0.5f);
+			Tri.V0_Color = CenterCol;
+			Tri.V1_Color = EdgeCol;
+			Tri.V2_Color = EdgeCol;
+			Tris.Add(Tri);
+		}
+		FCanvasTriangleItem Item(Tris, WhiteTex);
+		Item.BlendMode = SE_BLEND_Translucent;
+		Canvas->DrawItem(Item);
+	};
+
+	auto DrawFilledDiamond = [&](float Cx, float Cy, float Radius, const FLinearColor& Col)
+	{
+		if (!WhiteTex || Radius <= 0.1f)
+		{
+			return;
+		}
+		const FVector2D Top(Cx, Cy - Radius);
+		const FVector2D Right(Cx + Radius, Cy);
+		const FVector2D Bot(Cx, Cy + Radius);
+		const FVector2D Left(Cx - Radius, Cy);
+		TArray<FCanvasUVTri> Tris;
+		Tris.Reserve(2);
+		FCanvasUVTri T0, T1;
+		T0.V0_Pos = Top; T0.V1_Pos = Right; T0.V2_Pos = Bot;
+		T0.V0_Color = T0.V1_Color = T0.V2_Color = Col;
+		T1.V0_Pos = Top; T1.V1_Pos = Bot; T1.V2_Pos = Left;
+		T1.V0_Color = T1.V1_Color = T1.V2_Color = Col;
+		Tris.Add(T0);
+		Tris.Add(T1);
+		FCanvasTriangleItem Item(Tris, WhiteTex);
+		Item.BlendMode = SE_BLEND_Translucent;
+		Canvas->DrawItem(Item);
+	};
+
+	const bool bHostile = !LockedSubsystem.bIsFriendly;
+	const FLinearColor AccentCol = bHostile
+		? FLinearColor(1.0f, 0.44f, 0.32f, 0.98f)
+		: FLinearColor(0.38f, 0.88f, 1.0f, 0.98f);
+	const FLinearColor RuleCol(0.46f, 0.72f, 0.84f, 0.42f);
+	const FLinearColor InkWhite(0.96f, 0.98f, 1.0f, 0.98f);
+
+	// Header: ◆ BASTION  / HOSTILE CARRIER ————————
+	const float HeaderY = HoloY;
+	DrawFilledDiamond(HoloX + 7.0f * S, HeaderY + 8.5f * S, 5.2f * S, AccentCol);
+	const FString ShipName = bBastion ? TEXT("BASTION") : TEXT("AURORA");
+	const FString RoleText = bHostile ? TEXT("  / HOSTILE CARRIER") : TEXT("  / FRIENDLY CARRIER");
+	const float NameScale = 1.02f * S;
+	const float RoleScale = 0.78f * S;
+	DrawOpticalLabel(ShipName, InkWhite, HoloX + 18.0f * S, HeaderY, NameScale);
+
+	float NameW = 0.0f, NameH = 0.0f, RoleW = 0.0f, RoleH = 0.0f;
+	Canvas->StrLen(Font, ShipName, NameW, NameH);
+	Canvas->StrLen(Font, RoleText, RoleW, RoleH);
+	const float RoleX = HoloX + 18.0f * S + NameW * NameScale;
+	DrawOpticalLabel(RoleText, AccentCol, RoleX, HeaderY + 3.0f * S, RoleScale);
+
+	const float RuleStartX = RoleX + RoleW * RoleScale + 8.0f * S;
+	if (RuleStartX < HoloX + HoloW - 8.0f * S)
+	{
+		DrawLine(RuleStartX, HeaderY + 9.0f * S, HoloX + HoloW, HeaderY + 9.0f * S, RuleCol, 1.1f * S);
+	}
+
+	// Translucent ghost cross-section sprite (880x280 aspect ratio) with vertical callout breathing room
+	const float TopCalloutY = HoloY + 26.0f * S;
+	const float TopLineY = TopCalloutY + 17.0f * S;
+	const float SpriteW = HoloW;
+	const float SpriteH = SpriteW * (280.0f / 880.0f);
+	const float SpriteX = HoloX;
+	const float SpriteY = TopLineY + 22.0f * S;
+	const float BotLineY = SpriteY + SpriteH + 18.0f * S;
+	const float BotCalloutY = BotLineY + 5.0f * S;
+
+	if (UTexture2D* HoloTex = GetCarrierHoloTexture(bBastion))
+	{
+		DrawTexture(
+			HoloTex,
+			SpriteX,
+			SpriteY,
+			SpriteW,
+			SpriteH,
+			0.0f,
+			0.0f,
+			1.0f,
+			1.0f,
+			FLinearColor(1.0f, 1.0f, 1.0f, 0.96f),
+			BLEND_Translucent
+		);
+	}
+
+	// Exact anatomical socket UVs per hull matching the 880x280 cutaway sprites (stern left, bow right).
+	// Bastion (team 2): turrets aft (-420), core mid (-100), shield fore (+600).
+	// Aurora  (team 1): shield aft (-520), turrets mid-aft (-230), core fore (+350).
+	auto Socket = [&](float U, float V) -> FVector2D
+	{
+		return FVector2D(SpriteX + U * SpriteW, SpriteY + V * SpriteH);
+	};
+	const FVector2D PosPortTurret = bBastion
+		? Socket(245.0f / 880.0f, 79.0f / 280.0f)
+		: Socket(415.0f / 880.0f, 82.0f / 280.0f);
+	const FVector2D PosStbdTurret = bBastion
+		? Socket(265.0f / 880.0f, 224.0f / 280.0f)
+		: Socket(415.0f / 880.0f, 220.0f / 280.0f);
+	const FVector2D PosCore = bBastion
+		? Socket(460.0f / 880.0f, 148.0f / 280.0f)
+		: Socket(640.0f / 880.0f, 148.0f / 280.0f);
+	const FVector2D PosShield = bBastion
+		? Socket(752.0f / 880.0f, 148.0f / 280.0f)
+		: Socket(290.0f / 880.0f, 148.0f / 280.0f);
+
+	// Classify PORT (-Y local) vs STBD (+Y local) turrets geometrically via each hull's right vector.
+	const FVector HullRightDir = bBastion
+		? FVector(0.9510565, 0.309017, 0.0)
+		: FVector(0.0, 1.0, 0.0);
+	int64 PortTurretId = -1;
+	{
+		TArray<const FDisplayedRemoteShip*> Turrets;
+		const FDisplayedRemoteShip* CenterRef = nullptr;
+		for (const FDisplayedRemoteShip& Sub : Subsystems)
+		{
+			if (Sub.EntityKind == ShieldGen || Sub.EntityKind == Core)
+			{
+				CenterRef = &Sub;
+			}
+			else
+			{
+				Turrets.Add(&Sub);
+			}
+		}
+		if (Turrets.Num() >= 2)
+		{
+			const double Dot0 = FVector::DotProduct(Turrets[0]->PositionCm, HullRightDir);
+			const double Dot1 = FVector::DotProduct(Turrets[1]->PositionCm, HullRightDir);
+			PortTurretId = (Dot0 <= Dot1) ? Turrets[0]->EntityId : Turrets[1]->EntityId;
+		}
+		else if (Turrets.Num() == 1)
+		{
+			const bool bIsPort = !CenterRef
+				|| FVector::DotProduct(Turrets[0]->PositionCm - CenterRef->PositionCm, HullRightDir) <= 0.0;
+			if (bIsPort)
+			{
+				PortTurretId = Turrets[0]->EntityId;
+			}
+		}
+	}
+
+	FString LockedName = TEXT("SUBSYSTEM");
+	int32 LockedHpPct = 0;
+
+	for (const FDisplayedRemoteShip& Sub : Subsystems)
+	{
+		FVector2D NodePos = PosCore;
+		FString Name;
+		bool bTop = true;
+		bool bLeft = true;
+
+		if (Sub.EntityKind == ShieldGen)
+		{
+			NodePos = PosShield;
+			Name = TEXT("SHIELD GEN");
+			bTop = true;
+			bLeft = !bBastion;
+		}
+		else if (Sub.EntityKind == Core)
+		{
+			NodePos = PosCore;
+			Name = TEXT("REACTOR CORE");
+			bTop = false;
+			bLeft = false;
+		}
+		else if (Sub.EntityId == PortTurretId)
+		{
+			NodePos = PosPortTurret;
+			Name = TEXT("PORT TURRET");
+			bTop = true;
+			bLeft = bBastion;
+		}
+		else
+		{
+			NodePos = PosStbdTurret;
+			Name = TEXT("STBD TURRET");
+			bTop = false;
+			bLeft = true;
+		}
+
+		const bool bAlive = Sub.bAlive && Sub.Hp > 0.0f;
+		const float HpFrac = (Sub.MaxHp > 0.0f && bAlive) ? FMath::Clamp(Sub.Hp / Sub.MaxHp, 0.0f, 1.0f) : 0.0f;
+		const int32 HpPct = FMath::RoundToInt(HpFrac * 100.0f);
+		const bool bLocked = (Sub.EntityId == LockedSubsystem.EntityId);
+		if (bLocked)
+		{
+			LockedName = Name;
+			LockedHpPct = HpPct;
+		}
+
+		const FLinearColor DeadTextCol(0.76f, 0.86f, 0.94f, 0.86f);
+		const FLinearColor DeadLineCol(0.68f, 0.80f, 0.90f, 0.52f);
+		const FLinearColor AliveCol(1.0f, 0.56f, 0.24f, 0.98f);
+		const FLinearColor LockCol(1.0f, 0.84f, 0.30f, 1.0f);
+		const FLinearColor LabelCol = !bAlive ? DeadTextCol : (bLocked ? LockCol : AliveCol);
+		const FLinearColor LeaderCol = !bAlive
+			? DeadLineCol
+			: FLinearColor(LabelCol.R, LabelCol.G, LabelCol.B, 0.82f);
+
+		const FString LabelText = bAlive
+			? FString::Printf(TEXT("%s %d%%"), *Name, HpPct)
+			: FString::Printf(TEXT("%s 0%%"), *Name);
+		const float LabelScale = 0.82f * S;
+		float LabelW = 0.0f, LabelH = 0.0f;
+		Canvas->StrLen(Font, LabelText, LabelW, LabelH);
+		const float ScaledLabelW = LabelW * LabelScale;
+
+		const float LabelX = bLeft ? HoloX : (HoloX + HoloW - ScaledLabelW);
+		const float LabelY = bTop ? TopCalloutY : BotCalloutY;
+		// Top callouts underline below text; bottom callouts overline above text so leaders never cross text
+		const float BarY = bTop ? TopLineY : BotLineY;
+		float AnchorX = LabelX + ScaledLabelW * 0.5f;
+		if (Sub.EntityKind == ShieldGen)
+		{
+			AnchorX = FMath::Clamp(NodePos.X, LabelX + 6.0f * S, LabelX + ScaledLabelW - 6.0f * S);
+		}
+		else if (Sub.EntityKind == Core)
+		{
+			AnchorX = LabelX + ScaledLabelW * 0.22f;
+		}
+		else if (bTop)
+		{
+			AnchorX = LabelX + ScaledLabelW * 0.62f;
+		}
+		else
+		{
+			AnchorX = LabelX + ScaledLabelW * 0.62f;
+		}
+
+		// Clean horizontal bar + angled leader to anatomical socket
+		DrawLine(LabelX, BarY, LabelX + ScaledLabelW, BarY, LeaderCol, 1.25f * S);
+		DrawLine(AnchorX, BarY, NodePos.X, NodePos.Y, LeaderCol, 1.25f * S);
+		DrawOpticalLabel(LabelText, LabelCol, LabelX, LabelY, LabelScale);
+
+		// Live glowing subsystem node right over the cutaway socket
+		if (!bAlive)
+		{
+			const FLinearColor DeadDisc(0.04f, 0.07f, 0.11f, 0.90f);
+			DrawFilledDisc(NodePos.X, NodePos.Y, 6.8f * S, DeadDisc, DeadDisc, 20);
+			DrawEllipseOutline(NodePos.X, NodePos.Y, 6.8f * S, 6.8f * S, 20, FLinearColor(0.76f, 0.86f, 0.94f, 0.82f), 1.3f * S);
+			DrawLine(NodePos.X - 3.3f * S, NodePos.Y - 3.3f * S, NodePos.X + 3.3f * S, NodePos.Y + 3.3f * S, InkWhite, 1.5f * S);
+			DrawLine(NodePos.X + 3.3f * S, NodePos.Y - 3.3f * S, NodePos.X - 3.3f * S, NodePos.Y + 3.3f * S, InkWhite, 1.5f * S);
+		}
+		else if (bLocked)
+		{
+			// Fiery glowing core orb + golden pulsing target lock ring & diamond
+			const float HaloR = (19.0f + 3.0f * Pulse) * S;
+			DrawFilledDisc(NodePos.X, NodePos.Y, HaloR, FLinearColor(1.0f, 0.56f, 0.12f, 0.48f * Pulse), FLinearColor(1.0f, 0.35f, 0.05f, 0.0f), 28);
+			DrawFilledDisc(NodePos.X, NodePos.Y, 10.5f * S, FLinearColor(1.0f, 0.90f, 0.48f, 0.98f), FLinearColor(0.95f, 0.32f, 0.08f, 0.94f), 24);
+			DrawFilledDisc(NodePos.X, NodePos.Y, 4.5f * S, FLinearColor(1.0f, 0.99f, 0.90f, 1.0f), FLinearColor(1.0f, 0.82f, 0.34f, 0.92f), 16);
+			DrawEllipseOutline(NodePos.X, NodePos.Y, 12.2f * S, 12.2f * S, 24, FLinearColor(1.0f, 0.86f, 0.34f, 0.88f), 1.6f * S);
+			DrawDiamond(NodePos.X, NodePos.Y, (15.5f + 1.5f * Pulse) * S, LockCol, 2.0f * S);
+		}
+		else
+		{
+			// Solid glowing orange subsystem orb
+			DrawFilledDisc(NodePos.X, NodePos.Y, 11.5f * S, FLinearColor(1.0f, 0.48f, 0.12f, 0.40f), FLinearColor(1.0f, 0.32f, 0.05f, 0.0f), 20);
+			DrawFilledDisc(NodePos.X, NodePos.Y, 6.0f * S, FLinearColor(1.0f, 0.86f, 0.45f, 0.98f), FLinearColor(0.95f, 0.36f, 0.08f, 0.94f), 18);
+			DrawEllipseOutline(NodePos.X, NodePos.Y, 6.4f * S, 6.4f * S, 18, FLinearColor(1.0f, 0.78f, 0.36f, 0.85f), 1.2f * S);
+		}
+	}
+
+	// Footer: centered golden lock & torpedo readiness below bottom callouts
+	const float LockProg = Pawn->GetMissileLockProgress();
+	FString LockStatus;
+	FLinearColor FooterCol(1.0f, 0.84f, 0.32f, 0.98f);
+	if (Pawn->GetTorpedoAmmo() <= 0)
+	{
+		LockStatus = TEXT("NO TORPEDOES");
+		FooterCol = FLinearColor(1.0f, 0.45f, 0.28f, 0.98f);
+	}
+	else if (LockProg >= 1.0f)
+	{
+		LockStatus = TEXT("TORPEDO READY");
+		FooterCol = FLinearColor(1.0f, 0.86f, 0.34f, 1.0f);
+	}
+	else if (LockProg > 0.02f)
+	{
+		LockStatus = FString::Printf(TEXT("LOCKING %d%%"), FMath::RoundToInt(LockProg * 100.0f));
+	}
+	else
+	{
+		LockStatus = TEXT("AIM TO LOCK");
+	}
+	const FString Footer = FString::Printf(TEXT("LOCK: %s %d%% · %s"), *LockedName, LockedHpPct, *LockStatus);
+	float FooterW = 0.0f, FooterH = 0.0f;
+	Canvas->StrLen(Font, Footer, FooterW, FooterH);
+	const float FooterScale = 0.84f * S;
+	const float FooterX = HoloX + FMath::Max(0.0f, (HoloW - FooterW * FooterScale) * 0.5f);
+	const float FooterY = BotCalloutY + 22.0f * S;
+	DrawOpticalLabel(Footer, FooterCol, FooterX, FooterY, FooterScale);
 }
 
 void ASpaceArenaHud::DrawStatusBanners(
@@ -3261,12 +3855,15 @@ bool FSpaceArenaHudCarrierAssaultLayoutNoOverlapTest::RunTest(const FString& Par
 
 			TestTrue(TEXT("Objective row strictly below Aurora & Bastion HP bars"),
 				L.ObjectiveRowY > L.AuroraHpBarRect.MaxY && L.ObjectiveRowY > L.BastionHpBarRect.MaxY);
-			TestFalse(TEXT("Torpedo rack never overlaps top banner"), L.TorpedoRackRect.Intersects(L.TopBannerRect));
-			TestFalse(TEXT("Torpedo rack never overlaps bottom hint bar"), L.TorpedoRackRect.Intersects(L.BottomHintRect));
+			TestFalse(TEXT("Ghost hologram never overlaps top banner"), L.GhostHoloRect.Intersects(L.TopBannerRect));
+			TestFalse(TEXT("Ghost hologram never overlaps bottom hint bar"), L.GhostHoloRect.Intersects(L.BottomHintRect));
 			if (!Mode.bCockpit)
 			{
-				TestFalse(TEXT("Chase torpedo rack never overlaps chase gauges"), L.TorpedoRackRect.Intersects(L.ChaseGaugesRect));
-				TestFalse(TEXT("Chase torpedo rack never overlaps gravidar"), L.TorpedoRackRect.Intersects(L.GravidarRect));
+				TestFalse(TEXT("Chase gauges never overlap top banner"), L.ChaseGaugesRect.Intersects(L.TopBannerRect));
+				TestFalse(TEXT("Chase gauges never overlap bottom hint bar"), L.ChaseGaugesRect.Intersects(L.BottomHintRect));
+				TestFalse(TEXT("Gravidar never overlaps bottom hint bar"), L.GravidarRect.Intersects(L.BottomHintRect));
+				TestFalse(TEXT("Chase ghost hologram never overlaps chase gauges"), L.GhostHoloRect.Intersects(L.ChaseGaugesRect));
+				TestFalse(TEXT("Chase ghost hologram never overlaps gravidar"), L.GhostHoloRect.Intersects(L.GravidarRect));
 			}
 			else if (Mode.b3D)
 			{
@@ -3275,7 +3872,7 @@ bool FSpaceArenaHudCarrierAssaultLayoutNoOverlapTest::RunTest(const FString& Par
 			}
 			else
 			{
-				TestFalse(TEXT("2D cockpit torpedo rack never overlaps 2D dash"), L.TorpedoRackRect.Intersects(Dash2D));
+				TestFalse(TEXT("2D cockpit ghost hologram never overlaps 2D dash"), L.GhostHoloRect.Intersects(Dash2D));
 			}
 
 			for (int32 Step = 0; Step < 16; ++Step)
@@ -3287,7 +3884,6 @@ bool FSpaceArenaHudCarrierAssaultLayoutNoOverlapTest::RunTest(const FString& Par
 
 				TestFalse(TEXT("Edge marker never overlaps top banner"), Box.Intersects(L.TopBannerRect));
 				TestFalse(TEXT("Edge marker never overlaps bottom hint bar"), Box.Intersects(L.BottomHintRect));
-				TestFalse(TEXT("Edge marker never overlaps torpedo rack"), Box.Intersects(L.TorpedoRackRect));
 				if (L.ChaseGaugesRect.IsValid())
 				{
 					TestFalse(TEXT("Edge marker never overlaps chase gauges"), Box.Intersects(L.ChaseGaugesRect));

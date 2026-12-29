@@ -788,6 +788,7 @@ fn respawn_ship(
     ship.heat = 0.0;
     ship.ammo = cfg.max_ammo;
     ship.reload_timer = 0.0;
+    ship.missile_cd = 0.0;
     ship.out_of_bounds_timer = 0.0;
     ship.torpedo_ammo = if cfg.carriers_spawns {
         assault::TORPEDO_MAX_AMMO
@@ -1309,7 +1310,7 @@ impl GameRules for SpaceRules {
                 if ship.ammo == 0 {
                     ship.reload_timer = cfg.reload_secs;
                 }
-                // Homing missiles explicitly do NOT use lag-comp rewind; lock nearest enemy in front.
+                // Homing missiles explicitly do NOT use lag-comp rewind; lock best-aligned enemy in front.
                 let lock = st
                     .grid
                     .query_radius(collided_pos, cfg.missile_lock_range)
@@ -1326,10 +1327,10 @@ impl GameRules for SpaceRules {
                     .filter_map(|cand| {
                         let &pos = alive_positions.get(&cand)?;
                         let dir = (pos - collided_pos).normalize_or_zero();
-                        (dir.dot(forward) > 0.5)
-                            .then_some((cand, pos.distance_squared(collided_pos)))
+                        let cos = dir.dot(forward);
+                        (cos > 0.5).then_some((cand, cos))
                     })
-                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
                     .map(|(cand, _)| cand);
                 new_projectiles.push(Projectile {
                     owner: id,
@@ -1355,7 +1356,7 @@ impl GameRules for SpaceRules {
         for (attacker, origin, dir, rewind_tick) in laser_shots {
             let full_end = origin + dir * cfg.laser_range;
             // Occlude hitscan beam against solid arena obstacles.
-            let mut max_t = 1.0_f32;
+            let mut obs_max_t = 1.0_f32;
             for obs in &cfg.obstacles {
                 if cfg.carriers_spawns && obs.is_station {
                     continue;
@@ -1363,15 +1364,17 @@ impl GameRules for SpaceRules {
                 if let Some((t_hit, _)) =
                     sphere_sweep_hit(origin, full_end, Vec3::from(obs.center), obs.radius)
                 {
-                    max_t = max_t.min(t_hit);
+                    obs_max_t = obs_max_t.min(t_hit);
                 }
             }
+            let mut max_t = obs_max_t;
             if cfg.carriers_spawns
                 && let Some(hull) = carriers::raycast_hulls(origin.to_array(), full_end.to_array())
             {
                 max_t = max_t.min(hull.t);
             }
             let end = origin + (full_end - origin) * max_t;
+            let obs_end = origin + (full_end - origin) * obs_max_t;
             let attacker_team = teams.get(&attacker).copied().unwrap_or(0);
             let mut best: Option<(PlayerId, f32)> = None;
             for (&victim, ship) in &st.ships {
@@ -1390,12 +1393,31 @@ impl GameRules for SpaceRules {
                     continue;
                 }
                 let radius = kind_hit_radius(cfg, ship.kind);
-                let d_sq = segment_point_dist_sq(origin, end, pos);
-                if d_sq <= radius * radius {
-                    let dist = (pos - origin).length();
-                    if best.is_none_or(|(_, best_d)| dist < best_d) {
-                        best = Some((victim, dist));
-                    }
+                let hit_dist = if cfg.carriers_spawns
+                    && (KIND_SHIELD_GEN..=KIND_CARRIER_CORE).contains(&ship.kind)
+                {
+                    let rel_hull_t = if obs_max_t > 1e-6 {
+                        (max_t / obs_max_t).min(1.0)
+                    } else {
+                        0.0
+                    };
+                    assault::subsystem_segment_hit(
+                        origin,
+                        obs_end,
+                        rel_hull_t,
+                        pos,
+                        ship.aim_dir,
+                        radius,
+                    )
+                } else if segment_point_dist_sq(origin, end, pos) <= radius * radius {
+                    Some((pos - origin).length())
+                } else {
+                    None
+                };
+                if let Some(dist) = hit_dist
+                    && best.is_none_or(|(_, best_d)| dist < best_d)
+                {
+                    best = Some((victim, dist));
                 }
             }
             if let Some((victim_id, _)) = best
@@ -1469,15 +1491,20 @@ impl GameRules for SpaceRules {
             let next = prev + proj.velocity * dt;
             proj.position = next;
 
-            // Obstacle impact check.
+            // Asteroid obstacle impact check.
             if cfg.obstacles.iter().any(|o| {
                 !(cfg.carriers_spawns && o.is_station)
                     && segment_point_dist_sq(prev, next, Vec3::from(o.center))
                         <= o.radius * o.radius
-            }) || (cfg.carriers_spawns && carriers::sweep_hulls(prev, next, 0.0).is_some())
-            {
+            }) {
                 continue;
             }
+            let hull_t = if cfg.carriers_spawns {
+                carriers::raycast_hulls(prev.to_array(), next.to_array()).map(|h| h.t)
+            } else {
+                None
+            };
+            let clamped_next = prev + (next - prev) * hull_t.unwrap_or(1.0);
 
             // Ship hit check via spatial grid around segment midpoint.
             let mid = (prev + next) * 0.5;
@@ -1507,10 +1534,28 @@ impl GameRules for SpaceRules {
                     continue;
                 }
                 let radius = kind_hit_radius(cfg, ship.kind);
-                if segment_point_dist_sq(prev, next, pos) <= radius * radius {
+                let is_hit = if cfg.carriers_spawns
+                    && (KIND_SHIELD_GEN..=KIND_CARRIER_CORE).contains(&ship.kind)
+                {
+                    assault::subsystem_segment_hit(
+                        prev,
+                        next,
+                        hull_t.unwrap_or(1.0),
+                        pos,
+                        ship.aim_dir,
+                        radius,
+                    )
+                    .is_some()
+                } else {
+                    segment_point_dist_sq(prev, clamped_next, pos) <= radius * radius
+                };
+                if is_hit {
                     hit_victim = Some(cand);
                     break;
                 }
+            }
+            if hit_victim.is_none() && hull_t.is_some() {
+                continue;
             }
             if let Some(victim_id) = hit_victim {
                 if st
@@ -1653,17 +1698,22 @@ pub fn read_entity(r: &mut sim::FieldReader<'_>) -> Option<EntityFields> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn carrier_contact_stops_ship_at_v3_hangar_side_wall() {
-        // Start inside the hangar and cross the v3 inboard wall (carrier-local y = -42), in server axes.
-        let from = Vec3::new(-100.0, -350.0, 950.0);
-        let to = Vec3::new(-30.0, -350.0, 950.0);
+    fn carrier_contact_stops_ship_at_hangar_side_wall() {
+        // Start inside the hangar and cross the inboard wall (carrier-local y = -42), in server axes.
+        let from = carriers::aurora_to_server([0.0, -100.0, 100.0]);
+        let to = carriers::aurora_to_server([0.0, -30.0, 100.0]);
         let hit = resolve_carrier_contact(from, to, DEFAULT_SHIP_RADIUS).expect("side wall");
         assert!(hit.normal.distance(-Vec3::X) < 1e-4, "{:?}", hit.normal);
-        // Wall at x = -42 minus ship radius (4) and 0.25 skin.
-        assert!((hit.position.x + 46.25).abs() < 1e-3, "{:?}", hit.position);
+        // Wall at local y = -42 minus ship radius (4) and 0.25 skin.
+        let expected_x = carriers::aurora_to_server([0.0, -46.25, 100.0]).x;
+        assert!(
+            (hit.position.x - expected_x).abs() < 1e-3,
+            "{:?}",
+            hit.position
+        );
         assert!(resolve_carrier_contact(hit.position, hit.position, DEFAULT_SHIP_RADIUS).is_none());
         // Zero-length step already embedded in a hull is still resolved and ejected.
-        let buried = Vec3::new(-100.0, -303.0, 950.0);
+        let buried = carriers::aurora_to_server([0.0, -100.0, 147.0]);
         let out = resolve_carrier_contact(buried, buried, DEFAULT_SHIP_RADIUS).expect("embedded");
         assert!(resolve_carrier_contact(out.position, out.position, DEFAULT_SHIP_RADIUS).is_none());
         // Open air far from any hull.
@@ -2288,7 +2338,10 @@ mod tests {
             (220.0, 400.0, false)
         );
         let c = SpaceConfig::carriers();
-        assert_eq!((c.max_speed, c.shield_regen_delay), (130.0, 5.5));
+        assert_eq!(
+            (c.max_speed, c.shield_regen_delay, c.shield_regen_per_sec),
+            (130.0, 8.5, 14.0)
+        );
         assert!((c.max_speed * c.boost_multiplier - 205.0).abs() < 1e-3);
         assert_eq!((c.missile_speed, c.missile_lock_range), (320.0, 700.0));
     }

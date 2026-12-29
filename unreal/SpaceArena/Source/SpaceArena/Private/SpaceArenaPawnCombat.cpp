@@ -16,6 +16,7 @@ namespace
 {
 	// FreeSpace 2 weapon & combat constants
 	constexpr float LaserBaseSpeedCm = 95000.0f;       // 950 m/s
+	constexpr float CarriersLaserRangeCm = 80000.0f;   // 800 m matching server carriers hitscan laser range
 	constexpr float LaserLifetimeSec = 0.90f;
 	constexpr float LaserFireIntervalSec = 0.14f;
 	constexpr float LaserDefaultConvCm = 45000.0f;     // 450 m default convergence
@@ -26,7 +27,8 @@ namespace
 	constexpr float ShieldRegenDelaySec = 2.0f;
 
 	constexpr float TargetSensorRangeCm = 750000.0f;   // 7500 m full-arena target selection range
-	constexpr float MissileSpeedCm = 42000.0f;         // 420 m/s
+	constexpr float MissileSpeedCm = 42000.0f;         // 420 m/s (arena)
+	constexpr float CarriersMissileSpeedCm = 32000.0f; // 320 m/s (carriers server-aligned)
 	constexpr float MissileLifetimeSec = 6.0f;
 	constexpr float MissileLockTimeSec = 1.15f;
 	constexpr float MissileLockWindowSec = 3.0f;       // Fixed firing opportunity window once locked
@@ -34,6 +36,7 @@ namespace
 	constexpr float MissileLockMaxRangeCm = 40000.0f;  // <= 400 m matching default rules-space guidance search
 	constexpr float MissileLockCos = 0.9510565f;       // cos(18 deg) ship-forward half-angle
 	constexpr float MissileCooldownSec = 0.90f;
+	constexpr float CarriersMissileCooldownSec = 1.50f;
 	constexpr float MissileRegenSec = 8.0f;
 	constexpr float MissileDetonateCm = 900.0f;
 	constexpr float MissileDamage = 80.0f;
@@ -285,8 +288,10 @@ FVector ASpaceArenaPawn::GetAimConvergenceWorld(float* OutAimRangeCm, bool* bOut
 	const float SnapEnterCos = FMath::Cos(FMath::DegreesToRadians(6.2f));
 	const float SnapExitCos = FMath::Cos(FMath::DegreesToRadians(7.8f));
 	const float BestCos = FMath::Cos(FMath::DegreesToRadians(18.0f));
+	const bool bCarriers = IsCarriersAssault();
+	const float MaxLaserRangeCm = bCarriers ? CarriersLaserRangeCm : 150000.0f;
 
-	auto ComputeValidHostileLead = [&](const FRemoteShipState& Ship, float& OutDistCm, FVector& OutLeadPos, FVector& OutToLeadDir) -> bool
+	auto ComputeValidHostileAimPoint = [&](const FRemoteShipState& Ship, float& OutDistCm, FVector& OutAimPos, FVector& OutToAimDir) -> bool
 	{
 		if (Ship.bIsFriendly || !Ship.bClientAlive || !Ship.Actor.IsValid())
 		{
@@ -298,37 +303,39 @@ FVector ASpaceArenaPawn::GetAimConvergenceWorld(float* OutAimRangeCm, bool* bOut
 			return false;
 		}
 		OutDistCm = FVector::Dist(MuzzleOrigin, EnemyPos);
-		if (OutDistCm < 300.0f || OutDistCm > 150000.0f)
+		if (OutDistCm < 300.0f || OutDistCm > MaxLaserRangeCm)
 		{
 			return false;
 		}
-		OutLeadPos = ComputeTargetLeadPosition(EnemyPos, Ship.SnapVelocityCm);
-		OutToLeadDir = SafeUnitDir(OutLeadPos - MuzzleOrigin, GimbalDir);
+		// Carriers lasers are server hitscan with lag compensation: aim at current displayed position, never lead ahead.
+		OutAimPos = bCarriers ? EnemyPos : ComputeTargetLeadPosition(EnemyPos, Ship.SnapVelocityCm);
+		OutToAimDir = SafeUnitDir(OutAimPos - MuzzleOrigin, GimbalDir);
 		return true;
 	};
 
-	// 1. Magnetic lead-snap against center-screen view ray (6.2 deg enter / 7.8 deg exit), gated by muzzle gimbal cone
+	// 1. Magnetic snap against center-screen view ray (6.2 deg enter / 7.8 deg exit), gated by muzzle gimbal cone
 	bool bSnapped = false;
 	int64 SnapId = -1;
-	FVector SnapLeadPos = FVector::ZeroVector;
-	FVector SnapToLeadDir = GimbalDir;
+	FVector SnapAimPos = FVector::ZeroVector;
+	FVector SnapToAimDir = GimbalDir;
 	float BestSnapDot = -1.0f;
 
 	auto TrySnapShip = [&](int64 Id, const FRemoteShipState& Ship, bool bRequireBest) -> bool
 	{
 		float DistCm = 0.0f;
-		FVector LeadPos, ToLeadDir;
-		if (!ComputeValidHostileLead(Ship, DistCm, LeadPos, ToLeadDir) || DistCm > 145000.0f)
+		FVector AimPos, ToAimDir;
+		const float MaxSnapDistCm = bCarriers ? CarriersLaserRangeCm : 145000.0f;
+		if (!ComputeValidHostileAimPoint(Ship, DistCm, AimPos, ToAimDir) || DistCm > MaxSnapDistCm)
 		{
 			return false;
 		}
-		if (FVector::DotProduct(ShipFwd, ToLeadDir) < MaxGimbalCos)
+		if (FVector::DotProduct(ShipFwd, ToAimDir) < MaxGimbalCos)
 		{
 			return false;
 		}
 		const float ThresholdCos = (bAimMagnetLatched && AimMagnetTargetId == Id) ? SnapExitCos : SnapEnterCos;
-		const FVector ViewToLeadDir = SafeUnitDir(LeadPos - ViewOrigin, ViewDir);
-		const float ViewDot = FVector::DotProduct(ViewDir, ViewToLeadDir);
+		const FVector ViewToAimDir = SafeUnitDir(AimPos - ViewOrigin, ViewDir);
+		const float ViewDot = FVector::DotProduct(ViewDir, ViewToAimDir);
 		if (ViewDot < ThresholdCos)
 		{
 			return false;
@@ -337,8 +344,8 @@ FVector ASpaceArenaPawn::GetAimConvergenceWorld(float* OutAimRangeCm, bool* bOut
 		{
 			bSnapped = true;
 			SnapId = Id;
-			SnapLeadPos = LeadPos;
-			SnapToLeadDir = ToLeadDir;
+			SnapAimPos = AimPos;
+			SnapToAimDir = ToAimDir;
 			BestSnapDot = ViewDot;
 			return true;
 		}
@@ -368,8 +375,8 @@ FVector ASpaceArenaPawn::GetAimConvergenceWorld(float* OutAimRangeCm, bool* bOut
 	{
 		bAimMagnetLatched = true;
 		AimMagnetTargetId = SnapId;
-		const float LeadDistCm = FVector::Dist(MuzzleOrigin, SnapLeadPos);
-		const float AimRangeCm = FMath::Clamp(LeadDistCm, 3000.0f, 150000.0f);
+		const float AimDistCm = FVector::Dist(MuzzleOrigin, SnapAimPos);
+		const float AimRangeCm = FMath::Clamp(AimDistCm, 3000.0f, MaxLaserRangeCm);
 		if (OutAimRangeCm)
 		{
 			*OutAimRangeCm = AimRangeCm;
@@ -382,34 +389,34 @@ FVector ASpaceArenaPawn::GetAimConvergenceWorld(float* OutAimRangeCm, bool* bOut
 		{
 			*OutSnappedTargetId = SnapId;
 		}
-		return MuzzleOrigin + ClampToGimbalCone(SnapToLeadDir) * LeadDistCm;
+		return MuzzleOrigin + ClampToGimbalCone(SnapToAimDir) * AimDistCm;
 	}
 
-	// 2. Non-snapped convergence range: closest-to-reticle hostile in 18 deg cone, else forward locked target, else default
+	// 2. Non-snapped convergence range: closest-to-reticle hostile in 18 deg cone, else forward locked target, else default/raycast
 	bAimMagnetLatched = false;
 	AimMagnetTargetId = 0;
 
-	float AimRangeCm = LaserDefaultConvCm;
+	float AimRangeCm = bCarriers ? CarriersLaserRangeCm : LaserDefaultConvCm;
 	float BestRangeDot = BestCos;
 	bool bFoundConeHostile = false;
 	for (const TPair<int64, FRemoteShipState>& Entry : RemoteShips)
 	{
 		float DistCm = 0.0f;
-		FVector LeadPos, ToLeadDir;
-		if (!ComputeValidHostileLead(Entry.Value, DistCm, LeadPos, ToLeadDir))
+		FVector AimPos, ToAimDir;
+		if (!ComputeValidHostileAimPoint(Entry.Value, DistCm, AimPos, ToAimDir))
 		{
 			continue;
 		}
-		if (FVector::DotProduct(ShipFwd, ToLeadDir) < MaxGimbalCos)
+		if (FVector::DotProduct(ShipFwd, ToAimDir) < MaxGimbalCos)
 		{
 			continue;
 		}
-		const FVector ViewToLeadDir = SafeUnitDir(LeadPos - ViewOrigin, ViewDir);
-		const float ViewDot = FVector::DotProduct(ViewDir, ViewToLeadDir);
+		const FVector ViewToAimDir = SafeUnitDir(AimPos - ViewOrigin, ViewDir);
+		const float ViewDot = FVector::DotProduct(ViewDir, ViewToAimDir);
 		if (ViewDot >= BestRangeDot)
 		{
 			BestRangeDot = ViewDot;
-			AimRangeCm = FMath::Clamp(FVector::Dist(MuzzleOrigin, LeadPos), 3000.0f, 150000.0f);
+			AimRangeCm = FMath::Clamp(FVector::Dist(MuzzleOrigin, AimPos), 3000.0f, MaxLaserRangeCm);
 			bFoundConeHostile = true;
 		}
 	}
@@ -419,11 +426,36 @@ FVector ASpaceArenaPawn::GetAimConvergenceWorld(float* OutAimRangeCm, bool* bOut
 		if (const FRemoteShipState* LockedState = RemoteShips.Find(LockedTargetId))
 		{
 			float DistCm = 0.0f;
-			FVector LeadPos, ToLeadDir;
-			if (ComputeValidHostileLead(*LockedState, DistCm, LeadPos, ToLeadDir)
-				&& FVector::DotProduct(ShipFwd, ToLeadDir) > 0.25f)
+			FVector AimPos, ToAimDir;
+			if (ComputeValidHostileAimPoint(*LockedState, DistCm, AimPos, ToAimDir)
+				&& FVector::DotProduct(ShipFwd, ToAimDir) > 0.25f)
 			{
-				AimRangeCm = FMath::Clamp(FVector::Dist(MuzzleOrigin, LeadPos), 3000.0f, 150000.0f);
+				AimRangeCm = FMath::Clamp(FVector::Dist(MuzzleOrigin, AimPos), 3000.0f, MaxLaserRangeCm);
+				bFoundConeHostile = true;
+			}
+		}
+	}
+
+	if (bCarriers && !bFoundConeHostile)
+	{
+		if (const UWorld* World = GetWorld())
+		{
+			if (const ASpaceArenaGameMode* GameMode = Cast<ASpaceArenaGameMode>(World->GetAuthGameMode()))
+			{
+				const FVector RayStart = (!bCockpitView && Camera != nullptr) ? ViewOrigin : MuzzleOrigin;
+				const FVector RayDir = (!bCockpitView && Camera != nullptr) ? ViewDir : GimbalDir;
+				const FVector RayEnd = RayStart + RayDir * CarriersLaserRangeCm;
+				FVector HitPos = FVector::ZeroVector;
+				FVector HitNormal = FVector::UpVector;
+				int32 HullTeam = 0;
+				if (GameMode->RaycastCarrierHull(RayStart, RayEnd, HitPos, HitNormal, HullTeam))
+				{
+					AimRangeCm = FMath::Clamp(FVector::Dist(RayStart, HitPos), 3000.0f, CarriersLaserRangeCm);
+				}
+				if (GameMode->RaycastObstacle(RayStart, RayStart + RayDir * AimRangeCm, HitPos))
+				{
+					AimRangeCm = FMath::Clamp(FVector::Dist(RayStart, HitPos), 3000.0f, CarriersLaserRangeCm);
+				}
 			}
 		}
 	}
@@ -518,41 +550,9 @@ void ASpaceArenaPawn::FirePlayerLaserVolley()
 	const float ShotDamage = (OverdriveTimer > 0.0f) ? OverdriveLaserDmg : PlayerLaserDmg;
 	const FVector ConvergencePoint = GetAimConvergenceWorld(nullptr, nullptr);
 
-	// Soft target acquisition when firing with no live locked target
-	const FRemoteShipState* ExistingLock = (LockedTargetId >= 0) ? RemoteShips.Find(LockedTargetId) : nullptr;
-	if (!ExistingLock || ExistingLock->bIsFriendly || !ExistingLock->bClientAlive || !ExistingLock->Actor.IsValid())
+	if (const UWorld* World = GetWorld())
 	{
-		const float AcquireCos = FMath::Cos(FMath::DegreesToRadians(18.0f));
-		int64 BestId = -1;
-		float BestDot = AcquireCos;
-		for (const TPair<int64, FRemoteShipState>& Entry : RemoteShips)
-		{
-			if (Entry.Value.bIsFriendly || !Entry.Value.bClientAlive || !Entry.Value.Actor.IsValid())
-			{
-				continue;
-			}
-			const FVector EnemyPos = Entry.Value.Actor->GetActorLocation();
-			if (EnemyPos.ContainsNaN())
-			{
-				continue;
-			}
-			const FVector ToEnemy = EnemyPos - PawnPos;
-			const float DistCm = ToEnemy.Size();
-			if (DistCm < 300.0f || DistCm > TargetSensorRangeCm)
-			{
-				continue;
-			}
-			const float Dot = FVector::DotProduct(GimbalDir, ToEnemy / DistCm);
-			if (Dot > BestDot)
-			{
-				BestDot = Dot;
-				BestId = Entry.Key;
-			}
-		}
-		if (BestId >= 0)
-		{
-			ResetMissileLock(BestId);
-		}
+		LastPlayerLaserFireWorldTimeSec = World->GetTimeSeconds();
 	}
 
 	const FLinearColor BoltColor = (OverdriveTimer > 0.0f)
@@ -653,7 +653,10 @@ void ASpaceArenaPawn::SpawnLaserBolt(
 	Bolt.OwnerEntityId = OwnerEntityId;
 	Bolt.Damage = Damage;
 	Bolt.bFromPlayer = bFromPlayer;
-	Bolt.RemainingTime = LaserLifetimeSec;
+	const float BoltSpeedCm = FMath::Max(VelocityCm.Size(), 1.0f);
+	Bolt.RemainingTime = IsCarriersAssault()
+		? FMath::Min(LaserLifetimeSec, CarriersLaserRangeCm / BoltSpeedCm)
+		: LaserLifetimeSec;
 	ActiveBolts.Add(Bolt);
 }
 
@@ -1138,6 +1141,7 @@ void ASpaceArenaPawn::ResetMissileLock(int64 NewTargetId)
 	if (NewTargetId < 0)
 	{
 		bMatchTargetSpeed = false;
+		bManualTargetPinned = false;
 	}
 	ClearMissileLockProgress();
 }
@@ -1229,7 +1233,7 @@ bool ASpaceArenaPawn::IsSelectedTargetMissileLockEligible() const
 	const FVector TargetPos = TargetState->Actor->GetActorLocation();
 	const bool bCarriers = IsCarriersAssault();
 	const bool bSubsystem = SpaceArenaAssault::IsSubsystem(TargetState->EntityKind);
-	if (bSubsystem && (!bCarriers || SpaceArenaAssault::IsCoreGated(TargetState->EntityKind, IsEnemyStage1Alive())))
+	if (bSubsystem && !bCarriers)
 	{
 		return false;
 	}
@@ -1257,9 +1261,9 @@ bool ASpaceArenaPawn::IsSelectedTargetMissileLockEligible() const
 		return false;
 	}
 
-	// Subsystem hitboxes are large: stop the line of sight at their surface so the hull they sit on does not block the lock
-	const FVector LosEnd = (bCarriers && SpaceArenaAssault::IsSubsystem(TargetState->EntityKind))
-		? TargetPos - (TargetPos - LocalPos).GetSafeNormal() * SpaceArenaAssault::HitRadiusCm(TargetState->EntityKind)
+	// Match server pick_torpedo_target: aim subsystem LOS at Pos + Up * Radius * 0.6 so shallow deck approaches succeed.
+	const FVector LosEnd = (bCarriers && bSubsystem)
+		? TargetPos + FVector::UpVector * (SpaceArenaAssault::HitRadiusCm(TargetState->EntityKind) * 0.6f)
 		: TargetPos;
 
 	if (const UWorld* World = GetWorld())
@@ -1373,7 +1377,7 @@ void ASpaceArenaPawn::UpdateMissileLockAndRack(float DeltaSeconds)
 		float BestFallbackDist = FLT_MAX;
 		for (const TPair<int64, FRemoteShipState>& Entry : RemoteShips)
 		{
-			if (!IsHostileTargetSelectable(Entry.Value) || (IsCarriersAssault() && SpaceArenaAssault::IsSubsystem(Entry.Value.EntityKind)))
+			if (!IsHostileTargetSelectable(Entry.Value))
 			{
 				continue;
 			}
@@ -1413,9 +1417,52 @@ void ASpaceArenaPawn::UpdateMissileLockAndRack(float DeltaSeconds)
 		}
 	}
 
+	// If current target is not lock-eligible (and not manually pinned via R/T/H), auto-switch to any hostile under the reticle
+	bool bEligible = IsSelectedTargetMissileLockEligible();
+	if (!bEligible && !bManualTargetPinned && !bLocalDead && bHasLocalPosition && IsFiniteVector(LocalPos))
+	{
+		const bool bCarriers = IsCarriersAssault();
+		int64 BestReticleId = -1;
+		float BestReticleDot = 0.975f; // ~12.8 deg cone around reticle
+		for (const TPair<int64, FRemoteShipState>& Entry : RemoteShips)
+		{
+			if (Entry.Key == LockedTargetId || !IsHostileTargetSelectable(Entry.Value))
+			{
+				continue;
+			}
+			const FVector EnemyPos = Entry.Value.Actor->GetActorLocation();
+			if (!IsFiniteVector(EnemyPos))
+			{
+				continue;
+			}
+			const FVector ToEnemy = EnemyPos - LocalPos;
+			const float Dist = ToEnemy.Size();
+			const bool bSub = SpaceArenaAssault::IsSubsystem(Entry.Value.EntityKind);
+			const float MaxRange = bSub
+				? SpaceArenaAssault::TorpedoLockRangeCm
+				: (bCarriers ? SpaceArenaAssault::CarriersMissileLockRangeCm : MissileLockMaxRangeCm);
+			if (Dist < 10.0f || Dist > MaxRange)
+			{
+				continue;
+			}
+			const FVector DirToEnemy = ToEnemy / Dist;
+			const float Dot = FMath::Max(FVector::DotProduct(GimbalDir, DirToEnemy), FVector::DotProduct(ShipFwd, DirToEnemy));
+			if (Dot > BestReticleDot)
+			{
+				BestReticleDot = Dot;
+				BestReticleId = Entry.Key;
+			}
+		}
+		if (BestReticleId >= 0)
+		{
+			ResetMissileLock(BestReticleId);
+			TargetState = RemoteShips.Find(BestReticleId);
+			bEligible = IsSelectedTargetMissileLockEligible();
+		}
+	}
+
 	USpaceArenaAudioSubsystem* Audio = World ? USpaceArenaAudioSubsystem::Get(World) : nullptr;
 
-	const bool bEligible = IsSelectedTargetMissileLockEligible();
 	FMissileLockState LockState;
 	LockState.Progress = MissileLockProgress;
 	LockState.RemainingSec = MissileLockRemainingSec;
@@ -1503,36 +1550,186 @@ void ASpaceArenaPawn::TryFireHomingMissile()
 	}
 
 	const bool bCarriers = IsCarriersAssault();
-	const FRemoteShipState* Locked = RemoteShips.Find(LockedTargetId);
-	const bool bSubsystemTarget = bCarriers && Locked && SpaceArenaAssault::IsSubsystem(Locked->EntityKind);
+	if (bCarriers)
+	{
+		const ASpaceArenaGameMode* GameMode = World ? Cast<ASpaceArenaGameMode>(World->GetAuthGameMode()) : nullptr;
+		const FVector LocalPos = GetActorLocation();
+		const FVector GimbalDir = SafeUnitDir(GetGimbalAimDirWorld(), ShipQuat.GetForwardVector());
 
-	if (bSubsystemTarget)
-	{
-		if (!bHasValidLock)
+		auto CheckSubsystemCandidate = [&](const FRemoteShipState& State, FVector& OutAimPoint, float& OutCos) -> bool
 		{
-			const bool bGated = SpaceArenaAssault::IsCoreGated(Locked->EntityKind, IsEnemyStage1Alive());
-			ShowMissileDenied(bGated ? TEXT("CORE SHIELDED - DESTROY [1] FIRST") : TEXT("ACQUIRING TORPEDO LOCK"));
+			if (!State.bClientAlive || State.bIsFriendly || !State.Actor.IsValid()
+				|| !SpaceArenaAssault::IsSubsystem(State.EntityKind))
+			{
+				return false;
+			}
+			const FVector Pos = State.Actor->GetActorLocation();
+			if (!IsFiniteVector(Pos))
+			{
+				return false;
+			}
+			const FVector ToTarget = Pos - LocalPos;
+			const float DistCm = ToTarget.Size();
+			if (DistCm <= MissileLockMinRangeCm || DistCm > SpaceArenaAssault::TorpedoLockRangeCm)
+			{
+				return false;
+			}
+			OutCos = FVector::DotProduct(GimbalDir, ToTarget / DistCm);
+			if (OutCos < SpaceArenaAssault::TorpedoLockCos)
+			{
+				return false;
+			}
+			OutAimPoint = Pos + FVector::UpVector * (SpaceArenaAssault::HitRadiusCm(State.EntityKind) * 0.6f);
+			if (GameMode)
+			{
+				FVector DummyHit = FVector::ZeroVector;
+				if (GameMode->RaycastObstacle(LocalPos, OutAimPoint, DummyHit))
+				{
+					return false;
+				}
+			}
+			return true;
+		};
+
+		auto CheckFighterCandidate = [&](const FRemoteShipState& State, FVector& OutAimPoint, float& OutCos) -> bool
+		{
+			if (!State.bClientAlive || State.bIsFriendly || !State.Actor.IsValid()
+				|| SpaceArenaAssault::IsSubsystem(State.EntityKind)
+				|| State.EntityKind == SpaceArenaAssault::HullSurface)
+			{
+				return false;
+			}
+			const FVector Pos = State.Actor->GetActorLocation();
+			if (!IsFiniteVector(Pos))
+			{
+				return false;
+			}
+			const FVector ToTarget = Pos - LocalPos;
+			const float DistCm = ToTarget.Size();
+			if (DistCm <= MissileLockMinRangeCm || DistCm > SpaceArenaAssault::CarriersMissileLockRangeCm)
+			{
+				return false;
+			}
+			OutCos = FVector::DotProduct(GimbalDir, ToTarget / DistCm);
+			if (OutCos < 0.85f)
+			{
+				return false;
+			}
+			OutAimPoint = Pos;
+			if (GameMode)
+			{
+				FVector DummyHit = FVector::ZeroVector;
+				if (GameMode->RaycastObstacle(LocalPos, OutAimPoint, DummyHit))
+				{
+					return false;
+				}
+			}
+			return true;
+		};
+
+		int64 ChosenTargetId = -1;
+		bool bChosenSubsystem = false;
+		FVector ChosenAimPoint = FVector::ZeroVector;
+
+		if (const FRemoteShipState* Locked = RemoteShips.Find(LockedTargetId))
+		{
+			float DummyCos = -1.0f;
+			if (CheckSubsystemCandidate(*Locked, ChosenAimPoint, DummyCos))
+			{
+				ChosenTargetId = LockedTargetId;
+				bChosenSubsystem = true;
+			}
+			else if (bHasValidLock && !SpaceArenaAssault::IsSubsystem(Locked->EntityKind) && Locked->Actor.IsValid())
+			{
+				ChosenTargetId = LockedTargetId;
+				bChosenSubsystem = false;
+				ChosenAimPoint = Locked->Actor->GetActorLocation();
+			}
+			else if (CheckFighterCandidate(*Locked, ChosenAimPoint, DummyCos))
+			{
+				ChosenTargetId = LockedTargetId;
+				bChosenSubsystem = false;
+			}
+		}
+
+		if (ChosenTargetId < 0)
+		{
+			int64 BestSubId = -1;
+			float BestSubCos = -1.0f;
+			FVector BestSubAim = FVector::ZeroVector;
+			int64 BestFighterId = -1;
+			float BestFighterCos = -1.0f;
+			FVector BestFighterAim = FVector::ZeroVector;
+
+			for (const TPair<int64, FRemoteShipState>& Entry : RemoteShips)
+			{
+				FVector CandidateAim = FVector::ZeroVector;
+				float CandidateCos = -1.0f;
+				if (CheckSubsystemCandidate(Entry.Value, CandidateAim, CandidateCos))
+				{
+					if (CandidateCos > BestSubCos)
+					{
+						BestSubCos = CandidateCos;
+						BestSubId = Entry.Key;
+						BestSubAim = CandidateAim;
+					}
+				}
+				else if (CheckFighterCandidate(Entry.Value, CandidateAim, CandidateCos))
+				{
+					if (CandidateCos > BestFighterCos)
+					{
+						BestFighterCos = CandidateCos;
+						BestFighterId = Entry.Key;
+						BestFighterAim = CandidateAim;
+					}
+				}
+			}
+
+			if (BestSubId >= 0)
+			{
+				ChosenTargetId = BestSubId;
+				bChosenSubsystem = true;
+				ChosenAimPoint = BestSubAim;
+			}
+			else if (BestFighterId >= 0)
+			{
+				ChosenTargetId = BestFighterId;
+				bChosenSubsystem = false;
+				ChosenAimPoint = BestFighterAim;
+			}
+		}
+
+		if (bChosenSubsystem)
+		{
+			if (TorpedoCooldown > 0.0f)
+			{
+				ShowMissileDenied(TEXT("TORPEDO RELOADING"));
+				return;
+			}
+			if (TorpedoAmmo <= 0)
+			{
+				ShowMissileDenied(TEXT("NO TORPEDOES - RESUPPLY AT CARRIER"));
+				return;
+			}
+
+			// Fire Torpedo immediately without warmup lock delay; server replicates the real 85 m/s torpedo (no local phantom actor).
+			TorpedoAmmo = FMath::Max(0, TorpedoAmmo - 1);
+			TorpedoCooldown = SpaceArenaAssault::TorpedoCooldownSec;
+			LatchedTorpedoAimWorld = ChosenAimPoint;
+			LatchedTorpedoAimTimerSec = SpaceArenaAssault::TorpedoAimLatchSec;
+			LastPlayerOrdnanceTargetId = ChosenTargetId;
+			LastPlayerOrdnanceFireWorldTimeSec = World ? World->GetTimeSeconds() : -10.0;
+			bMissileQueuedThisTick = true;
+
+			if (Audio)
+			{
+				Audio->PlayMissileLaunch(World);
+			}
+			CameraShake = FMath::Min(0.45f, CameraShake + 0.16f);
 			return;
 		}
-		if (TorpedoCooldown > 0.0f)
-		{
-			ShowMissileDenied(TEXT("TORPEDO RELOADING"));
-			return;
-		}
-		if (TorpedoAmmo <= 0)
-		{
-			ShowMissileDenied(TEXT("NO TORPEDOES - RESUPPLY AT CARRIER"));
-			return;
-		}
-	}
-	else
-	{
-		if (!bHasValidLock)
-		{
-			const bool bGated = bCarriers && Locked && SpaceArenaAssault::IsCoreGated(Locked->EntityKind, IsEnemyStage1Alive());
-			ShowMissileDenied(bGated ? TEXT("CORE SHIELDED - DESTROY [1] FIRST") : TEXT("NO MISSILE LOCK"));
-			return;
-		}
+
+		// Fighter missile or unlocked dumbfire on Carriers
 		if (MissileCooldown > 0.0f)
 		{
 			ShowMissileDenied(TEXT("CYCLING TUBE"));
@@ -1543,6 +1740,88 @@ void ASpaceArenaPawn::TryFireHomingMissile()
 			ShowMissileDenied(TEXT("MISSILES REARMING"));
 			return;
 		}
+
+		const USpaceArenaVisualAssets* Assets = GetDefault<USpaceArenaVisualAssets>();
+		if (!World || !Assets || !Assets->ConeMesh)
+		{
+			return;
+		}
+
+		const FVector Fwd = SafeUnitDir(ShipQuat.GetForwardVector());
+		const FVector Up = SafeUnitDir(ShipQuat.GetUpVector(), FVector::UpVector);
+		const FVector SpawnPos = GetActorLocation() + Fwd * 160.0f - Up * 35.0f;
+		const FVector LaunchDir = (ChosenTargetId >= 0) ? SafeUnitDir(ChosenAimPoint - SpawnPos, GimbalDir) : GimbalDir;
+		const FQuat DirQuat = (FRotationMatrix::MakeFromX(LaunchDir).ToQuat() * FQuat(FRotator(-90.0f, 0.0f, 0.0f))).GetNormalized();
+		if (!IsFiniteVector(SpawnPos) || DirQuat.ContainsNaN())
+		{
+			return;
+		}
+
+		EnsureCombatMaterials();
+
+		MissileAmmo = FMath::Max(0, MissileAmmo - 1);
+		MissileCooldown = CarriersMissileCooldownSec;
+		if (ChosenTargetId >= 0)
+		{
+			LatchedTorpedoAimWorld = ChosenAimPoint;
+			LatchedTorpedoAimTimerSec = SpaceArenaAssault::TorpedoAimLatchSec;
+		}
+		LastPlayerOrdnanceTargetId = ChosenTargetId;
+		LastPlayerOrdnanceFireWorldTimeSec = World->GetTimeSeconds();
+		bMissileQueuedThisTick = true;
+
+		const FVector InitVel = LaunchDir * CarriersMissileSpeedCm;
+
+		FActorSpawnParameters Params;
+		Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		AActor* MissileActor = World->SpawnActor<AActor>(AActor::StaticClass(), SpawnPos, DirQuat.Rotator(), Params);
+		if (MissileActor)
+		{
+			UStaticMeshComponent* Body = NewObject<UStaticMeshComponent>(MissileActor);
+			Body->SetMobility(EComponentMobility::Movable);
+			Body->SetStaticMesh(Assets->ConeMesh);
+			Body->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+			Body->SetCastShadow(false);
+			Body->SetRelativeScale3D(FVector(0.32f, 0.32f, 1.35f));
+			if (MissileBodyMat)
+			{
+				Body->SetMaterial(0, MissileBodyMat);
+			}
+			MissileActor->SetRootComponent(Body);
+			Body->RegisterComponent();
+			MissileActor->SetActorLocationAndRotation(SpawnPos, DirQuat);
+
+			FHomingMissileState State;
+			State.Actor = MissileActor;
+			State.PositionCm = SpawnPos;
+			State.VelocityCm = InitVel;
+			State.TargetEntityId = ChosenTargetId;
+			State.RemainingTime = MissileLifetimeSec;
+			ActiveMissiles.Add(State);
+		}
+
+		if (Audio)
+		{
+			Audio->PlayMissileLaunch(World);
+		}
+		CameraShake = FMath::Min(0.45f, CameraShake + 0.16f);
+		return;
+	}
+
+	if (!bHasValidLock)
+	{
+		ShowMissileDenied(TEXT("NO MISSILE LOCK"));
+		return;
+	}
+	if (MissileCooldown > 0.0f)
+	{
+		ShowMissileDenied(TEXT("CYCLING TUBE"));
+		return;
+	}
+	if (MissileAmmo <= 0)
+	{
+		ShowMissileDenied(TEXT("MISSILES REARMING"));
+		return;
 	}
 
 	const USpaceArenaVisualAssets* Assets = GetDefault<USpaceArenaVisualAssets>();
@@ -1563,21 +1842,8 @@ void ASpaceArenaPawn::TryFireHomingMissile()
 
 	EnsureCombatMaterials();
 
-	if (bSubsystemTarget)
-	{
-		TorpedoAmmo = FMath::Max(0, TorpedoAmmo - 1);
-		TorpedoCooldown = SpaceArenaAssault::TorpedoCooldownSec;
-		if (Locked && Locked->Actor.IsValid())
-		{
-			LatchedTorpedoAimWorld = Locked->Actor->GetActorLocation();
-			LatchedTorpedoAimTimerSec = SpaceArenaAssault::TorpedoAimLatchSec;
-		}
-	}
-	else
-	{
-		MissileAmmo = FMath::Max(0, MissileAmmo - 1);
-		MissileCooldown = MissileCooldownSec;
-	}
+	MissileAmmo = FMath::Max(0, MissileAmmo - 1);
+	MissileCooldown = MissileCooldownSec;
 	bMissileQueuedThisTick = true;
 
 	const FVector InitVel = LaunchDir * MissileSpeedCm;
@@ -1622,6 +1888,7 @@ void ASpaceArenaPawn::UpdateHomingMissiles(float DeltaSeconds)
 	UWorld* World = GetWorld();
 	const ASpaceArenaGameMode* GameMode = World ? Cast<ASpaceArenaGameMode>(World->GetAuthGameMode()) : nullptr;
 	USpaceArenaAudioSubsystem* Audio = World ? USpaceArenaAudioSubsystem::Get(World) : nullptr;
+	const float EffectiveMissileSpeedCm = IsCarriersAssault() ? CarriersMissileSpeedCm : MissileSpeedCm;
 
 	for (int32 Index = ActiveMissiles.Num() - 1; Index >= 0; --Index)
 	{
@@ -1640,7 +1907,7 @@ void ASpaceArenaPawn::UpdateHomingMissiles(float DeltaSeconds)
 					const float Dist = RelPos.Size();
 					if (Dist > 10.0f)
 					{
-						const float TimeToGo = Dist / MissileSpeedCm;
+						const float TimeToGo = Dist / EffectiveMissileSpeedCm;
 						const FVector InterceptPos = TargetPos + Target->SnapVelocityCm * FMath::Clamp(TimeToGo, 0.0f, 1.2f);
 						const FVector CurrentDir = SafeUnitDir(Missile.VelocityCm);
 						const FVector DesiredDir = SafeUnitDir(InterceptPos - Missile.PositionCm, CurrentDir);
@@ -1648,7 +1915,7 @@ void ASpaceArenaPawn::UpdateHomingMissiles(float DeltaSeconds)
 							FMath::VInterpNormalRotationTo(CurrentDir, DesiredDir, DeltaSeconds, 320.0f),
 							CurrentDir
 						);
-						Missile.VelocityCm = SteeredDir * MissileSpeedCm;
+						Missile.VelocityCm = SteeredDir * EffectiveMissileSpeedCm;
 					}
 				}
 			}
