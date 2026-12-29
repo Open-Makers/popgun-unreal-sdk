@@ -61,4 +61,9 @@ struct MOBAARENA_API FMobaArenaArt
 	static UTexture2D* CreateAbilityIconTexture(int32 SlotIndex, int32 Size = 64);
 	static UTexture2D* CreateRelicIconTexture(int32 ItemSlot, int32 Size = 64);
 	static UTexture2D* CreateCrystalBadgeTexture(bool bAzureTeam, int32 Size = 64);
+
+	// Procedural RGBA menu & UI textures
+	static UTexture2D* CreateMenuCrestTexture(int32 Width = 192, int32 Height = 96);
+	static UTexture2D* CreateMenuTacticalMapTexture(int32 Size = 390);
+	static UTexture2D* CreateVerticalGradientTexture(int32 Width = 32, int32 Height = 64);
 };

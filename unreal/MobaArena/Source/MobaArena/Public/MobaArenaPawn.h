@@ -84,6 +84,8 @@ private:
 
 	bool bHasInitializedCursorLock = false;
 	bool bLastCursorLocked = false;
+	bool bLastMenuOpen = false;
+	bool bLastShopOpen = false;
 	int32 LastViewportW = 0;
 	int32 LastViewportH = 0;
 

@@ -6,7 +6,6 @@
 #include "Framework/Application/SlateApplication.h"
 #include "GameFramework/PlayerController.h"
 #include "HAL/PlatformMisc.h"
-#include "Kismet/KismetSystemLibrary.h"
 #include "Materials/MaterialInterface.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
@@ -124,6 +123,85 @@ void AMobaArenaGameMode::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	Super::EndPlay(EndPlayReason);
 }
 
+bool AMobaArenaGameMode::IsConnectedToMatch() const
+{
+	return PopgunClient && PopgunClient->IsConnected();
+}
+
+bool AMobaArenaGameMode::IsConnectingToServer() const
+{
+	return bPendingConnect || (PopgunClient && PopgunClient->IsConnecting());
+}
+
+TSharedPtr<SWidget> AMobaArenaGameMode::GetMenuWidget() const
+{
+	return MenuWidget;
+}
+
+void AMobaArenaGameMode::SetFormattedConnectionError(const FString& Endpoint, const FString& RawStatus)
+{
+	if (RawStatus.StartsWith(TEXT("rejected: RulesMismatch")))
+	{
+		ConnectionErrorTitle = TEXT("Server Mode Mismatch (Not MOBA)");
+		ConnectionErrorDetail = FString::Printf(
+			TEXT("Server %s rejected the connection because it is running a different PopGun game mode, not 'moba'. Switch the server's mode to MOBA or connect to a MOBA endpoint."),
+			*Endpoint);
+	}
+	else if (RawStatus.StartsWith(TEXT("rejected: CoreVersionMismatch")))
+	{
+		ConnectionErrorTitle = TEXT("Protocol Version Mismatch");
+		ConnectionErrorDetail = FString::Printf(
+			TEXT("Server %s uses an incompatible PopGun protocol version. Update the client or server so versions match."),
+			*Endpoint);
+	}
+	else if (RawStatus.StartsWith(TEXT("rejected: ServerFull")))
+	{
+		ConnectionErrorTitle = TEXT("Server Full");
+		ConnectionErrorDetail = FString::Printf(
+			TEXT("Server %s has no free player slots available right now."),
+			*Endpoint);
+	}
+	else if (RawStatus.StartsWith(TEXT("rejected: Unauthorized")) || RawStatus.StartsWith(TEXT("rejected: SessionExpired")))
+	{
+		ConnectionErrorTitle = TEXT("Authorization Rejected");
+		ConnectionErrorDetail = FString::Printf(
+			TEXT("Server %s rejected the session (%s). Request a fresh join ticket or check server auth settings."),
+			*Endpoint,
+			*RawStatus);
+	}
+	else if (RawStatus.StartsWith(TEXT("rejected:")))
+	{
+		ConnectionErrorTitle = TEXT("Connection Rejected");
+		ConnectionErrorDetail = FString::Printf(
+			TEXT("Server %s rejected the handshake (%s)."),
+			*Endpoint,
+			*RawStatus);
+	}
+	else if (RawStatus == TEXT("connection timed out"))
+	{
+		ConnectionErrorTitle = TEXT("Connection Timed Out");
+		ConnectionErrorDetail = FString::Printf(
+			TEXT("No response from %s. Verify the host:port and ensure a PopGun MOBA server is running and reachable."),
+			*Endpoint);
+	}
+	else if (RawStatus.StartsWith(TEXT("net error:")) || RawStatus.StartsWith(TEXT("error:")))
+	{
+		ConnectionErrorTitle = TEXT("Network Error");
+		ConnectionErrorDetail = FString::Printf(
+			TEXT("Could not connect to %s (%s)."),
+			*Endpoint,
+			*RawStatus);
+	}
+	else
+	{
+		ConnectionErrorTitle = TEXT("Connection Failed");
+		ConnectionErrorDetail = FString::Printf(
+			TEXT("Could not establish a MOBA session with %s (%s)."),
+			*Endpoint,
+			RawStatus.IsEmpty() ? TEXT("no response") : *RawStatus);
+	}
+}
+
 void AMobaArenaGameMode::OpenMenu()
 {
 	if (bMenuOpen || !GEngine || !GEngine->GameViewport)
@@ -131,31 +209,70 @@ void AMobaArenaGameMode::OpenMenu()
 		return;
 	}
 
-	const bool bConnected = PopgunClient && PopgunClient->IsConnected();
-	const FString MenuServerAddress = (LaunchConfig.bHasServerAddressArg || bConnected) ? LaunchConfig.ServerAddress : FString();
+	const TWeakObjectPtr<const AMobaArenaGameMode> WeakThis(this);
 	SAssignNew(MenuWidget, SMobaArenaMenu)
-		.InitialServerAddress(MenuServerAddress)
+		.InitialServerAddress(LaunchConfig.ServerAddress)
 		.InitialPlayerName(LaunchConfig.PlayerName)
 		.InitialBotCount(DesiredBotCount)
-		.bIsConnected(bConnected)
+		.IsConnected_Lambda([WeakThis]() -> bool
+		{
+			return WeakThis.IsValid() && WeakThis->IsConnectedToMatch();
+		})
+		.IsConnecting_Lambda([WeakThis]() -> bool
+		{
+			return WeakThis.IsValid() && WeakThis->IsConnectingToServer();
+		})
+		.StatusText_Lambda([WeakThis]() -> FString
+		{
+			if (!WeakThis.IsValid())
+			{
+				return TEXT("Ready to connect");
+			}
+			if (WeakThis->IsConnectingToServer())
+			{
+				return FString::Printf(
+					TEXT("Connecting to %s... (%.0fs)"),
+					*WeakThis->LaunchConfig.ServerAddress,
+					FMath::Max(0.0, FPlatformTime::Seconds() - WeakThis->ConnectStartedAtSeconds));
+			}
+			if (WeakThis->IsConnectedToMatch())
+			{
+				const long long PlayerId = static_cast<long long>(
+					WeakThis->PopgunClient ? WeakThis->PopgunClient->GetLocalPlayerId() : 0);
+				return FString::Printf(
+					TEXT("Connected to %s  \u00B7  Player #%lld"),
+					*WeakThis->LaunchConfig.ServerAddress,
+					PlayerId);
+			}
+			if (!WeakThis->ConnectionErrorTitle.IsEmpty())
+			{
+				return TEXT("Connection failed — check endpoint or server mode");
+			}
+			return TEXT("Ready to connect");
+		})
+		.ErrorTitle_Lambda([WeakThis]() -> FString
+		{
+			return WeakThis.IsValid() ? WeakThis->ConnectionErrorTitle : FString();
+		})
+		.ErrorDetail_Lambda([WeakThis]() -> FString
+		{
+			return WeakThis.IsValid() ? WeakThis->ConnectionErrorDetail : FString();
+		})
 		.OnConnect_UObject(this, &AMobaArenaGameMode::ConnectToServer)
+		.OnCancelConnect_UObject(this, &AMobaArenaGameMode::CancelConnection)
+		.OnEscape_UObject(this, &AMobaArenaGameMode::HandleMenuEscape)
 		.OnResume_UObject(this, &AMobaArenaGameMode::CloseMenu)
 		.OnDisconnect_UObject(this, &AMobaArenaGameMode::DisconnectFromServer)
-		.OnQuit_Lambda([this]()
-		{
-			if (APlayerController* PC = GetWorld() ? GetWorld()->GetFirstPlayerController() : nullptr)
-			{
-				UKismetSystemLibrary::QuitGame(GetWorld(), PC, EQuitPreference::Quit, false);
-			}
-			else
-			{
-				FGenericPlatformMisc::RequestExit(false);
-			}
-		});
+		.OnQuit_UObject(this, &AMobaArenaGameMode::QuitToDesktop);
 
 	MenuViewportContainer = SNew(SWeakWidget).PossiblyNullContent(MenuWidget.ToSharedRef());
 	GEngine->GameViewport->AddViewportWidgetContent(MenuViewportContainer.ToSharedRef(), 100);
 	bMenuOpen = true;
+
+	if (FSlateApplication::IsInitialized() && MenuWidget.IsValid())
+	{
+		FSlateApplication::Get().SetKeyboardFocus(MenuWidget, EFocusCause::SetDirectly);
+	}
 }
 
 void AMobaArenaGameMode::CloseMenu()
@@ -183,12 +300,73 @@ void AMobaArenaGameMode::ToggleMenu()
 {
 	if (bMenuOpen)
 	{
-		CloseMenu();
+		if (IsConnectedToMatch())
+		{
+			CloseMenu();
+		}
 	}
 	else
 	{
 		OpenMenu();
 	}
+}
+
+void AMobaArenaGameMode::HandleMenuEscape()
+{
+	LastEscapeHandledFrame = GFrameCounter;
+	if (IsConnectingToServer())
+	{
+		CancelConnection();
+	}
+	else if (bMenuOpen)
+	{
+		if (IsConnectedToMatch())
+		{
+			CloseMenu();
+		}
+	}
+	else
+	{
+		OpenMenu();
+	}
+}
+
+void AMobaArenaGameMode::CancelConnection()
+{
+	bPendingConnect = false;
+	if (PopgunClient)
+	{
+		PopgunClient->Disconnect();
+	}
+	ConnectionErrorTitle.Empty();
+	ConnectionErrorDetail.Empty();
+	if (!bMenuOpen)
+	{
+		OpenMenu();
+	}
+}
+
+void AMobaArenaGameMode::QuitToDesktop()
+{
+	bPendingConnect = false;
+	bWasConnected = false;
+	if (PopgunClient)
+	{
+		PopgunClient->Disconnect();
+	}
+	CloseMenu();
+
+	if (GEngine && GEngine->GameViewport)
+	{
+		GEngine->GameViewport->SetMouseLockMode(EMouseLockMode::DoNotLock);
+		GEngine->GameViewport->SetMouseCaptureMode(EMouseCaptureMode::NoCapture);
+	}
+	if (APlayerController* PC = GetWorld() ? GetWorld()->GetFirstPlayerController() : nullptr)
+	{
+		PC->bShowMouseCursor = true;
+	}
+
+	FPlatformMisc::RequestExit(false, TEXT("MobaArena.QuitToDesktop"));
 }
 
 void AMobaArenaGameMode::ConnectToServer(const FString& ServerAddress, const FString& PlayerName, int32 BotCount)
@@ -198,43 +376,110 @@ void AMobaArenaGameMode::ConnectToServer(const FString& ServerAddress, const FSt
 		return;
 	}
 
-	LaunchConfig.ServerAddress = ServerAddress;
-	LaunchConfig.PlayerName = PlayerName;
-	DesiredBotCount = FMath::Clamp(BotCount, 0, 10);
+	const FString TrimmedAddress = ServerAddress.TrimStartAndEnd();
+	FString TrimmedName = PlayerName.TrimStartAndEnd();
+	if (TrimmedName.IsEmpty())
+	{
+		TrimmedName = TEXT("Archmage");
+	}
+
+	auto IsValidEndpoint = [](const FString& Addr) -> bool
+	{
+		int32 ColonIndex = INDEX_NONE;
+		if (Addr.IsEmpty() || !Addr.FindLastChar(TEXT(':'), ColonIndex))
+		{
+			return false;
+		}
+		const FString Host = Addr.Left(ColonIndex).TrimStartAndEnd();
+		const FString PortStr = Addr.Mid(ColonIndex + 1).TrimStartAndEnd();
+		if (Host.IsEmpty() || PortStr.IsEmpty() || PortStr.Len() > 5)
+		{
+			return false;
+		}
+		for (const TCHAR Ch : PortStr)
+		{
+			if (!FChar::IsDigit(Ch))
+			{
+				return false;
+			}
+		}
+		const int32 Port = FCString::Atoi(*PortStr);
+		return Port >= 1 && Port <= 65535;
+	};
+
+	if (!IsValidEndpoint(TrimmedAddress))
+	{
+		bPendingConnect = false;
+		ConnectionErrorTitle = TEXT("Invalid Server Endpoint");
+		ConnectionErrorDetail = TEXT("Enter a valid host:port address (for example 127.0.0.1:7777).");
+		if (!bMenuOpen)
+		{
+			OpenMenu();
+		}
+		return;
+	}
+
+	LaunchConfig.ServerAddress = TrimmedAddress;
+	LaunchConfig.bHasServerAddressArg = true;
+	LaunchConfig.PlayerName = TrimmedName;
+	DesiredBotCount = FMath::Clamp(BotCount, 0, 9);
+	LaunchConfig.InitialBots = DesiredBotCount;
+
+	// Reset previous session tracking before reconnecting so an intentional reconnect
+	// from an in-match menu never triggers a false "Connection Lost" error.
+	bWasConnected = false;
 	bBotsConfiguredForSession = false;
-
+	LastMatchEpoch = -1;
+	MatchElapsedSeconds = 0.0f;
+	bHasLatestHud = false;
+	LatestEntities.Reset();
+	FriendlyVisionSources.Reset();
+	VisibleEntityIds.Reset();
 	WipeUnitActors();
-	PopgunClient->SetRules(TEXT("moba"));
-	PopgunClient->SetPlayerDisplayName(PlayerName);
 
-	const bool bStarted = PopgunClient->Connect(ServerAddress);
-	if (bStarted)
+	ConnectionErrorTitle.Empty();
+	ConnectionErrorDetail.Empty();
+	bPendingConnect = true;
+	ConnectStartedAtSeconds = FPlatformTime::Seconds();
+
+	PopgunClient->SetRules(TEXT("moba"));
+	PopgunClient->SetPlayerDisplayName(LaunchConfig.PlayerName);
+
+	const bool bStarted = PopgunClient->Connect(LaunchConfig.ServerAddress);
+	if (!bStarted)
 	{
-		UE_LOG(LogMobaArena, Log, TEXT("Connecting to MOBA server %s as %s (bots=%d)"), *ServerAddress, *PlayerName, DesiredBotCount);
-		CloseMenu();
+		bPendingConnect = false;
+		SetFormattedConnectionError(LaunchConfig.ServerAddress, PopgunClient->GetStatusText());
+		if (!bMenuOpen)
+		{
+			OpenMenu();
+		}
+		return;
 	}
-	else if (MenuWidget.IsValid())
-	{
-		MenuWidget->SetStatusText(FString::Printf(TEXT("Failed to connect to %s"), *ServerAddress), true);
-	}
+
+	UE_LOG(LogMobaArena, Log, TEXT("Connecting to MOBA server %s as %s (bots=%d)"), *LaunchConfig.ServerAddress, *LaunchConfig.PlayerName, DesiredBotCount);
 }
 
 void AMobaArenaGameMode::DisconnectFromServer()
 {
+	bPendingConnect = false;
+	bWasConnected = false;
+	bBotsConfiguredForSession = false;
+	LastMatchEpoch = -1;
+	MatchElapsedSeconds = 0.0f;
+	bHasLatestHud = false;
+	ConnectionErrorTitle.Empty();
+	ConnectionErrorDetail.Empty();
+
 	if (PopgunClient)
 	{
 		PopgunClient->Disconnect();
 	}
 	WipeUnitActors();
-	bWasConnected = false;
-	bBotsConfiguredForSession = false;
-	LastMatchEpoch = -1;
-	MatchElapsedSeconds = 0.0f;
 
-	if (MenuWidget.IsValid())
+	if (!bMenuOpen)
 	{
-		MenuWidget->SetConnectedState(false);
-		MenuWidget->SetStatusText(TEXT("Disconnected from server."));
+		OpenMenu();
 	}
 }
 
@@ -335,17 +580,52 @@ void AMobaArenaGameMode::Tick(float DeltaSeconds)
 	}
 
 	const bool bConnected = PopgunClient->IsConnected();
+	const bool bConnecting = PopgunClient->IsConnecting();
+
+	if (bPendingConnect)
+	{
+		if (bConnected)
+		{
+			bPendingConnect = false;
+			ConnectionErrorTitle.Empty();
+			ConnectionErrorDetail.Empty();
+			if (bMenuOpen)
+			{
+				CloseMenu();
+			}
+		}
+		else if (!bConnecting)
+		{
+			bPendingConnect = false;
+			SetFormattedConnectionError(LaunchConfig.ServerAddress, PopgunClient->GetStatusText());
+			if (!bMenuOpen)
+			{
+				OpenMenu();
+			}
+		}
+		else if ((FPlatformTime::Seconds() - ConnectStartedAtSeconds) >= 8.0)
+		{
+			bPendingConnect = false;
+			PopgunClient->Disconnect();
+			ConnectionErrorTitle = TEXT("Connection Timed Out");
+			ConnectionErrorDetail = FString::Printf(
+				TEXT("Could not reach %s within 8 seconds. Check the host:port and ensure a PopGun MOBA server is running."),
+				*LaunchConfig.ServerAddress);
+			if (!bMenuOpen)
+			{
+				OpenMenu();
+			}
+		}
+	}
+
 	if (bConnected && !bWasConnected)
 	{
 		bWasConnected = true;
+		MatchElapsedSeconds = 0.0f;
 		if (!bBotsConfiguredForSession)
 		{
 			PopgunClient->ConfigureBots(DesiredBotCount, EPopgunBotDifficulty::Medium);
 			bBotsConfiguredForSession = true;
-		}
-		if (MenuWidget.IsValid())
-		{
-			MenuWidget->SetConnectedState(true);
 		}
 	}
 	else if (!bConnected && bWasConnected)
@@ -354,10 +634,20 @@ void AMobaArenaGameMode::Tick(float DeltaSeconds)
 		bBotsConfiguredForSession = false;
 		LastMatchEpoch = -1;
 		MatchElapsedSeconds = 0.0f;
+		bHasLatestHud = false;
+		LatestEntities.Reset();
+		FriendlyVisionSources.Reset();
+		VisibleEntityIds.Reset();
 		WipeUnitActors();
-		if (MenuWidget.IsValid())
+		ConnectionErrorTitle = TEXT("Connection Lost");
+		const FString Raw = PopgunClient->GetStatusText();
+		ConnectionErrorDetail = FString::Printf(
+			TEXT("Disconnected from %s (%s)."),
+			*LaunchConfig.ServerAddress,
+			Raw.IsEmpty() ? TEXT("session closed") : *Raw);
+		if (!bMenuOpen)
 		{
-			MenuWidget->SetConnectedState(false);
+			OpenMenu();
 		}
 	}
 
@@ -624,7 +914,7 @@ void AMobaArenaGameMode::TickScreenshotCapture(float DeltaSeconds)
 	if (!bScreenshotRequested)
 	{
 		const bool bConnectedReady = PopgunClient && PopgunClient->IsConnected() && LatestEntities.Num() > 0;
-		const bool bMenuReady = !LaunchConfig.bAutoConnect && bMenuOpen;
+		const bool bMenuReady = bMenuOpen && !bPendingConnect;
 		const bool bDemoMid = FParse::Param(FCommandLine::Get(), TEXT("popgun-demo-mid"))
 			|| FParse::Param(FCommandLine::Get(), TEXT("-popgun-demo-mid"));
 		if (bConnectedReady && bDemoMid)
@@ -660,7 +950,7 @@ void AMobaArenaGameMode::TickScreenshotCapture(float DeltaSeconds)
 		if (PostScreenshotExitCountdown <= 0.0f)
 		{
 			bScreenshotPending = false;
-			FGenericPlatformMisc::RequestExit(false);
+			QuitToDesktop();
 		}
 	}
 }

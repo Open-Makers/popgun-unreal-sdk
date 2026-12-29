@@ -38,6 +38,13 @@ public:
 	void CloseMenu();
 	void ToggleMenu();
 	bool IsMenuOpen() const { return bMenuOpen; }
+	bool IsConnectedToMatch() const;
+	bool IsConnectingToServer() const;
+	TSharedPtr<SWidget> GetMenuWidget() const;
+	uint64 GetLastEscapeHandledFrame() const { return LastEscapeHandledFrame; }
+	void HandleMenuEscape();
+	void CancelConnection();
+	void QuitToDesktop();
 
 	void ConnectToServer(const FString& ServerAddress, const FString& PlayerName, int32 BotCount);
 	void DisconnectFromServer();
@@ -47,6 +54,7 @@ public:
 	void SpawnAbilityCastVfx(int32 AbilitySlot, const FVector& TargetWorldCm);
 
 private:
+	void SetFormattedConnectionError(const FString& Endpoint, const FString& RawStatus);
 	void WipeUnitActors();
 	void ReconcileEntities(float DeltaSeconds);
 	void ComputeFogOfWar(const TArray<FPopgunEntity>& Entities, int32 LocalTeam);
@@ -86,6 +94,11 @@ private:
 	TSharedPtr<SMobaArenaMenu> MenuWidget;
 	TSharedPtr<SWidget> MenuViewportContainer;
 	bool bMenuOpen = false;
+	bool bPendingConnect = false;
+	double ConnectStartedAtSeconds = 0.0;
+	FString ConnectionErrorTitle;
+	FString ConnectionErrorDetail;
+	uint64 LastEscapeHandledFrame = 0;
 
 	// Automated screenshot verification state
 	bool bScreenshotPending = false;

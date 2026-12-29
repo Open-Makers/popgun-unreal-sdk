@@ -102,7 +102,8 @@ namespace
 		float CanvasH,
 		float S,
 		const FVector2D& LeftAnchor,
-		const FVector2D& RightAnchor
+		const FVector2D& RightAnchor,
+		float MinTopUnscaled = 62.0f
 	)
 	{
 		FViperOpticalLayout Out;
@@ -118,11 +119,11 @@ namespace
 
 		const float LeftMaxX = FMath::Max(24.0f * S, Cx - RingRadius - ClusterW - 28.0f * S);
 		const float LeftX = FMath::Clamp(LeftAnchor.X - ClusterW * 0.5f, 24.0f * S, LeftMaxX);
-		const float LeftY = FMath::Clamp(LeftAnchor.Y - 46.0f * S, 62.0f * S, CanvasH * 0.34f);
+		const float LeftY = FMath::Clamp(LeftAnchor.Y - 46.0f * S, MinTopUnscaled * S, CanvasH * 0.34f);
 
 		const float RightMinX = FMath::Min(CanvasW - ClusterW - 24.0f * S, Cx + RingRadius + 28.0f * S);
 		const float RightX = FMath::Clamp(RightAnchor.X - ClusterW * 0.5f, RightMinX, CanvasW - ClusterW - 24.0f * S);
-		const float RightY = FMath::Clamp(RightAnchor.Y - 46.0f * S, 62.0f * S, CanvasH * 0.34f);
+		const float RightY = FMath::Clamp(RightAnchor.Y - 46.0f * S, MinTopUnscaled * S, CanvasH * 0.34f);
 
 		const float RailOffset = 10.0f * S;
 		const float Pad = 10.0f * S;
@@ -188,7 +189,125 @@ namespace
 		FVector2D RightAnchor(W * 0.82f, H * 0.28f);
 		ProjectCameraLocalAnchor(Canvas, CamTransform, FVector(166.0f, 64.0f, 36.0f), RightAnchor);
 
-		return ComputeViperOpticalLayoutFromAnchors(W, H, S, LeftAnchor, RightAnchor);
+		const float MinTopUnscaled = Pawn->IsCarriersAssault() ? 132.0f : 62.0f;
+		return ComputeViperOpticalLayoutFromAnchors(W, H, S, LeftAnchor, RightAnchor, MinTopUnscaled);
+	}
+
+	struct FCarrierAssaultHudLayout
+	{
+		FHudRect TopBannerRect;
+		FHudRect AuroraHpBarRect;
+		FHudRect BastionHpBarRect;
+		float ObjectiveRowY = 0.0f;
+		FHudRect ChaseGaugesRect;
+		FHudRect GravidarRect;
+		FHudRect BottomHintRect;
+		FHudRect TorpedoRackRect;
+	};
+
+	FCarrierAssaultHudLayout ComputeCarrierAssaultHudLayout(
+		float SizeX,
+		float SizeY,
+		float S,
+		bool bCockpitView,
+		bool bUsing3DCockpit
+	)
+	{
+		FCarrierAssaultHudLayout Out;
+		const float HalfW = SizeX * 0.5f;
+		const float BarW = 620.0f * S;
+		const float BarX = HalfW - BarW * 0.5f;
+		const float BarY = 50.0f * S;
+		const float BarH = 64.0f * S;
+
+		Out.TopBannerRect = FHudRect{ BarX, BarY, BarX + BarW, BarY + BarH };
+		Out.AuroraHpBarRect = FHudRect{ HalfW - 300.0f * S, BarY + 25.0f * S, HalfW - 70.0f * S, BarY + 35.0f * S };
+		Out.BastionHpBarRect = FHudRect{ HalfW + 70.0f * S, BarY + 25.0f * S, HalfW + 300.0f * S, BarY + 35.0f * S };
+		Out.ObjectiveRowY = BarY + 41.0f * S;
+
+		if (!bCockpitView)
+		{
+			Out.ChaseGaugesRect = FHudRect{ 24.0f * S, SizeY - 170.0f * S, 314.0f * S, SizeY - 42.0f * S };
+			Out.GravidarRect = FHudRect{ SizeX - 270.0f * S, SizeY - 212.0f * S, SizeX - 40.0f * S, SizeY - 64.0f * S };
+			Out.TorpedoRackRect = FHudRect{ 24.0f * S, SizeY - 258.0f * S, 314.0f * S, SizeY - 180.0f * S };
+		}
+		else if (bUsing3DCockpit)
+		{
+			Out.TorpedoRackRect = FHudRect{ 30.0f * S, SizeY - 150.0f * S, 280.0f * S, SizeY - 72.0f * S };
+		}
+		else
+		{
+			const float RackY = SizeY * 0.77f - 104.0f * S;
+			Out.TorpedoRackRect = FHudRect{ 30.0f * S, RackY, 280.0f * S, RackY + 78.0f * S };
+		}
+
+		Out.BottomHintRect = FHudRect{ 0.0f, SizeY - 36.0f * S, SizeX, SizeY };
+		return Out;
+	}
+
+	FHudRect CarrierEdgeMarkerBox(const FVector2D& Edge, float SizeX, float S)
+	{
+		const bool bRightAligned = Edge.X > SizeX * 0.5f + 80.0f * S;
+		const float MinX = bRightAligned ? (Edge.X - 160.0f * S) : (Edge.X - 40.0f * S);
+		const float MaxX = bRightAligned ? (Edge.X + 14.0f * S) : (Edge.X + 120.0f * S);
+		return FHudRect{ MinX, Edge.Y - 14.0f * S, MaxX, Edge.Y + 28.0f * S };
+	}
+
+	FVector2D ClampCarrierEdgeMarker(
+		const FVector2D& InDir,
+		float SizeX,
+		float SizeY,
+		float S,
+		const FCarrierAssaultHudLayout& Layout
+	)
+	{
+		const float HalfW = SizeX * 0.5f;
+		const float HalfH = SizeY * 0.5f;
+		const float SafeMinX = 56.0f * S;
+		const float SafeMaxX = FMath::Max(SafeMinX, SizeX - 56.0f * S);
+		const float SafeMinY = 130.0f * S;
+		const float SafeMaxY = FMath::Max(SafeMinY, SizeY - 72.0f * S);
+
+		FVector2D Dir = InDir.GetSafeNormal();
+		if (Dir.IsNearlyZero())
+		{
+			Dir = FVector2D(0.0f, 1.0f);
+		}
+
+		float T = TNumericLimits<float>::Max();
+		if (Dir.X > 1e-4f)
+		{
+			T = FMath::Min(T, (SafeMaxX - HalfW) / Dir.X);
+		}
+		else if (Dir.X < -1e-4f)
+		{
+			T = FMath::Min(T, (SafeMinX - HalfW) / Dir.X);
+		}
+		if (Dir.Y > 1e-4f)
+		{
+			T = FMath::Min(T, (SafeMaxY - HalfH) / Dir.Y);
+		}
+		else if (Dir.Y < -1e-4f)
+		{
+			T = FMath::Min(T, (SafeMinY - HalfH) / Dir.Y);
+		}
+
+		FVector2D Edge = FVector2D(HalfW, HalfH) + Dir * FMath::Max(0.0f, T);
+		Edge.X = FMath::Clamp(Edge.X, SafeMinX, SafeMaxX);
+		Edge.Y = FMath::Clamp(Edge.Y, SafeMinY, SafeMaxY);
+
+		const FHudRect Panels[] = { Layout.ChaseGaugesRect, Layout.TorpedoRackRect, Layout.GravidarRect };
+		for (int32 Pass = 0; Pass < 2; ++Pass)
+		{
+			for (const FHudRect& Panel : Panels)
+			{
+				if (Panel.IsValid() && CarrierEdgeMarkerBox(Edge, SizeX, S).Intersects(Panel))
+				{
+					Edge.Y = FMath::Max(SafeMinY, FMath::Min(Edge.Y, Panel.MinY - 32.0f * S));
+				}
+			}
+		}
+		return Edge;
 	}
 
 	bool RectOverlapsViperPanels(const FHudRect& Rect, const FViperOpticalLayout& Layout)
@@ -2568,30 +2687,39 @@ void ASpaceArenaHud::DrawCarrierAssaultHud(const ASpaceArenaPawn* Pawn, UFont* F
 	const FLinearColor Ink(0.88f, 0.96f, 1.0f);
 	const float HalfW = Canvas->SizeX * 0.5f;
 	const float HalfH = Canvas->SizeY * 0.5f;
+	const FCarrierAssaultHudLayout Layout = ComputeCarrierAssaultHudLayout(
+		Canvas->SizeX, Canvas->SizeY, S, Pawn->IsCockpitView(), Pawn->IsUsing3DCockpit());
 
-	// Battle bar: per-team Stage-1 pips and core HP either side of the match clock
-	const float BarW = 620.0f * S;
-	const float BarX = HalfW - BarW * 0.5f;
-	const float BarY = 50.0f * S;
-	DrawRect(FLinearColor(0.03f, 0.05f, 0.11f, 0.72f), BarX, BarY, BarW, 46.0f * S);
+	// Battle bar: 3-row layout (labels + pips, core HP bars, centered objective)
+	const float BarX = Layout.TopBannerRect.MinX;
+	const float BarY = Layout.TopBannerRect.MinY;
+	const float BarW = Layout.TopBannerRect.MaxX - Layout.TopBannerRect.MinX;
+	const float BarH = Layout.TopBannerRect.MaxY - Layout.TopBannerRect.MinY;
+	DrawRect(FLinearColor(0.03f, 0.05f, 0.11f, 0.72f), BarX, BarY, BarW, BarH);
 	for (int32 Team = 1; Team <= 2; ++Team)
 	{
 		const bool bLeft = Team == 1;
 		const FLinearColor Col = bLeft ? AuroraCol : BastionCol;
-		const float X = bLeft ? BarX + 10.0f * S : BarX + BarW * 0.5f + 62.0f * S;
-		DrawText(bLeft ? TEXT("AURORA") : TEXT("BASTION"), Col, X, BarY + 4.0f * S, Font, 0.95f * S);
+		const FHudRect& HpRect = bLeft ? Layout.AuroraHpBarRect : Layout.BastionHpBarRect;
+		const float X = HpRect.MinX;
+		DrawText(bLeft ? TEXT("AURORA") : TEXT("BASTION"), Col, X, BarY + 6.0f * S, Font, 0.95f * S);
 		for (int32 Pip = 0; Pip < Battle.Stage1Total[Team]; ++Pip)
 		{
 			const FLinearColor PipCol = Pip < Battle.Stage1Alive[Team] ? Col : FLinearColor(0.25f, 0.25f, 0.28f, 0.8f);
-			DrawRect(PipCol, X + 70.0f * S + Pip * 16.0f * S, BarY + 6.0f * S, 11.0f * S, 11.0f * S);
+			DrawRect(PipCol, X + 70.0f * S + Pip * 16.0f * S, BarY + 8.0f * S, 11.0f * S, 11.0f * S);
 		}
-		DrawProgressBar(X, BarY + 28.0f * S, 230.0f * S, 9.0f * S, Battle.CoreHp[Team], Col, FLinearColor(0.05f, 0.06f, 0.1f, 0.9f), Col, S);
+		DrawProgressBar(HpRect.MinX, HpRect.MinY, HpRect.MaxX - HpRect.MinX, HpRect.MaxY - HpRect.MinY,
+			Battle.CoreHp[Team], Col, FLinearColor(0.05f, 0.06f, 0.1f, 0.9f), Col, S);
 	}
 	const int32 Secs = FMath::Max(0, FMath::CeilToInt(Battle.RemainingSecs));
-	DrawText(FString::Printf(TEXT("%02d:%02d"), Secs / 60, Secs % 60), Ink, HalfW - 22.0f * S, BarY + 5.0f * S, Font, 1.25f * S);
+	DrawText(FString::Printf(TEXT("%02d:%02d"), Secs / 60, Secs % 60), Ink, HalfW - 22.0f * S, BarY + 6.0f * S, Font, 1.25f * S);
 	const bool bEnemyShielded = LocalTeam > 0 && Battle.Stage1Alive[EnemyTeam] > 0;
 	const FString Objective = bEnemyShielded ? TEXT("DESTROY [1] SHIELD GEN + TURRETS") : TEXT("HIT THE [2] CORE");
-	DrawText(Objective, FLinearColor(1.0f, 0.82f, 0.30f), HalfW - 105.0f * S, BarY + 28.0f * S, Font, 0.85f * S);
+	const float ObjScale = 0.85f * S;
+	float ObjW = 0.0f;
+	float ObjH = 0.0f;
+	Canvas->TextSize(Font, Objective, ObjW, ObjH);
+	DrawText(Objective, FLinearColor(1.0f, 0.82f, 0.30f), HalfW - 0.5f * ObjW * ObjScale, Layout.ObjectiveRowY, Font, ObjScale);
 
 	// [1] / [2] markers (hostile) and PROTECT markers (friendly), with edge chevrons when off screen
 	APlayerController* PC = GetOwningPlayerController();
@@ -2661,25 +2789,35 @@ void ASpaceArenaHud::DrawCarrierAssaultHud(const ASpaceArenaPawn* Pawn, UFont* F
 			{
 				Dir = FVector2D(0.0f, 1.0f);
 			}
-			const float Scale = FMath::Min((HalfW - Margin) / FMath::Max(FMath::Abs(Dir.X), 0.001f), (HalfH - Margin) / FMath::Max(FMath::Abs(Dir.Y), 0.001f));
-			const FVector2D Edge = FVector2D(HalfW, HalfH) + Dir * Scale;
+			const FVector2D Edge = ClampCarrierEdgeMarker(Dir, Canvas->SizeX, Canvas->SizeY, S, Layout);
 			const FVector2D Side(-Dir.Y, Dir.X);
 			const FVector2D Tip = Edge + Dir * 10.0f * S;
 			const FVector2D Left = Edge - Dir * 8.0f * S + Side * 9.0f * S;
 			const FVector2D Right = Edge - Dir * 8.0f * S - Side * 9.0f * S;
 			DrawLine(Tip.X, Tip.Y, Left.X, Left.Y, Col, 2.0f * S);
 			DrawLine(Tip.X, Tip.Y, Right.X, Right.Y, Col, 2.0f * S);
-			DrawText(Tag, Col, Edge.X - 30.0f * S, Edge.Y + 12.0f * S, Font, 0.75f * S);
+			const float TagScale = 0.75f * S;
+			float TagX = Edge.X - 30.0f * S;
+			if (Edge.X > HalfW + 80.0f * S)
+			{
+				float TagW = 0.0f;
+				float TagH = 0.0f;
+				Canvas->TextSize(Font, Tag, TagW, TagH);
+				TagX = Edge.X - TagW * TagScale - 14.0f * S;
+			}
+			DrawText(Tag, Col, TagX, Edge.Y + 12.0f * S, Font, TagScale);
 		}
 	}
 
 	// Torpedo rack block
-	const float RackX = 30.0f * S;
-	const float RackY = Canvas->SizeY - 150.0f * S;
-	DrawRect(FLinearColor(0.03f, 0.05f, 0.11f, 0.72f), RackX, RackY, 250.0f * S, 78.0f * S);
+	const float RackX = Layout.TorpedoRackRect.MinX;
+	const float RackY = Layout.TorpedoRackRect.MinY;
+	const float RackW = Layout.TorpedoRackRect.MaxX - Layout.TorpedoRackRect.MinX;
+	const float RackH = Layout.TorpedoRackRect.MaxY - Layout.TorpedoRackRect.MinY;
+	DrawRect(FLinearColor(0.03f, 0.05f, 0.11f, 0.72f), RackX, RackY, RackW, RackH);
 	DrawText(FString::Printf(TEXT("TORPEDOES %d/%d"), Pawn->GetTorpedoAmmo(), Pawn->GetMaxTorpedoes()), Ink, RackX + 10.0f * S, RackY + 6.0f * S, Font, 1.05f * S);
 	const float Reload = Pawn->GetTorpedoReloadRemainingSec();
-	DrawProgressBar(RackX + 10.0f * S, RackY + 30.0f * S, 230.0f * S, 8.0f * S, Pawn->GetTorpedoCooldownProgress(), FLinearColor(1.0f, 0.62f, 0.2f), FLinearColor(0.05f, 0.06f, 0.1f, 0.9f), FLinearColor(1.0f, 0.62f, 0.2f), S);
+	DrawProgressBar(RackX + 10.0f * S, RackY + 30.0f * S, RackW - 20.0f * S, 8.0f * S, Pawn->GetTorpedoCooldownProgress(), FLinearColor(1.0f, 0.62f, 0.2f), FLinearColor(0.05f, 0.06f, 0.1f, 0.9f), FLinearColor(1.0f, 0.62f, 0.2f), S);
 	DrawText(Reload > 0.0f ? FString::Printf(TEXT("RELOADING %.0fs"), Reload) : FString(TEXT("READY")), Ink, RackX + 10.0f * S, RackY + 42.0f * S, Font, 0.8f * S);
 	if (Pawn->GetResupplyFlashAlpha() > 0.02f)
 	{
@@ -2689,7 +2827,7 @@ void ASpaceArenaHud::DrawCarrierAssaultHud(const ASpaceArenaPawn* Pawn, UFont* F
 	{
 		DrawText(TEXT("RESUPPLY NEAR CARRIER"), FLinearColor(1.0f, 0.82f, 0.30f), RackX + 10.0f * S, RackY + 58.0f * S, Font, 0.8f * S);
 	}
-	DrawText(TEXT("[H] THREAT"), FLinearColor(0.6f, 0.7f, 0.8f), RackX + 160.0f * S, RackY + 58.0f * S, Font, 0.75f * S);
+	DrawText(TEXT("[H] THREAT"), FLinearColor(0.6f, 0.7f, 0.8f), RackX + RackW - 90.0f * S, RackY + 58.0f * S, Font, 0.75f * S);
 
 	// Hit feedback label under the crosshair
 	if (Pawn->GetHitFeedbackAlpha() > 0.02f)
@@ -2992,6 +3130,80 @@ bool FSpaceArenaHudDeathAndAlertLayoutTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Cramped corridor drops lowest priority alerts"), Clipped.VisibleCount, 1);
 	TestEqual(TEXT("No alerts yields empty stack"), ComputeAlertStack(100.0f, 400.0f, 22.0f, 36.0f, 0).VisibleCount, 0);
 
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FSpaceArenaHudCarrierAssaultLayoutNoOverlapTest,
+	"SpaceArena.Hud.CarrierAssaultLayoutNoOverlap",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter
+)
+
+bool FSpaceArenaHudCarrierAssaultLayoutNoOverlapTest::RunTest(const FString& Parameters)
+{
+	const FVector2D Viewports[] = {
+		FVector2D(1920.0f, 1080.0f),
+		FVector2D(2560.0f, 1440.0f),
+		FVector2D(1280.0f, 720.0f)
+	};
+	struct FViewMode { bool bCockpit; bool b3D; const TCHAR* Name; };
+	const FViewMode Modes[] = {
+		{ false, false, TEXT("Chase") },
+		{ true,  true,  TEXT("3DCockpit") },
+		{ true,  false, TEXT("2DCockpit") }
+	};
+
+	for (const FVector2D& Vp : Viewports)
+	{
+		const float S = FMath::Max(0.75f, Vp.Y / 1080.0f);
+		const FHudRect Dash2D{ 0.0f, Vp.Y * 0.77f - 18.0f * S, Vp.X, Vp.Y };
+		const FViperOpticalLayout Viper = ComputeViperOpticalLayoutFromAnchors(
+			Vp.X, Vp.Y, S, FVector2D(Vp.X * 0.18f, Vp.Y * 0.10f), FVector2D(Vp.X * 0.82f, Vp.Y * 0.10f), 132.0f);
+
+		for (const FViewMode& Mode : Modes)
+		{
+			const FCarrierAssaultHudLayout L = ComputeCarrierAssaultHudLayout(Vp.X, Vp.Y, S, Mode.bCockpit, Mode.b3D);
+
+			TestTrue(TEXT("Objective row strictly below Aurora & Bastion HP bars"),
+				L.ObjectiveRowY > L.AuroraHpBarRect.MaxY && L.ObjectiveRowY > L.BastionHpBarRect.MaxY);
+			TestFalse(TEXT("Torpedo rack never overlaps top banner"), L.TorpedoRackRect.Intersects(L.TopBannerRect));
+			TestFalse(TEXT("Torpedo rack never overlaps bottom hint bar"), L.TorpedoRackRect.Intersects(L.BottomHintRect));
+			if (!Mode.bCockpit)
+			{
+				TestFalse(TEXT("Chase torpedo rack never overlaps chase gauges"), L.TorpedoRackRect.Intersects(L.ChaseGaugesRect));
+				TestFalse(TEXT("Chase torpedo rack never overlaps gravidar"), L.TorpedoRackRect.Intersects(L.GravidarRect));
+			}
+			else if (Mode.b3D)
+			{
+				TestFalse(TEXT("Top banner never overlaps 3D Viper left optical panel"), L.TopBannerRect.Intersects(Viper.LeftPanel));
+				TestFalse(TEXT("Top banner never overlaps 3D Viper right optical panel"), L.TopBannerRect.Intersects(Viper.RightPanel));
+			}
+			else
+			{
+				TestFalse(TEXT("2D cockpit torpedo rack never overlaps 2D dash"), L.TorpedoRackRect.Intersects(Dash2D));
+			}
+
+			for (int32 Step = 0; Step < 16; ++Step)
+			{
+				const float Angle = (UE_TWO_PI * Step) / 16.0f;
+				const FVector2D Dir(FMath::Cos(Angle), FMath::Sin(Angle));
+				const FVector2D Edge = ClampCarrierEdgeMarker(Dir, Vp.X, Vp.Y, S, L);
+				const FHudRect Box = CarrierEdgeMarkerBox(Edge, Vp.X, S);
+
+				TestFalse(TEXT("Edge marker never overlaps top banner"), Box.Intersects(L.TopBannerRect));
+				TestFalse(TEXT("Edge marker never overlaps bottom hint bar"), Box.Intersects(L.BottomHintRect));
+				TestFalse(TEXT("Edge marker never overlaps torpedo rack"), Box.Intersects(L.TorpedoRackRect));
+				if (L.ChaseGaugesRect.IsValid())
+				{
+					TestFalse(TEXT("Edge marker never overlaps chase gauges"), Box.Intersects(L.ChaseGaugesRect));
+				}
+				if (L.GravidarRect.IsValid())
+				{
+					TestFalse(TEXT("Edge marker never overlaps gravidar"), Box.Intersects(L.GravidarRect));
+				}
+			}
+		}
+	}
 	return true;
 }
 

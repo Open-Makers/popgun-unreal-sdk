@@ -454,8 +454,25 @@ pub(crate) fn step_torpedoes(
     }
 }
 
-/// Server AA flak: every alive enemy turret in range chips enemy fighters and bombers.
-/// Hangar zones, allies, subsystems and torpedoes are never hit.
+/// Whether a carrier turret at `turret_pos` (deck normal `turret_up`) can hit `target_pos`
+/// with AA flak: within `FLAK_RANGE`, above the firing hemisphere (allowing `-0.15` deck-edge
+/// depression), and with clear line of sight past carrier hulls.
+pub fn turret_can_hit_flak(turret_pos: Vec3, turret_up: Vec3, target_pos: Vec3) -> bool {
+    let delta = target_pos - turret_pos;
+    let dist_sq = delta.length_squared();
+    if dist_sq > FLAK_RANGE * FLAK_RANGE {
+        return false;
+    }
+    let dist = dist_sq.sqrt();
+    if dist > 1e-3 && delta.dot(turret_up) < -0.15 * dist {
+        return false;
+    }
+    let muzzle = turret_pos + turret_up * 2.0;
+    carriers::raycast_hulls(muzzle.to_array(), target_pos.to_array()).is_none()
+}
+
+/// Server AA flak: each alive enemy turret with range, hemisphere and hull LOS chips enemy
+/// fighters and bombers. Hangar zones, allies, subsystems and torpedoes are never hit.
 pub(crate) fn apply_flak(
     st: &mut SpaceState,
     world: &mut World,
@@ -466,13 +483,18 @@ pub(crate) fn apply_flak(
     if !tick.is_multiple_of(FLAK_PERIOD_TICKS) || st.assault.frozen() {
         return;
     }
-    let mut turrets: [Vec<PlayerId>; 2] = [Vec::new(), Vec::new()];
+    let mut turrets: [Vec<(PlayerId, Vec3, Vec3)>; 2] = [Vec::new(), Vec::new()];
     for (&id, s) in &st.ships {
         if s.alive
             && s.kind == KIND_CARRIER_TURRET
             && (TEAM_AURORA..=TEAM_BASTION).contains(&s.team)
+            && let Some(e) = world.get(s.entity)
         {
-            turrets[usize::from(s.team - TEAM_AURORA)].push(id);
+            turrets[usize::from(s.team - TEAM_AURORA)].push((
+                id,
+                e.position,
+                s.aim_dir.normalize_or_zero(),
+            ));
         }
     }
     for (&id, ship) in &mut st.ships {
@@ -487,20 +509,26 @@ pub(crate) fn apply_flak(
         } else {
             TEAM_AURORA
         };
-        let enemy_turrets = &turrets[usize::from(enemy_team - TEAM_AURORA)];
-        let Some(&gunner) = enemy_turrets.first() else {
-            continue;
-        };
         let Some(pos) = world.get(ship.entity).map(|e| e.position) else {
             continue;
         };
-        if carriers::is_in_hangar_zone(pos.to_array())
-            || carriers::distance_to_hull(carriers::hull_of_team(enemy_team), pos) > FLAK_RANGE
-        {
+        if carriers::is_in_hangar_zone(pos.to_array()) {
             continue;
         }
+        let enemy_turrets = &turrets[usize::from(enemy_team - TEAM_AURORA)];
+        let mut first_gunner = None;
+        let mut hitting_count = 0usize;
+        for &(turret_id, turret_pos, turret_up) in enemy_turrets {
+            if turret_can_hit_flak(turret_pos, turret_up, pos) {
+                first_gunner.get_or_insert(turret_id);
+                hitting_count += 1;
+            }
+        }
+        let Some(gunner) = first_gunner else {
+            continue;
+        };
         let (shield_damage, hull_damage, broke, dead) =
-            apply_damage(ship, FLAK_DAMAGE * enemy_turrets.len() as f32, cfg);
+            apply_damage(ship, FLAK_DAMAGE * hitting_count as f32, cfg);
         events.push(SpaceEvent::Hit {
             attacker: gunner,
             victim: id,
@@ -864,6 +892,99 @@ mod tests {
             tick_with(&mut sim, &[]);
             assert_eq!(hp(&sim, owner), TORPEDO_HP);
         }
+    }
+
+    #[test]
+    fn flak_requires_per_turret_range_hemisphere_and_hull_los() {
+        let mut sim = duel();
+        let gen_pos = pos_of(&sim, subsystem(&sim, TEAM_BASTION, KIND_SHIELD_GEN));
+        let turrets: Vec<PlayerId> = subsystems(&sim, TEAM_BASTION)
+            .into_iter()
+            .filter(|&id| kind_of(&sim, id) == KIND_CARRIER_TURRET)
+            .collect();
+        assert_eq!(turrets.len(), 2);
+        let (t0_pos, t1_pos) = (pos_of(&sim, turrets[0]), pos_of(&sim, turrets[1]));
+        let turret_up = sim.state.ships[&turrets[0]].aim_dir.normalize();
+        let t_mid = (t0_pos + t1_pos) * 0.5;
+
+        let measure_flak_damage = |sim: &mut Sim<SpaceRules>, pos: Vec3| -> f32 {
+            let cfg = sim.state.cfg.clone();
+            let ship = sim.state.ships.get_mut(&ALICE).unwrap();
+            ship.alive = true;
+            ship.shield = cfg.max_shield;
+            ship.hull = cfg.max_hull;
+            place(sim, ALICE, pos);
+            let before = cfg.max_shield + cfg.max_hull;
+            for _ in 0..FLAK_PERIOD_TICKS {
+                tick_with(sim, &[]);
+            }
+            let ship = &sim.state.ships[&ALICE];
+            before - (ship.shield + ship.hull)
+        };
+
+        // a) Far along hull (120 m above Bastion's bow shield gen): out of range of both turrets.
+        let far_pos = gen_pos + turret_up * 120.0;
+        assert!((far_pos - t0_pos).length() > FLAK_RANGE);
+        assert!((far_pos - t1_pos).length() > FLAK_RANGE);
+        assert_eq!(
+            measure_flak_damage(&mut sim, far_pos),
+            0.0,
+            "far along hull takes 0 flak"
+        );
+
+        // b) Ventral / below keel within 480 m: rejected by turret firing hemisphere.
+        let ventral_pos = t_mid - turret_up * 260.0;
+        assert!((ventral_pos - t0_pos).length() <= FLAK_RANGE);
+        assert!((ventral_pos - t1_pos).length() <= FLAK_RANGE);
+        assert_eq!(
+            measure_flak_damage(&mut sim, ventral_pos),
+            0.0,
+            "ventral below keel takes 0 flak"
+        );
+
+        // c) Hull-occluded within 480 m above horizon (behind Bastion's bridge tower).
+        let to_gen = gen_pos - t_mid;
+        let forward = (to_gen - turret_up * to_gen.dot(turret_up)).normalize();
+        let occ_pos = t_mid + forward * 465.0 + turret_up * 20.0;
+        assert!((occ_pos - t0_pos).length() <= FLAK_RANGE);
+        assert!((occ_pos - t1_pos).length() <= FLAK_RANGE);
+        assert!((occ_pos - t0_pos).dot(turret_up) >= 0.0);
+        assert!((occ_pos - t1_pos).dot(turret_up) >= 0.0);
+        assert!(
+            carriers::raycast_hulls((t0_pos + turret_up * 2.0).to_array(), occ_pos.to_array())
+                .is_some(),
+            "turret 0 must be hull-occluded"
+        );
+        assert!(
+            carriers::raycast_hulls((t1_pos + turret_up * 2.0).to_array(), occ_pos.to_array())
+                .is_some(),
+            "turret 1 must be hull-occluded"
+        );
+        assert_eq!(
+            measure_flak_damage(&mut sim, occ_pos),
+            0.0,
+            "hull-occluded fighter takes 0 flak"
+        );
+
+        // d) Single-turret vs dual-turret damage.
+        let lateral_outward = (t0_pos - t1_pos).normalize();
+        let single_pos = t0_pos + lateral_outward * 430.0 + turret_up * 120.0;
+        assert!(turret_can_hit_flak(t0_pos, turret_up, single_pos));
+        assert!(!turret_can_hit_flak(t1_pos, turret_up, single_pos));
+        assert_eq!(
+            measure_flak_damage(&mut sim, single_pos),
+            FLAK_DAMAGE,
+            "single turret in range deals FLAK_DAMAGE"
+        );
+
+        let dual_pos = t_mid + turret_up * 250.0;
+        assert!(turret_can_hit_flak(t0_pos, turret_up, dual_pos));
+        assert!(turret_can_hit_flak(t1_pos, turret_up, dual_pos));
+        assert_eq!(
+            measure_flak_damage(&mut sim, dual_pos),
+            2.0 * FLAK_DAMAGE,
+            "both turrets in range deal 2 * FLAK_DAMAGE"
+        );
     }
 
     #[test]

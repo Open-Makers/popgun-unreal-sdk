@@ -278,7 +278,7 @@ impl PopgunClient {
         0
     }
 
-    pub fn disconnect(&mut self) {
+    fn close_session(&mut self) {
         #[cfg(all(
             any(feature = "genre-space", feature = "genre-moba"),
             not(target_arch = "wasm32")
@@ -306,6 +306,10 @@ impl PopgunClient {
         self.latest_moba_hud = None;
         self.missile_input = false;
         self.missile_latched = false;
+    }
+
+    pub fn disconnect(&mut self) {
+        self.close_session();
         self.status_text = "disconnected".to_owned();
     }
 
@@ -501,11 +505,20 @@ impl PopgunClient {
 
         let mut drop_session = false;
         if let Some(session) = &mut self.session {
-            if let Err(err) = session.net.update(dt_secs) {
+            let net_res = session.net.update(dt_secs);
+            session.handle_controls();
+            if let Some(reason) = session.rejected.take() {
+                self.status_text = format!("rejected: {reason}");
+                drop_session = true;
+            } else if let Err(err) = net_res {
                 self.status_text = format!("net error: {err}");
                 drop_session = true;
             } else if session.net.is_disconnected() {
-                self.status_text = "disconnected".to_owned();
+                self.status_text = if session.welcomed {
+                    "disconnected".to_owned()
+                } else {
+                    "connection timed out".to_owned()
+                };
                 drop_session = true;
             } else {
                 if session.net.is_connected() && !session.hello_sent {
@@ -514,74 +527,69 @@ impl PopgunClient {
                     self.status_text = "handshake".to_owned();
                 }
 
-                session.handle_controls();
                 if let Some(hud) = session.latest_moba_hud() {
                     self.latest_moba_hud = Some(*hud);
                 }
-                if let Some(reason) = session.rejected.take() {
-                    self.status_text = format!("rejected: {reason}");
-                    drop_session = true;
-                } else {
-                    let (latest, received) = session.drain_latest_snapshot();
-                    session.telemetry.record_snapshots(received);
 
-                    if let Some(snap) = latest {
-                        self.entities.clear();
-                        for ent in &snap.entities {
-                            if let Some(decoded) = session.codec.decode_entity(ent.id, &ent.data) {
-                                self.entities.push(decoded);
-                            }
+                let (latest, received) = session.drain_latest_snapshot();
+                session.telemetry.record_snapshots(received);
+
+                if let Some(snap) = latest {
+                    self.entities.clear();
+                    for ent in &snap.entities {
+                        if let Some(decoded) = session.codec.decode_entity(ent.id, &ent.data) {
+                            self.entities.push(decoded);
                         }
                     }
-
-                    if session.welcomed {
-                        if let Some(pid) = session.player_id {
-                            self.status_text = format!("connected (player #{pid})");
-                        }
-                        session.maybe_send_pump_ping();
-                        let step_dt = 1.0 / f64::from(session.tick_hz.max(1));
-                        session.send_accumulator += clamped_dt;
-                        if session.send_accumulator >= step_dt {
-                            session.send_accumulator %= step_dt;
-                            if session.codec.is_fps() {
-                                if let Some(fps) = self.fps_input {
-                                    session.send_fps_input(fps);
-                                }
-                            } else {
-                                let (mx, my, mz) = self.move_override.unwrap_or((0.0, 0.0, 0.0));
-                                let (ax, ay) = self.aim_override.unwrap_or((0.0, 0.0));
-                                let (aim_oct_x, aim_oct_y) =
-                                    carrier_aim_oct(self.aim_override, session.is_carriers_map());
-                                let buttons = Self::take_outbound_buttons(
-                                    self.fire_input,
-                                    self.boost_input,
-                                    self.drift_input,
-                                    self.missile_input,
-                                    &mut self.missile_latched,
-                                );
-                                let input = BasicInput {
-                                    move_x: axis_to_i8(mx),
-                                    move_y: axis_to_i8(mz),
-                                    aim_x: axis_to_i8(ax),
-                                    aim_y: axis_to_i8(ay),
-                                    buttons,
-                                    aim_oct_x,
-                                    aim_oct_y,
-                                };
-                                session.send_basic_input(input, axis_to_i8(my));
-                            }
-                        }
-                    }
-
-                    let stats = session.net.link_metrics();
-                    session.telemetry.sample(dt_secs, stats);
-                    session.net.flush();
                 }
+
+                if session.welcomed {
+                    if let Some(pid) = session.player_id {
+                        self.status_text = format!("connected (player #{pid})");
+                    }
+                    session.maybe_send_pump_ping();
+                    let step_dt = 1.0 / f64::from(session.tick_hz.max(1));
+                    session.send_accumulator += clamped_dt;
+                    if session.send_accumulator >= step_dt {
+                        session.send_accumulator %= step_dt;
+                        if session.codec.is_fps() {
+                            if let Some(fps) = self.fps_input {
+                                session.send_fps_input(fps);
+                            }
+                        } else {
+                            let (mx, my, mz) = self.move_override.unwrap_or((0.0, 0.0, 0.0));
+                            let (ax, ay) = self.aim_override.unwrap_or((0.0, 0.0));
+                            let (aim_oct_x, aim_oct_y) =
+                                carrier_aim_oct(self.aim_override, session.is_carriers_map());
+                            let buttons = Self::take_outbound_buttons(
+                                self.fire_input,
+                                self.boost_input,
+                                self.drift_input,
+                                self.missile_input,
+                                &mut self.missile_latched,
+                            );
+                            let input = BasicInput {
+                                move_x: axis_to_i8(mx),
+                                move_y: axis_to_i8(mz),
+                                aim_x: axis_to_i8(ax),
+                                aim_y: axis_to_i8(ay),
+                                buttons,
+                                aim_oct_x,
+                                aim_oct_y,
+                            };
+                            session.send_basic_input(input, axis_to_i8(my));
+                        }
+                    }
+                }
+
+                let stats = session.net.link_metrics();
+                session.telemetry.sample(dt_secs, stats);
+                session.net.flush();
             }
         }
 
         if drop_session {
-            self.disconnect();
+            self.close_session();
         } else {
             #[cfg(all(
                 any(feature = "genre-space", feature = "genre-moba"),
@@ -766,5 +774,81 @@ impl PopgunClient {
 impl Drop for PopgunClient {
     fn drop(&mut self) {
         self.disconnect();
+    }
+}
+
+#[cfg(all(test, feature = "genre-moba"))]
+mod tests {
+    use super::*;
+    use protocol::RejectReason;
+
+    #[test]
+    fn reject_status_persists_after_poll_and_same_tick_disconnect() {
+        let mut client = PopgunClient::new();
+        client.set_rules_name("moba");
+        client.connect_pump().expect("connect_pump");
+        client.poll(0.016);
+        assert!(client.is_connecting());
+
+        let reject = protocol::encode(&Control::Reject {
+            reason: RejectReason::RulesMismatch,
+        });
+        client
+            .push_packet(ChannelKind::ReliableOrdered as u8, &reject)
+            .expect("push reject");
+        // Simulate server closing the transport in the same packet batch as Reject.
+        client.session.as_mut().expect("session").net.disconnect();
+
+        client.poll(0.016);
+        assert!(!client.is_connected());
+        assert!(!client.is_connecting());
+        assert_eq!(client.status_text(), "rejected: RulesMismatch");
+
+        // Status must survive subsequent idle polls.
+        client.poll(0.016);
+        client.poll(0.016);
+        assert!(!client.is_connected());
+        assert!(!client.is_connecting());
+        assert_eq!(client.status_text(), "rejected: RulesMismatch");
+    }
+
+    #[test]
+    fn explicit_disconnect_resets_status_text() {
+        let mut client = PopgunClient::new();
+        client.set_rules_name("moba");
+        client.connect_pump().expect("connect_pump");
+        client.poll(0.016);
+
+        let reject = protocol::encode(&Control::Reject {
+            reason: RejectReason::RulesMismatch,
+        });
+        client
+            .push_packet(ChannelKind::ReliableOrdered as u8, &reject)
+            .expect("push reject");
+        client.poll(0.016);
+        assert_eq!(client.status_text(), "rejected: RulesMismatch");
+
+        client.disconnect();
+        assert!(!client.is_connected());
+        assert!(!client.is_connecting());
+        assert_eq!(client.status_text(), "disconnected");
+    }
+
+    #[test]
+    fn disconnect_before_welcome_reports_connection_timed_out() {
+        let mut client = PopgunClient::new();
+        client.set_rules_name("moba");
+        client.connect_pump().expect("connect_pump");
+        client.poll(0.016);
+
+        client.session.as_mut().expect("session").net.disconnect();
+        client.poll(0.016);
+
+        assert!(!client.is_connected());
+        assert!(!client.is_connecting());
+        assert_eq!(client.status_text(), "connection timed out");
+
+        client.poll(0.016);
+        assert_eq!(client.status_text(), "connection timed out");
     }
 }

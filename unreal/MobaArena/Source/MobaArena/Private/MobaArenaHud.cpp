@@ -432,6 +432,11 @@ void AMobaArenaHud::DrawHUD()
 		ShopItemRects[i] = FBox2D(ForceInit);
 	}
 
+	if (!GM->IsConnectedToMatch() && GM->IsMenuOpen())
+	{
+		return;
+	}
+
 	FPopgunMobaHud HudData;
 	GM->GetMobaHudData(HudData);
 	const FPopgunNetStats NetStats = GM->GetPopgunClient() ? GM->GetPopgunClient()->GetNetStats() : FPopgunNetStats();

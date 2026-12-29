@@ -848,20 +848,6 @@ pub fn carrier_spawn(team: u8, slot: usize) -> [f32; 3] {
     .to_array()
 }
 
-/// Minimum Euclidean distance from `pos` (server axes) to the hull's boxes; `0` when inside.
-pub fn distance_to_hull(hull: Hull, pos: Vec3) -> f32 {
-    let data = hull_data(hull);
-    let p = data.to_local(pos);
-    data.boxes
-        .iter()
-        .map(|b| {
-            let d = |i: usize| (b[i] - p[i]).max(p[i] - b[i + 3]).max(0.0);
-            Vec3::new(d(0), d(1), d(2)).length_squared()
-        })
-        .fold(f32::INFINITY, f32::min)
-        .sqrt()
-}
-
 /// Hull owned by `team` (`1` Aurora, otherwise Bastion).
 pub fn hull_of_team(team: u8) -> Hull {
     if team == 1 {

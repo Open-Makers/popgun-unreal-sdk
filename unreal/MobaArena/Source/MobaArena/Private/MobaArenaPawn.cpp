@@ -1,6 +1,8 @@
 #include "MobaArenaPawn.h"
 #include "Camera/CameraComponent.h"
 #include "Components/SceneComponent.h"
+#include "Engine/Engine.h"
+#include "Engine/GameViewportClient.h"
 #include "Engine/World.h"
 #include "GameFramework/PlayerController.h"
 #include "HAL/PlatformApplicationMisc.h"
@@ -110,19 +112,73 @@ void AMobaArenaPawn::UpdateCursorLockState(bool bAppFocused, const AMobaArenaGam
 	APlayerController* PC = Cast<APlayerController>(GetController());
 	if (!PC) { return; }
 
-	const bool bShouldLock = bAppFocused && (!GM || !GM->IsMenuOpen()) && !bShopOpen;
+	const bool bMenuOpen = GM && GM->IsMenuOpen();
+	const bool bConnected = GM && GM->IsConnectedToMatch();
+	const bool bShouldLock = bAppFocused && bConnected && !bMenuOpen && !bShopOpen;
+
 	int32 ViewW = 0, ViewH = 0;
 	PC->GetViewportSize(ViewW, ViewH);
-	if (bHasInitializedCursorLock && bShouldLock == bLastCursorLocked
-		&& ViewW == LastViewportW && ViewH == LastViewportH && PC->bShowMouseCursor) { return; }
+	if (bHasInitializedCursorLock
+		&& bShouldLock == bLastCursorLocked
+		&& bMenuOpen == bLastMenuOpen
+		&& bShopOpen == bLastShopOpen
+		&& ViewW == LastViewportW
+		&& ViewH == LastViewportH
+		&& PC->bShowMouseCursor)
+	{
+		return;
+	}
+
+	const bool bMenuJustOpened = bMenuOpen && (!bHasInitializedCursorLock || !bLastMenuOpen);
 
 	PC->bShowMouseCursor = PC->bEnableClickEvents = PC->bEnableMouseOverEvents = true;
-	FInputModeGameAndUI Mode;
-	Mode.SetHideCursorDuringCapture(false);
-	Mode.SetLockMouseToViewportBehavior(bShouldLock ? EMouseLockMode::LockAlways : EMouseLockMode::DoNotLock);
-	PC->SetInputMode(Mode);
+	UGameViewportClient* ViewportClient = (GEngine && GEngine->GameViewport) ? GEngine->GameViewport : nullptr;
+
+	if (bShouldLock)
+	{
+		FInputModeGameAndUI Mode;
+		Mode.SetLockMouseToViewportBehavior(EMouseLockMode::LockAlways);
+		Mode.SetHideCursorDuringCapture(false);
+		PC->SetInputMode(Mode);
+		if (ViewportClient)
+		{
+			ViewportClient->SetMouseLockMode(EMouseLockMode::LockAlways);
+		}
+	}
+	else
+	{
+		if (ViewportClient)
+		{
+			ViewportClient->SetMouseLockMode(EMouseLockMode::DoNotLock);
+			ViewportClient->SetMouseCaptureMode(EMouseCaptureMode::NoCapture);
+		}
+
+		if (bMenuOpen)
+		{
+			if (bMenuJustOpened)
+			{
+				FInputModeUIOnly Mode;
+				Mode.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
+				if (GM && GM->GetMenuWidget().IsValid())
+				{
+					Mode.SetWidgetToFocus(GM->GetMenuWidget());
+				}
+				PC->SetInputMode(Mode);
+			}
+		}
+		else
+		{
+			FInputModeGameAndUI Mode;
+			Mode.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
+			Mode.SetHideCursorDuringCapture(false);
+			PC->SetInputMode(Mode);
+		}
+	}
+
 	bHasInitializedCursorLock = true;
 	bLastCursorLocked = bShouldLock;
+	bLastMenuOpen = bMenuOpen;
+	bLastShopOpen = bShopOpen;
 	LastViewportW = ViewW;
 	LastViewportH = ViewH;
 }
@@ -194,7 +250,7 @@ void AMobaArenaPawn::Tick(float DeltaSeconds)
 	HandleKeyboardAndMouseInput(DeltaSeconds, bAppFocused);
 	UpdateCursorLockState(bAppFocused, GM);
 	UpdateCameraZoomAndFollow(DeltaSeconds, GM);
-	if (bAppFocused && !GM->IsMenuOpen()) { HandleCameraPan(DeltaSeconds, GM); }
+	if (bAppFocused && GM->IsConnectedToMatch() && !GM->IsMenuOpen()) { HandleCameraPan(DeltaSeconds, GM); }
 	UpdateCameraTransform();
 	UpdateTargetingReticle();
 }
@@ -205,18 +261,28 @@ void AMobaArenaPawn::HandleKeyboardAndMouseInput(float DeltaSeconds, bool bAppFo
 	AMobaArenaGameMode* GM = GetMobaGameMode(this);
 	if (!PC || !GM) { return; }
 
-	if (!bAppFocused || GM->IsMenuOpen())
+	const bool bEscapeJustPressed = bAppFocused && WasJustPressed(PC, EKeys::Escape, bWasEscapeDown);
+	if (!bAppFocused)
+	{
+		bWasEscapeDown = false;
+	}
+	const bool bEscapeAlreadyHandledThisFrame = (GM->GetLastEscapeHandledFrame() == GFrameCounter);
+
+	if (!bAppFocused || GM->IsMenuOpen() || !GM->IsConnectedToMatch())
 	{
 		CancelTransientInputState();
+		bSpaceHeld = false;
 		bWasBDown = bWasYDown = bWasSDown = bWasADown = bWasLmbDown = bWasRmbDown = bWasScrollUpDown = bWasScrollDownDown = false;
 		for (int32 i = 0; i < 4; ++i) { bWasAbilityDown[i] = bWasShopKeyDown[i] = false; }
-		if (bAppFocused && GM->IsMenuOpen()) { if (WasJustPressed(PC, EKeys::Escape, bWasEscapeDown)) { GM->CloseMenu(); } }
-		else { bWasEscapeDown = false; }
+		if (bEscapeJustPressed && !bEscapeAlreadyHandledThisFrame)
+		{
+			GM->HandleMenuEscape();
+		}
 		return;
 	}
 
 	// Escape priority: cancel targeting -> close shop -> toggle menu
-	if (WasJustPressed(PC, EKeys::Escape, bWasEscapeDown))
+	if (bEscapeJustPressed && !bEscapeAlreadyHandledThisFrame)
 	{
 		if (HeldCastSlot != INDEX_NONE || ArmedAbilitySlot != INDEX_NONE || bAttackMoveArmed)
 		{
@@ -224,7 +290,7 @@ void AMobaArenaPawn::HandleKeyboardAndMouseInput(float DeltaSeconds, bool bAppFo
 			HeldCastSlot = ArmedAbilitySlot = INDEX_NONE; bAttackMoveArmed = false;
 		}
 		else if (bShopOpen) { bShopOpen = false; }
-		else { GM->ToggleMenu(); }
+		else { GM->HandleMenuEscape(); }
 	}
 	if (GM->IsMenuOpen()) { CancelTransientInputState(); return; }
 
