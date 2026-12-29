@@ -47,6 +47,7 @@ pub struct SpaceBotAi {
     target_vel: [f32; 3],
     last_target_dir: [f32; 3],
     obstacles: Vec<rules_space::Obstacle>,
+    carriers_map: bool,
 }
 
 impl SpaceBotAi {
@@ -100,7 +101,27 @@ impl SpaceBotAi {
             target_vel: [0.0; 3],
             last_target_dir: [0.0, 0.0, -1.0],
             obstacles: rules_space::default_arena_obstacles(),
+            carriers_map: false,
         }
+    }
+
+    /// Selects the obstacle list from the bot's own `Welcome` map; allocates only on a change.
+    pub fn sync_map(&mut self, map_name: &str, map_hash: u64) {
+        let carriers = rules_space::carriers::is_carriers_map(map_name, map_hash);
+        if carriers != self.carriers_map {
+            self.carriers_map = carriers;
+            self.launch_if_carriers();
+            self.obstacles = if carriers {
+                rules_space::carriers::carriers_obstacles()
+            } else {
+                rules_space::default_arena_obstacles()
+            };
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn obstacles(&self) -> &[rules_space::Obstacle] {
+        &self.obstacles
     }
 
     #[cfg(test)]
@@ -290,6 +311,14 @@ impl SpaceBotAi {
         (input, ty)
     }
 
+    /// Carrier bots launch out of the hangar along its axis instead of the patrol seed heading.
+    fn launch_if_carriers(&mut self) {
+        if self.carriers_map {
+            self.heading = rules_space::carriers::bot_launch_direction();
+            self.ang_vel = [0.0; 3];
+        }
+    }
+
     fn reset_kinematics(&mut self) {
         self.prev_alive = false;
         self.prev_pos = None;
@@ -310,6 +339,7 @@ impl SpaceBotAi {
         self.pass_side = [0.0; 3];
         self.flank_timer = 0.0;
         self.flank_cooldown = 0.0;
+        self.launch_if_carriers();
     }
 
     fn update_self_kinematics(

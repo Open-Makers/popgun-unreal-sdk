@@ -11,6 +11,7 @@
 #include "Engine/SkyLight.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/PlayerController.h"
 #include "Materials/MaterialInstanceDynamic.h"
@@ -402,6 +403,7 @@ void ASpaceArenaGameMode::Tick(float DeltaSeconds)
 	}
 
 	UpdateArenaAnimations(DeltaSeconds);
+	UpdateCarrierSalvos(DeltaSeconds);
 }
 
 void ASpaceArenaGameMode::SyncBackdropToCamera(const FVector& CameraWorldLoc)
@@ -757,10 +759,37 @@ void ASpaceArenaGameMode::SpawnCelestialBackdrop()
 
 void ASpaceArenaGameMode::SpawnArenaLandmarks()
 {
+	SpawnLegacyLandmarks();
+	SpawnAsteroids();
+}
+
+void ASpaceArenaGameMode::SpawnLegacyLandmarks()
+{
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+
+	TSet<const AActor*> ExistingActors;
+	for (TActorIterator<AActor> It(World); It; ++It)
+	{
+		ExistingActors.Add(*It);
+	}
+
 	SpawnStations();
 	SpawnOverdriveGates();
 	SpawnRepairBeacons();
-	SpawnAsteroids();
+
+	// Remembered so the carriers layout can remove exactly the legacy station, gate and beacon actors
+	LegacyLandmarkActors.Reset();
+	for (TActorIterator<AActor> It(World); It; ++It)
+	{
+		if (!ExistingActors.Contains(*It))
+		{
+			LegacyLandmarkActors.Add(*It);
+		}
+	}
 }
 
 void ASpaceArenaGameMode::SpawnStations()

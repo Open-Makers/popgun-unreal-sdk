@@ -10,6 +10,7 @@ class UMaterialInstanceDynamic;
 class UPointLightComponent;
 class USceneComponent;
 class UStaticMeshComponent;
+struct FCarrierBattleState;
 
 UCLASS()
 class SPACEARENA_API ASpaceArenaGameMode : public AGameModeBase
@@ -35,6 +36,17 @@ public:
 
 	TArray<FVector> GetGateLocationsCm() const;
 	TArray<FVector> GetBeaconLocationsCm() const;
+
+	// Stationary-carriers map ("carriers" Welcome map name): Aurora (friendly) then Bastion (enemy) radar blips
+	bool IsCarriersLayout() const { return bCarriersLayout; }
+	TArray<FVector> GetCarrierBlipLocationsCm() const;
+
+	// Applies the Welcome map name: only name "carriers" with the v2 hash switches to carriers; any other welcomed server restores legacy
+	void SyncServerMap(const FString& MapName, int64 MapHash);
+	// Marks a fresh connection so the next carriers spawn faces world +X again
+	void NotifyServerSessionStarted();
+	// True once per spawn/session on the carriers layout: the pawn must face world +X
+	bool ConsumeCarrierSpawnFacingReset();
 
 private:
 	struct FRotatingProp
@@ -65,11 +77,19 @@ private:
 	void SpawnLightingAndPostProcess();
 	void SpawnCelestialBackdrop();
 	void SpawnArenaLandmarks();
+	void SpawnLegacyLandmarks();
 	void SpawnStations();
 	void SpawnOverdriveGates();
 	void SpawnRepairBeacons();
 	void SpawnAsteroids();
 	void UpdateArenaAnimations(float DeltaSeconds);
+
+	void SwitchToCarriersLayout();
+	void RestoreLegacyLayout();
+	void RebuildServerObstacles();
+	void SpawnCarrierShips();
+	void CreateCarrierEffectPools();
+	void UpdateCarrierSalvos(float DeltaSeconds);
 
 	UPROPERTY()
 	TArray<FPopgunObstacle> ServerObstacles;
@@ -78,5 +98,9 @@ private:
 	TArray<FRotatingProp> RotatingProps;
 	TArray<FGateState> Gates;
 	TArray<FBeaconState> Beacons;
+	TArray<TWeakObjectPtr<AActor>> LegacyLandmarkActors;
+	TSharedPtr<FCarrierBattleState> CarrierBattle;
+	bool bCarriersLayout = false;
+	bool bCarrierFacingPending = false;
 	float ElapsedTime = 0.0f;
 };

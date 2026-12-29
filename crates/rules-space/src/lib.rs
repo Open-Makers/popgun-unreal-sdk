@@ -22,6 +22,8 @@ use sim::{
 };
 use spatial::SpatialGrid;
 
+pub mod carriers;
+
 pub const BTN_FIRE_LASER: u8 = 1 << 0;
 pub const BTN_FIRE_BALLISTIC: u8 = 1 << 1;
 pub const BTN_FIRE_MISSILE: u8 = 1 << 2;
@@ -150,6 +152,9 @@ pub struct SpaceConfig {
     pub out_of_bounds_secs: f32,
     pub npc_patrols: u32,
     pub npc_pirates: u32,
+    /// Server-authoritative carriers spawn roles; set only by [`SpaceConfig::carriers`].
+    #[serde(default)]
+    pub carriers_spawns: bool,
 }
 
 fn default_arena_radius() -> f32 {
@@ -202,6 +207,7 @@ impl Default for SpaceConfig {
             out_of_bounds_secs: default_out_of_bounds_secs(),
             npc_patrols: 0,
             npc_pirates: 0,
+            carriers_spawns: false,
         }
     }
 }
@@ -471,6 +477,8 @@ pub struct SpaceState {
     history: VecDeque<(u64, BTreeMap<PlayerId, Vec3>)>,
     /// Spatial index kept in sync each tick for O(local) hit and target lookups.
     pub grid: SpatialGrid,
+    /// Carriers mode: join spawn point per player, reused on respawn (empty in legacy mode).
+    carriers_spawns: Option<BTreeMap<PlayerId, Vec3>>,
 }
 
 impl Default for SpaceState {
@@ -480,6 +488,7 @@ impl Default for SpaceState {
             projectiles: Vec::new(),
             history: VecDeque::new(),
             grid: SpatialGrid::new(250.0),
+            carriers_spawns: None,
         }
     }
 }
@@ -665,6 +674,9 @@ impl GameRules for SpaceRules {
 
     fn init(_map: &MapData, cfg: &SpaceConfig, world: &mut World) -> SpaceState {
         let mut st = SpaceState::default();
+        if cfg.carriers_spawns {
+            st.carriers_spawns = Some(BTreeMap::new());
+        }
         let total_npcs = cfg.npc_patrols.saturating_add(cfg.npc_pirates);
         for i in 0..total_npcs {
             let id = PlayerId(0x8000_0000u32.saturating_add(i));
@@ -702,9 +714,14 @@ impl GameRules for SpaceRules {
             | BTN_FLIGHT_ASSIST_OFF;
     }
 
-    fn on_join(st: &mut SpaceState, world: &mut World, p: PlayerId, _data: &JoinData) {
-        let offset = Vec3::new((p.0 % 16) as f32 * 12.0, 0.0, (p.0 / 16) as f32 * 12.0);
-        let pos = offset;
+    fn on_join(st: &mut SpaceState, world: &mut World, p: PlayerId, data: &JoinData) {
+        let pos = if let Some(spawns) = &mut st.carriers_spawns {
+            let spawn = carriers::spawn_for(p.0, &data.name);
+            spawns.insert(p, spawn);
+            spawn
+        } else {
+            Vec3::new((p.0 % 16) as f32 * 12.0, 0.0, (p.0 / 16) as f32 * 12.0)
+        };
         let e = world.spawn(Entity {
             owner: Some(p),
             position: pos,
@@ -722,6 +739,9 @@ impl GameRules for SpaceRules {
 
     fn on_leave(st: &mut SpaceState, world: &mut World, p: PlayerId) {
         st.grid.remove(p.0 as u64);
+        if let Some(spawns) = &mut st.carriers_spawns {
+            spawns.remove(&p);
+        }
         if let Some(old) = st.ships.remove(&p) {
             world.despawn(old.entity);
         }
@@ -770,12 +790,19 @@ impl GameRules for SpaceRules {
                     ship.ammo = cfg.max_ammo;
                     ship.reload_timer = 0.0;
                     ship.out_of_bounds_timer = 0.0;
-                    let spawn = Vec3::from(cfg.station_spawn)
-                        + Vec3::new(
-                            (id.0 % 8) as f32 * 10.0,
-                            0.0,
-                            ((id.0 / 8) % 8) as f32 * 10.0,
-                        );
+                    let carrier_spawn = st.carriers_spawns.as_ref().and_then(|s| s.get(&id));
+                    let spawn = carrier_spawn.copied().unwrap_or_else(|| {
+                        Vec3::from(cfg.station_spawn)
+                            + Vec3::new(
+                                (id.0 % 8) as f32 * 10.0,
+                                0.0,
+                                ((id.0 / 8) % 8) as f32 * 10.0,
+                            )
+                    });
+                    if carrier_spawn.is_some() {
+                        // Bots steer in world axes and humans launch toward Unreal +X.
+                        ship.orientation = Quat::IDENTITY;
+                    }
                     if let Some(e) = ctx.world.get_mut(ship.entity) {
                         e.position = spawn;
                         e.velocity = Vec3::ZERO;
@@ -1610,5 +1637,104 @@ mod tests {
             custom_fired, 1,
             "custom laser_heat > 0 must still cap at max_heat"
         );
+    }
+
+    const BOT_NAME: &str = "BOT-02-7";
+
+    fn carriers_sim() -> Sim<SpaceRules> {
+        Sim::<SpaceRules>::new(&MapData::default(), SpaceConfig::carriers(), 5, 30)
+    }
+
+    fn join_named(sim: &mut Sim<SpaceRules>, p: PlayerId, name: &str) -> Vec3 {
+        sim.join(
+            p,
+            &JoinData {
+                name: name.to_owned(),
+            },
+        );
+        let e = sim.state.ship_of(p).expect("ship").entity;
+        sim.world.get(e).expect("entity").position
+    }
+
+    #[test]
+    fn carriers_join_and_respawn_use_separate_deterministic_clear_spawns() {
+        let mut sim = carriers_sim();
+        let human = join_named(&mut sim, ALICE, "Pilot");
+        let bot = join_named(&mut sim, BOB, BOT_NAME);
+        assert_eq!(human, carriers::human_spawn(ALICE.0));
+        assert_eq!(bot, carriers::bot_spawn(BOB.0));
+        assert!(human.distance(bot) > 1000.0);
+
+        for (p, spawn) in [(ALICE, human), (BOB, bot)] {
+            let ship = sim.state.ships.get_mut(&p).unwrap();
+            ship.alive = false;
+            ship.respawn_timer = 0.0;
+            ship.orientation = Quat::from_rotation_y(1.0);
+            let e = ship.entity;
+            sim.world.get_mut(e).unwrap().position = Vec3::splat(5.0);
+            let evs = sim.tick(BTreeMap::new());
+            assert!(evs.iter().any(|ev| matches!(
+                ev, SpaceEvent::Respawned { player, position } if *player == p && *position == spawn
+            )));
+            assert_eq!(sim.state.ship_of(p).unwrap().orientation, Quat::IDENTITY);
+        }
+    }
+
+    #[test]
+    fn same_sdk_bot_name_from_different_clients_never_overlaps_and_survives_reconnect() {
+        let mut sim = carriers_sim();
+        let first = join_named(&mut sim, PlayerId(2), "BOT-01-1");
+        let second = join_named(&mut sim, PlayerId(3), "BOT-01-1");
+        assert!(first.distance(second) >= 25.0, "{first} {second}");
+
+        sim.leave(PlayerId(2));
+        assert_eq!(join_named(&mut sim, PlayerId(2), "BOT-01-9"), first);
+    }
+
+    #[test]
+    fn legacy_default_join_and_respawn_are_unchanged() {
+        let mut sim = Sim::<SpaceRules>::new(&MapData::default(), SpaceConfig::default(), 5, 30);
+        let pos = join_named(&mut sim, PlayerId(17), BOT_NAME);
+        assert_eq!(pos, Vec3::new(12.0, 0.0, 12.0));
+        assert_eq!(SpaceConfig::default().obstacles, default_arena_obstacles());
+    }
+
+    #[test]
+    fn carriers_keep_fighter_combat_and_hulls_occlude_lasers() {
+        let mut sim = carriers_sim();
+        join_named(&mut sim, ALICE, "Pilot");
+        join_named(&mut sim, BOB, "Rival");
+        let hull = carriers::carriers_obstacles()
+            .into_iter()
+            .rev()
+            .find(|o| o.is_station)
+            .expect("bastion sphere");
+        let c = Vec3::from(hull.center);
+        let alice_e = sim.state.ship_of(ALICE).unwrap().entity;
+        let bob_e = sim.state.ship_of(BOB).unwrap().entity;
+        let fire = SpaceInput {
+            buttons: BTN_FIRE_LASER,
+            ..SpaceInput::default()
+        };
+        let laser_hit = |evs: &[SpaceEvent]| {
+            evs.iter().any(|e| {
+                matches!(e, SpaceEvent::Hit { weapon: WeaponKind::Laser, victim, .. } if *victim == BOB)
+            })
+        };
+
+        // Open space: Alice at -Z-facing identity fires at Bob 60 m ahead.
+        let open = Vec3::new(c.x + 600.0, c.y + 700.0, c.z);
+        sim.world.get_mut(alice_e).unwrap().position = open;
+        sim.world.get_mut(bob_e).unwrap().position = open + Vec3::new(0.0, 0.0, -60.0);
+        assert!(laser_hit(&sim.tick(BTreeMap::from([(ALICE, fire)]))));
+
+        // Through the end sphere of the chain: both sides along -Z of the hull sphere.
+        sim.world.get_mut(alice_e).unwrap().position = c + Vec3::new(0.0, 0.0, 190.0);
+        sim.world.get_mut(bob_e).unwrap().position = c + Vec3::new(0.0, 0.0, -190.0);
+        sim.world.get_mut(alice_e).unwrap().velocity = Vec3::ZERO;
+        sim.world.get_mut(bob_e).unwrap().velocity = Vec3::ZERO;
+        for _ in 0..2 {
+            assert!(!laser_hit(&sim.tick(BTreeMap::from([(ALICE, fire)]))));
+        }
     }
 }

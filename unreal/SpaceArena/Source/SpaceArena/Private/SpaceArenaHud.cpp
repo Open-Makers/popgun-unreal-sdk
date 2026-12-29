@@ -1575,7 +1575,8 @@ void ASpaceArenaHud::DrawCockpitOverlay(
 		};
 
 		const ASpaceArenaGameMode* GameMode = GetWorld() ? Cast<ASpaceArenaGameMode>(GetWorld()->GetAuthGameMode()) : nullptr;
-		if (GameMode)
+		const bool bCarriers = GameMode && GameMode->IsCarriersLayout();
+		if (GameMode && !bCarriers)
 		{
 			for (const FVector& GateLoc : GameMode->GetGateLocationsCm())
 			{
@@ -1587,9 +1588,21 @@ void ASpaceArenaHud::DrawCockpitOverlay(
 			}
 		}
 
-		// Vanguard & Syndicate stations
-		AddSphereContact(USpaceArenaVisualAssets::ServerPosToUe(FVector(-320.0f, 20.0f, 0.0f)), FLinearColor(0.34f, 0.76f, 1.0f, 0.94f), 5.2f * S, false);
-		AddSphereContact(USpaceArenaVisualAssets::ServerPosToUe(FVector(320.0f, -20.0f, 0.0f)), FLinearColor(1.0f, 0.48f, 0.22f, 0.94f), 5.2f * S, false);
+		if (bCarriers)
+		{
+			const TArray<FVector> CarrierBlips = GameMode->GetCarrierBlipLocationsCm();
+			if (CarrierBlips.Num() == 2)
+			{
+				AddSphereContact(CarrierBlips[0], FLinearColor(0.34f, 0.76f, 1.0f, 0.94f), 5.2f * S, false);
+				AddSphereContact(CarrierBlips[1], FLinearColor(1.0f, 0.48f, 0.22f, 0.94f), 5.2f * S, false);
+			}
+		}
+		else
+		{
+			// Vanguard & Syndicate stations
+			AddSphereContact(USpaceArenaVisualAssets::ServerPosToUe(FVector(-320.0f, 20.0f, 0.0f)), FLinearColor(0.34f, 0.76f, 1.0f, 0.94f), 5.2f * S, false);
+			AddSphereContact(USpaceArenaVisualAssets::ServerPosToUe(FVector(320.0f, -20.0f, 0.0f)), FLinearColor(1.0f, 0.48f, 0.22f, 0.94f), 5.2f * S, false);
+		}
 
 		for (const FPopgunEntity& Entity : Client->GetEntities())
 		{
@@ -2161,21 +2174,34 @@ void ASpaceArenaHud::DrawGravidar(
 		}
 	};
 
-	// Plot stations, gates, and repair beacons from GameMode
-	if (const ASpaceArenaGameMode* GameMode = GetWorld() ? Cast<ASpaceArenaGameMode>(GetWorld()->GetAuthGameMode()) : nullptr)
+	// Plot stations, gates, and repair beacons from GameMode; carriers map shows the two hulls instead
+	const ASpaceArenaGameMode* RadarMode = GetWorld() ? Cast<ASpaceArenaGameMode>(GetWorld()->GetAuthGameMode()) : nullptr;
+	if (RadarMode && RadarMode->IsCarriersLayout())
 	{
-		for (const FVector& GateLoc : GameMode->GetGateLocationsCm())
+		const TArray<FVector> CarrierBlips = RadarMode->GetCarrierBlipLocationsCm();
+		if (CarrierBlips.Num() == 2)
 		{
-			PlotBlip(GateLoc, FLinearColor(0.28f, 0.64f, 1.0f, 0.90f), 4.0f * S, false);
-		}
-		for (const FVector& BeaconLoc : GameMode->GetBeaconLocationsCm())
-		{
-			PlotBlip(BeaconLoc, FLinearColor(0.18f, 1.0f, 0.56f, 0.90f), 4.0f * S, false);
+			PlotBlip(CarrierBlips[0], FLinearColor(0.20f, 0.88f, 1.0f, 0.95f), 5.5f * S, false);
+			PlotBlip(CarrierBlips[1], FLinearColor(1.0f, 0.45f, 0.16f, 0.95f), 5.5f * S, false);
 		}
 	}
-	// Vanguard & Syndicate stations
-	PlotBlip(USpaceArenaVisualAssets::ServerPosToUe(FVector(-320.0, 20.0, 0.0)), FLinearColor(0.20f, 0.88f, 1.0f, 0.95f), 5.5f * S, false);
-	PlotBlip(USpaceArenaVisualAssets::ServerPosToUe(FVector(320.0, -20.0, 0.0)), FLinearColor(1.0f, 0.45f, 0.16f, 0.95f), 5.5f * S, false);
+	else
+	{
+		if (RadarMode)
+		{
+			for (const FVector& GateLoc : RadarMode->GetGateLocationsCm())
+			{
+				PlotBlip(GateLoc, FLinearColor(0.28f, 0.64f, 1.0f, 0.90f), 4.0f * S, false);
+			}
+			for (const FVector& BeaconLoc : RadarMode->GetBeaconLocationsCm())
+			{
+				PlotBlip(BeaconLoc, FLinearColor(0.18f, 1.0f, 0.56f, 0.90f), 4.0f * S, false);
+			}
+		}
+		// Vanguard & Syndicate stations
+		PlotBlip(USpaceArenaVisualAssets::ServerPosToUe(FVector(-320.0, 20.0, 0.0)), FLinearColor(0.20f, 0.88f, 1.0f, 0.95f), 5.5f * S, false);
+		PlotBlip(USpaceArenaVisualAssets::ServerPosToUe(FVector(320.0, -20.0, 0.0)), FLinearColor(1.0f, 0.45f, 0.16f, 0.95f), 5.5f * S, false);
+	}
 
 	// Plot remote ships
 	const int64 LockedId = Pawn->GetLockedTargetId();

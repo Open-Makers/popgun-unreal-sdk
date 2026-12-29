@@ -492,6 +492,7 @@ impl PopgunClient {
                 for bot in &mut self.bots {
                     let _ = bot.session.drain_latest_snapshot();
                     if bot.session.welcomed {
+                        bot.ai.sync_map(&bot.session.map_name, bot.session.map_hash);
                         let step_dt = 1.0 / f64::from(bot.session.tick_hz.max(1));
                         bot.session.send_accumulator += clamped_dt;
                         let mut steps = 0u32;

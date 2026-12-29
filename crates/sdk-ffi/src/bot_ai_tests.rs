@@ -1572,3 +1572,197 @@ fn far_separation_2610m_recovery_and_high_altitude_pull() {
         "expected no world-Y altitude drag at y=400m (mean_rel_y_0={mean_rel_y_0:.2}, mean_rel_y_400={mean_rel_y_400:.2})"
     );
 }
+
+#[test]
+fn bot_obstacles_follow_own_welcome_map_without_reallocating() {
+    use rules_space::carriers::{CARRIERS_MAP_HASH, carriers_obstacles};
+    let legacy = rules_space::default_arena_obstacles();
+    let mut ai = SpaceBotAi::new(1);
+    assert_eq!(ai.obstacles(), legacy.as_slice());
+
+    for (name, hash) in [("carriers", 0), ("empty", CARRIERS_MAP_HASH), ("", 0)] {
+        ai.sync_map(name, hash);
+        assert_eq!(ai.obstacles(), legacy.as_slice(), "{name}/{hash}");
+    }
+
+    ai.sync_map("carriers", CARRIERS_MAP_HASH);
+    assert_eq!(ai.obstacles(), carriers_obstacles().as_slice());
+    let ptr = ai.obstacles().as_ptr();
+    ai.sync_map("carriers", CARRIERS_MAP_HASH);
+    assert_eq!(ai.obstacles().as_ptr(), ptr);
+
+    ai.sync_map("empty", 0);
+    assert_eq!(ai.obstacles(), legacy.as_slice());
+}
+
+#[test]
+fn carriers_bots_converge_on_human_without_entering_hulls() {
+    use rules_space::carriers::{CARRIERS_MAP, CARRIERS_MAP_HASH, carriers_obstacles};
+    use rules_space::{SpaceConfig, SpaceInput, SpaceRules};
+    use sim::{JoinData, MapData, PlayerId, Sim};
+    use std::collections::BTreeMap;
+
+    let mut sim = Sim::<SpaceRules>::new(&MapData::default(), SpaceConfig::carriers(), 3, 30);
+    let human = PlayerId(1);
+    sim.join(
+        human,
+        &JoinData {
+            name: "Pilot".to_owned(),
+        },
+    );
+    let bot_ids: Vec<PlayerId> = (1..=3u32).map(|s| PlayerId(10 + s)).collect();
+    let mut bots: Vec<SpaceBotAi> = Vec::new();
+    for (i, id) in bot_ids.iter().enumerate() {
+        let slot = i as u32 + 1;
+        sim.join(
+            *id,
+            &JoinData {
+                name: format!("BOT-{slot:02}-{slot}"),
+            },
+        );
+        let mut ai = SpaceBotAi::new(slot);
+        ai.sync_map(CARRIERS_MAP, CARRIERS_MAP_HASH);
+        bots.push(ai);
+    }
+    assert_eq!(bots[0].obstacles(), carriers_obstacles().as_slice());
+
+    let hulls: Vec<_> = carriers_obstacles()
+        .into_iter()
+        .filter(|o| o.is_station)
+        .collect();
+    let entities = |sim: &Sim<SpaceRules>| -> Vec<DecodedEntity> {
+        std::iter::once(&human)
+            .chain(bot_ids.iter())
+            .map(|id| {
+                let ship = sim.state.ship_of(*id).expect("ship");
+                let p = sim.world.get(ship.entity).expect("entity").position;
+                mk_ship(id.0, p.to_array(), ship.hull, ship.shield)
+            })
+            .collect()
+    };
+    let dt = 1.0 / 30.0;
+    let mut closest = [f32::INFINITY; 3];
+    let mut deepest_hull_overlap = 0.0_f32;
+    for tick in 1..=(30 * 120u32) {
+        let snap = entities(&sim);
+        let mut inputs = BTreeMap::new();
+        for ((id, ai), best) in bot_ids.iter().zip(&mut bots).zip(&mut closest) {
+            let (inp, vert) = ai.step(
+                dt,
+                id.0,
+                Some(human.0),
+                BotDifficulty::Normal,
+                tick,
+                30,
+                tick,
+                &snap,
+            );
+            inputs.insert(
+                *id,
+                SpaceInput {
+                    thrust_x: inp.move_x,
+                    thrust_y: vert,
+                    thrust_z: inp.move_y,
+                    ..SpaceInput::default()
+                },
+            );
+            let me = snap.iter().find(|e| e.owner == id.0).unwrap();
+            *best = best.min(v_len(v_sub(
+                [me.x, me.y, me.z],
+                [snap[0].x, snap[0].y, snap[0].z],
+            )));
+            for h in &hulls {
+                let d = v_len(v_sub([me.x, me.y, me.z], h.center));
+                deepest_hull_overlap = deepest_hull_overlap.max(h.radius - d);
+            }
+        }
+        sim.tick(inputs);
+    }
+    assert!(
+        closest.iter().all(|&d| d < 400.0),
+        "bots must converge on the human, closest approaches {closest:?}"
+    );
+    assert!(
+        deepest_hull_overlap < 1.0,
+        "bots must not penetrate hull spheres, overlap {deepest_hull_overlap}"
+    );
+}
+
+#[test]
+fn carriers_first_bot_launches_clear_of_its_hull_and_same_slot_bots_do_not_overlap() {
+    use rules_space::carriers::{CARRIERS_MAP, CARRIERS_MAP_HASH};
+    use rules_space::{SpaceConfig, SpaceEvent, SpaceInput, SpaceRules};
+    use sim::{JoinData, MapData, PlayerId, Sim};
+    use std::collections::BTreeMap;
+
+    let mut sim = Sim::<SpaceRules>::new(&MapData::default(), SpaceConfig::carriers(), 3, 30);
+    sim.join(
+        PlayerId(1),
+        &JoinData {
+            name: "Pilot".to_owned(),
+        },
+    );
+    // Two SDK clients each start their first bot as BOT-01-1.
+    let ids = [PlayerId(2), PlayerId(3)];
+    let mut bots = Vec::new();
+    for id in ids {
+        sim.join(
+            id,
+            &JoinData {
+                name: "BOT-01-1".to_owned(),
+            },
+        );
+        let mut ai = SpaceBotAi::new(1);
+        ai.sync_map(CARRIERS_MAP, CARRIERS_MAP_HASH);
+        bots.push(ai);
+    }
+    let pos = |sim: &Sim<SpaceRules>, id: PlayerId| {
+        let ship = sim.state.ship_of(id).expect("ship");
+        sim.world
+            .get(ship.entity)
+            .expect("entity")
+            .position
+            .to_array()
+    };
+    assert!(v_len(v_sub(pos(&sim, ids[0]), pos(&sim, ids[1]))) >= 25.0);
+
+    let dt = 1.0 / 30.0;
+    for tick in 1..=(30 * 10u32) {
+        let snap: Vec<DecodedEntity> = std::iter::once(PlayerId(1))
+            .chain(ids)
+            .map(|id| {
+                let ship = sim.state.ship_of(id).expect("ship");
+                mk_ship(id.0, pos(&sim, id), ship.hull, ship.shield)
+            })
+            .collect();
+        let mut inputs = BTreeMap::new();
+        for (id, ai) in ids.iter().zip(&mut bots) {
+            let (inp, vert) = ai.step(
+                dt,
+                id.0,
+                Some(1),
+                BotDifficulty::Normal,
+                tick,
+                30,
+                tick,
+                &snap,
+            );
+            inputs.insert(
+                *id,
+                SpaceInput {
+                    thrust_x: inp.move_x,
+                    thrust_y: vert,
+                    thrust_z: inp.move_y,
+                    ..SpaceInput::default()
+                },
+            );
+        }
+        let events = sim.tick(inputs);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, SpaceEvent::Collision { .. })),
+            "bot scraped a hull during launch at tick {tick}"
+        );
+    }
+}

@@ -1542,9 +1542,17 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 
 	// Detect connect transition -> apply saved bot settings and close menu into flight
 	const bool bIsConnected = PopgunClient && PopgunClient->IsConnected();
+	if (GameMode && bIsConnected)
+	{
+		GameMode->SyncServerMap(PopgunClient->GetMapName(), PopgunClient->GetMapHash());
+	}
 	if (bIsConnected && !bWasConnected)
 	{
 		bWasConnected = true;
+		if (GameMode)
+		{
+			GameMode->NotifyServerSessionStarted();
+		}
 		ApplyBotSettings();
 		if (bMenuVisible)
 		{
@@ -1556,6 +1564,13 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 		bWasConnected = false;
 		bHasLocalPosition = false;
 		SetMenuVisible(true);
+	}
+	if (GameMode && GameMode->ConsumeCarrierSpawnFacingReset())
+	{
+		// Carriers spawn faces world +X, clear over Aurora toward the enemy
+		ShipQuat = FQuat::Identity;
+		LocalVelocityCm = FVector::ZeroVector;
+		ResetSteeringAndCameraState(true);
 	}
 
 	APlayerController* PC = Cast<APlayerController>(GetController());
@@ -2216,6 +2231,13 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 			}
 			else if (bLocalDead && RespawnTimer <= 0.0f && Entity.bAlive)
 			{
+				if (const ASpaceArenaGameMode* CarrierMode = GetWorld() ? Cast<ASpaceArenaGameMode>(GetWorld()->GetAuthGameMode()) : nullptr)
+				{
+					if (CarrierMode->IsCarriersLayout())
+					{
+						ShipQuat = FQuat::Identity;
+					}
+				}
 				bLocalDead = false;
 				RespawnTimer = 0.0f;
 				ClientPlayerShield = 100.0f;
