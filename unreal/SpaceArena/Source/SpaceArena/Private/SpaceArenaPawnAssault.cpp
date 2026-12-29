@@ -342,27 +342,28 @@ void ASpaceArenaPawn::UpdateCarrierLaserHits(
 		{
 			HitState->bHitByPlayer = true;
 		}
+		const bool bBomber = (Kind == SpaceArenaAssault::Bomber);
 		const EHitFeedback Feedback = SpaceArenaAssault::ClassifyHit(Kind, HitState->ClientShield > 0.0f, bEnemyStage1Alive);
 		switch (Feedback)
 		{
 		case EHitFeedback::Shield:
 			SpawnHitSparks(HitPos, FLinearColor(0.2f, 0.75f, 1.0f), 5);
-			if (Audio) { Audio->PlayShieldHit(World); }
+			if (Audio) { Audio->PlayEnemyShipHit(World, true, bBomber); }
 			RegisterHitFeedback(Feedback, TEXT("SHIELD"));
 			break;
 		case EHitFeedback::Subsystem:
 			if (MutableGameMode) { MutableGameMode->SpawnCarrierSurfaceImpact(HitPos, -Dir, false, 0.72f, Seed); }
-			if (Audio) { Audio->PlayHullHit(World); }
+			if (Audio) { Audio->PlayCapitalShipHit(World, true, false); }
 			RegisterHitFeedback(Feedback, Kind == SpaceArenaAssault::Core ? TEXT("[2] CORE HIT") : TEXT("[1] SUBSYSTEM HIT"));
 			break;
 		case EHitFeedback::DeflectedShielded:
 			if (MutableGameMode) { MutableGameMode->SpawnCarrierSurfaceImpact(HitPos, -Dir, true, 0.60f, Seed); }
-			if (Audio && DeflectSoundCooldown <= 0.0f) { Audio->PlayShieldHit(World); DeflectSoundCooldown = 0.12f; }
+			if (Audio && DeflectSoundCooldown <= 0.0f) { Audio->PlayCapitalShipHit(World, false, true); DeflectSoundCooldown = 0.14f; }
 			RegisterHitFeedback(Feedback, TEXT("CORE SHIELDED — DESTROY [1] FIRST"));
 			break;
 		default:
 			if (MutableGameMode) { MutableGameMode->SpawnCarrierSurfaceImpact(HitPos, -Dir, false, 0.50f, Seed); }
-			if (Audio) { Audio->PlayHullHit(World); }
+			if (Audio) { Audio->PlayEnemyShipHit(World, false, bBomber); }
 			RegisterHitFeedback(EHitFeedback::Hull, Kind == SpaceArenaAssault::Torpedo ? TEXT("TORPEDO HIT") : TEXT("HULL"));
 			break;
 		}
@@ -370,7 +371,7 @@ void ASpaceArenaPawn::UpdateCarrierLaserHits(
 	}
 	case ESurface::EnemyHull:
 		if (MutableGameMode) { MutableGameMode->SpawnCarrierSurfaceImpact(HitPos, HitNormal, bEnemyStage1Alive, 0.60f, Seed); }
-		if (Audio && DeflectSoundCooldown <= 0.0f) { Audio->PlayShieldHit(World); DeflectSoundCooldown = 0.12f; }
+		if (Audio && DeflectSoundCooldown <= 0.0f) { Audio->PlayCapitalShipHit(World, false, true); DeflectSoundCooldown = 0.14f; }
 		RegisterHitFeedback(
 			SpaceArenaAssault::ClassifyHit(SpaceArenaAssault::HullSurface, false, bEnemyStage1Alive),
 			bEnemyStage1Alive ? TEXT("SHIELDED — DESTROY [1] FIRST") : TEXT("ARMOR DEFLECTS"));

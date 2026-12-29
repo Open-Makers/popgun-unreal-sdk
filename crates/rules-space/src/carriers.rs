@@ -739,6 +739,12 @@ pub fn raycast_hulls(from: [f32; 3], to: [f32; 3]) -> Option<HullContact> {
     sweep_hulls(Vec3::from(from), Vec3::from(to), 0.0)
 }
 
+/// Predictive hull-avoidance probe for bot steering (server axes).
+/// Returns `(t, normal)` where `t in [0, 1]` is first contact fraction along `from -> to`.
+pub fn probe_hull_clearance(from: [f32; 3], to: [f32; 3], radius: f32) -> Option<(f32, [f32; 3])> {
+    sweep_hulls(Vec3::from(from), Vec3::from(to), radius).map(|c| (c.t, c.normal.to_array()))
+}
+
 /// True inside the enclosed Aurora hangar or Bastion starboard launch bay, including the doorway
 /// aprons, where hull contact is harmless.
 pub fn is_in_hangar_zone(pos: [f32; 3]) -> bool {

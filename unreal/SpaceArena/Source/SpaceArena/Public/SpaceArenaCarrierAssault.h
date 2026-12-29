@@ -80,8 +80,54 @@ namespace SpaceArenaAssault
 		bool bWreck = false;
 	};
 
+	enum class ETargetFilter : uint8
+	{
+		All,
+		ShipsOnly,
+		SubsystemsOnly,
+	};
+
 	inline bool IsSubsystem(int32 Kind) { return Kind >= ShieldGen && Kind <= Core; }
 	inline bool IsStage1Kind(int32 Kind) { return Kind == ShieldGen || Kind == Turret; }
+	inline bool MatchesTargetFilter(int32 Kind, ETargetFilter Filter)
+	{
+		switch (Filter)
+		{
+		case ETargetFilter::ShipsOnly: return !IsSubsystem(Kind);
+		case ETargetFilter::SubsystemsOnly: return IsSubsystem(Kind);
+		default: return true;
+		}
+	}
+
+	// Matches rules-space/src/assault.rs AA flak envelope (480 m range, dorsal hemisphere)
+	constexpr double FlakRangeCm = 48000.0;
+	constexpr float FlakDamagePerSalvo = 6.0f;
+
+	inline bool IsInFlakEnvelopeCm(const FVector& TurretPosCm, const FVector& TargetPosCm)
+	{
+		const FVector Delta = TargetPosCm - TurretPosCm;
+		if (Delta.SizeSquared() > FlakRangeCm * FlakRangeCm)
+		{
+			return false;
+		}
+		return Delta.Z >= -12000.0;
+	}
+
+	inline bool IsLikelyFlakDamage(float UnexplainedDamage, int32 ThreateningTurretCount)
+	{
+		if (ThreateningTurretCount <= 0 || UnexplainedDamage <= 0.25f)
+		{
+			return false;
+		}
+		for (int32 N = 1; N <= ThreateningTurretCount; ++N)
+		{
+			if (FMath::Abs(UnexplainedDamage - FlakDamagePerSalvo * static_cast<float>(N)) <= 0.6f)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
 
 	// Mirrors rules_space::encode_aim_oct on the server-space direction; (0, 0) is never returned.
 	SPACEARENA_API FVector2D EncodeAimOctahedral(const FVector& DirUe);

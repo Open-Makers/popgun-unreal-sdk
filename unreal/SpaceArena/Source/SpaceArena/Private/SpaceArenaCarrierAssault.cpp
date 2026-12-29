@@ -499,4 +499,44 @@ bool FSpaceArenaFs2SeekerTriangleTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FSpaceArenaTargetFilterAndFlakTest,
+	"SpaceArena.CarrierAssault.TargetFilterAndFlak",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter
+)
+
+bool FSpaceArenaTargetFilterAndFlakTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	using namespace SpaceArenaAssault;
+
+	// Target filter separation: enemy units vs capital ship subsystems
+	TestTrue(TEXT("ShipsOnly accepts Fighter"), MatchesTargetFilter(Fighter, ETargetFilter::ShipsOnly));
+	TestTrue(TEXT("ShipsOnly accepts Bomber"), MatchesTargetFilter(Bomber, ETargetFilter::ShipsOnly));
+	TestTrue(TEXT("ShipsOnly accepts Torpedo"), MatchesTargetFilter(Torpedo, ETargetFilter::ShipsOnly));
+	TestFalse(TEXT("ShipsOnly rejects ShieldGen"), MatchesTargetFilter(ShieldGen, ETargetFilter::ShipsOnly));
+	TestFalse(TEXT("ShipsOnly rejects Turret"), MatchesTargetFilter(Turret, ETargetFilter::ShipsOnly));
+	TestFalse(TEXT("ShipsOnly rejects Core"), MatchesTargetFilter(Core, ETargetFilter::ShipsOnly));
+
+	TestFalse(TEXT("SubsystemsOnly rejects Fighter"), MatchesTargetFilter(Fighter, ETargetFilter::SubsystemsOnly));
+	TestFalse(TEXT("SubsystemsOnly rejects Bomber"), MatchesTargetFilter(Bomber, ETargetFilter::SubsystemsOnly));
+	TestTrue(TEXT("SubsystemsOnly accepts ShieldGen"), MatchesTargetFilter(ShieldGen, ETargetFilter::SubsystemsOnly));
+	TestTrue(TEXT("SubsystemsOnly accepts Turret"), MatchesTargetFilter(Turret, ETargetFilter::SubsystemsOnly));
+	TestTrue(TEXT("SubsystemsOnly accepts Core"), MatchesTargetFilter(Core, ETargetFilter::SubsystemsOnly));
+
+	// Flak envelope + 6.0 * N damage attribution
+	const FVector TurretPos(100000.0, 0.0, 50000.0);
+	TestTrue(TEXT("Rear/above target at 200 m is in flak envelope"), IsInFlakEnvelopeCm(TurretPos, TurretPos + FVector(-18000.0, 0.0, 8000.0)));
+	TestFalse(TEXT("Target at 520 m is outside flak range"), IsInFlakEnvelopeCm(TurretPos, TurretPos + FVector(-52000.0, 0.0, 0.0)));
+	TestFalse(TEXT("Deep below-deck target is outside flak envelope"), IsInFlakEnvelopeCm(TurretPos, TurretPos + FVector(0.0, 0.0, -20000.0)));
+
+	TestTrue(TEXT("6.0 dmg with 1 turret attributed to flak"), IsLikelyFlakDamage(6.0f, 1));
+	TestTrue(TEXT("12.0 dmg with 2 turrets attributed to flak"), IsLikelyFlakDamage(12.0f, 2));
+	TestFalse(TEXT("12.0 dmg with only 1 turret is not flak"), IsLikelyFlakDamage(12.0f, 1));
+	TestFalse(TEXT("6.0 dmg with 0 turrets is not flak"), IsLikelyFlakDamage(6.0f, 0));
+	TestFalse(TEXT("25.0 dmg laser/missile hit is not flak"), IsLikelyFlakDamage(25.0f, 2));
+
+	return true;
+}
+
 #endif

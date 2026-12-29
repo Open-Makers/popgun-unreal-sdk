@@ -473,21 +473,93 @@ void USpaceArenaAudioSubsystem::PlayMissileLaunch(UWorld* World)
 	Play2DSfx(World, LoadSfxWave(TEXT("SW_sfx_missile_launch")), 0.62f, FMath::FRandRange(0.96f, 1.05f));
 }
 
-void USpaceArenaAudioSubsystem::PlayShieldHit(UWorld* World, float VolumeScale)
+void USpaceArenaAudioSubsystem::PlayEnemyShipHit(UWorld* World, bool bShieldHit, bool bBomber)
 {
-	Play2DSfx(World, LoadSfxWave(TEXT("SW_forceField_000")), 0.52f * VolumeScale, FMath::FRandRange(0.94f, 1.08f));
+	if (!World)
+	{
+		return;
+	}
+	const double Now = World->GetTimeSeconds();
+	if (Now - LastEnemyHitSfxTime < 0.065)
+	{
+		return;
+	}
+	LastEnemyHitSfxTime = Now;
+
+	if (bShieldHit)
+	{
+		const float Pitch = (bBomber ? 1.24f : 1.44f) * FMath::FRandRange(0.96f, 1.05f);
+		Play2DSfx(World, LoadSfxWave(TEXT("SW_sfx_lock_beep")), 0.24f, Pitch);
+		Play2DSfx(World, LoadSfxWave(TEXT("SW_laserSmall_000")), 0.18f, 1.42f * FMath::FRandRange(0.95f, 1.06f));
+	}
+	else
+	{
+		const TCHAR* Name = FMath::RandBool() ? TEXT("SW_impactMetal_000") : TEXT("SW_impactMetal_002");
+		const float Pitch = (bBomber ? 0.94f : 1.18f) * FMath::FRandRange(0.95f, 1.06f);
+		Play2DSfx(World, LoadSfxWave(Name), 0.42f, Pitch);
+	}
 }
 
-void USpaceArenaAudioSubsystem::PlayHullHit(UWorld* World, float VolumeScale)
+void USpaceArenaAudioSubsystem::PlayCapitalShipHit(UWorld* World, bool bSubsystemHit, bool bDeflected)
 {
-	const TCHAR* Name = FMath::RandBool() ? TEXT("SW_impactMetal_000") : TEXT("SW_impactMetal_002");
-	Play2DSfx(World, LoadSfxWave(Name), 0.58f * VolumeScale, FMath::FRandRange(0.90f, 1.08f));
+	if (!World)
+	{
+		return;
+	}
+	const double Now = World->GetTimeSeconds();
+	if (Now - LastCapitalHitSfxTime < 0.075)
+	{
+		return;
+	}
+	LastCapitalHitSfxTime = Now;
+
+	if (bSubsystemHit && !bDeflected)
+	{
+		Play2DSfx(World, LoadSfxWave(TEXT("SW_impactMetal_000")), 0.50f, FMath::FRandRange(0.68f, 0.76f));
+		Play2DSfx(World, LoadSfxWave(TEXT("SW_lowFrequency_explosion_000")), 0.34f, FMath::FRandRange(0.84f, 0.95f));
+	}
+	else
+	{
+		// Heavy armor ricochet / shielded bounce — low metallic clank, never hollow forceField pipe
+		Play2DSfx(World, LoadSfxWave(TEXT("SW_impactMetal_002")), 0.36f, FMath::FRandRange(0.56f, 0.64f));
+	}
+}
+
+void USpaceArenaAudioSubsystem::PlayPlayerHit(UWorld* World, bool bShieldHit, bool bFlak)
+{
+	if (!World)
+	{
+		return;
+	}
+	const double Now = World->GetTimeSeconds();
+	if (Now - LastPlayerHitSfxTime < 0.075)
+	{
+		return;
+	}
+	LastPlayerHitSfxTime = Now;
+
+	if (bFlak)
+	{
+		Play2DSfx(World, LoadSfxWave(TEXT("SW_explosionCrunch_000")), 0.58f, FMath::FRandRange(1.08f, 1.24f));
+		Play2DSfx(World, LoadSfxWave(TEXT("SW_lowFrequency_explosion_000")), 0.46f, FMath::FRandRange(0.90f, 1.02f));
+	}
+	else if (bShieldHit)
+	{
+		Play2DSfx(World, LoadSfxWave(TEXT("SW_laserSmall_002")), 0.40f, FMath::FRandRange(0.66f, 0.76f));
+		Play2DSfx(World, LoadSfxWave(TEXT("SW_impactMetal_002")), 0.24f, FMath::FRandRange(1.24f, 1.36f));
+	}
+	else
+	{
+		Play2DSfx(World, LoadSfxWave(TEXT("SW_explosionCrunch_002")), 0.54f, FMath::FRandRange(0.90f, 1.02f));
+		Play2DSfx(World, LoadSfxWave(TEXT("SW_impactMetal_000")), 0.44f, FMath::FRandRange(0.76f, 0.86f));
+	}
 }
 
 void USpaceArenaAudioSubsystem::PlayCollision(UWorld* World, float ImpactSpeedMps)
 {
 	const float Scale = FMath::Clamp(ImpactSpeedMps / 45.0f, 0.25f, 1.15f);
-	PlayHullHit(World, Scale);
+	const TCHAR* Name = FMath::RandBool() ? TEXT("SW_impactMetal_000") : TEXT("SW_impactMetal_002");
+	Play2DSfx(World, LoadSfxWave(Name), 0.54f * Scale, FMath::FRandRange(0.78f, 0.92f));
 }
 
 void USpaceArenaAudioSubsystem::PlayExplosion3D(UWorld* World, const FVector& Location, bool bLocalDeath)

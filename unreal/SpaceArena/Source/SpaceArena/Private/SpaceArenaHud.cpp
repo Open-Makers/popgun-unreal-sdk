@@ -782,6 +782,73 @@ void ASpaceArenaHud::DrawScreenVignettes(const ASpaceArenaPawn* Pawn, float S)
 		DrawRect(C, 0.0f, H - 18.0f * S, W, 18.0f * S);
 	}
 
+	// Directional damage indicator arc around center crosshair (tracks live attacker even behind ship)
+	const float IndAlpha = Pawn->GetDamageIndicatorAlpha();
+	const float FlakWarn = Pawn->GetFlakWarningAlpha();
+	FVector SrcPosCm = FVector::ZeroVector;
+	if (IndAlpha > 0.02f && Pawn->TryGetLastDamageSourcePos(SrcPosCm))
+	{
+		FVector CamLoc = Pawn->GetActorLocation();
+		FRotator CamRot = Pawn->GetActorRotation();
+		if (const APlayerController* PC = GetOwningPlayerController())
+		{
+			PC->GetPlayerViewPoint(CamLoc, CamRot);
+		}
+		const FVector ToSrc = (SrcPosCm - CamLoc).GetSafeNormal();
+		const FRotationMatrix CamMat(CamRot);
+		const float RightDot = FVector::DotProduct(ToSrc, CamMat.GetScaledAxis(EAxis::Y));
+		const float UpDot = FVector::DotProduct(ToSrc, CamMat.GetScaledAxis(EAxis::Z));
+		const float FwdDot = FVector::DotProduct(ToSrc, CamMat.GetScaledAxis(EAxis::X));
+		FVector2D Dir2D(RightDot, -UpDot);
+		if (Dir2D.SizeSquared() < 1e-4f)
+		{
+			Dir2D = FwdDot < 0.0f ? FVector2D(0.0f, 1.0f) : FVector2D(0.0f, -1.0f);
+		}
+		else
+		{
+			Dir2D.Normalize();
+		}
+		const float Cx = W * 0.5f;
+		const float Cy = H * 0.5f;
+		const float BaseAngle = FMath::Atan2(Dir2D.Y, Dir2D.X);
+		const float R = 132.0f * S;
+		const float HalfSpan = 0.42f;
+		const FLinearColor ArcCol = (FlakWarn > 0.05f)
+			? FLinearColor(1.0f, 0.56f, 0.14f, IndAlpha * 0.92f)
+			: FLinearColor(1.0f, 0.18f, 0.18f, IndAlpha * 0.92f);
+		constexpr int32 Segs = 8;
+		for (int32 i = 0; i < Segs; ++i)
+		{
+			const float A0 = BaseAngle - HalfSpan + (2.0f * HalfSpan) * (static_cast<float>(i) / Segs);
+			const float A1 = BaseAngle - HalfSpan + (2.0f * HalfSpan) * (static_cast<float>(i + 1) / Segs);
+			DrawLine(Cx + FMath::Cos(A0) * R, Cy + FMath::Sin(A0) * R,
+				Cx + FMath::Cos(A1) * R, Cy + FMath::Sin(A1) * R, ArcCol, 4.0f * S);
+		}
+		// Outward chevron tip pointing directly toward the attacker
+		const FVector2D Tip(Cx + Dir2D.X * (R + 14.0f * S), Cy + Dir2D.Y * (R + 14.0f * S));
+		const FVector2D Perp(-Dir2D.Y, Dir2D.X);
+		const FVector2D Base(Cx + Dir2D.X * (R + 2.0f * S), Cy + Dir2D.Y * (R + 2.0f * S));
+		DrawLine(Tip.X, Tip.Y, Base.X + Perp.X * 9.0f * S, Base.Y + Perp.Y * 9.0f * S, ArcCol, 3.0f * S);
+		DrawLine(Tip.X, Tip.Y, Base.X - Perp.X * 9.0f * S, Base.Y - Perp.Y * 9.0f * S, ArcCol, 3.0f * S);
+	}
+
+	// Explicit AA FLAK callout so attacking Bastion's stern/deck immediately explains incoming hits
+	if (FlakWarn > 0.02f)
+	{
+		UFont* WarnFont = GEngine ? GEngine->GetSmallFont() : nullptr;
+		if (WarnFont)
+		{
+			const FString WarnText = TEXT("AA FLAK — DESTROY [1] TURRETS");
+			float TW = 0.0f;
+			float TH = 0.0f;
+			GetTextSize(WarnText, TW, TH, WarnFont, 1.05f * S);
+			const float WX = W * 0.5f - TW * 0.5f;
+			const float WY = H * 0.5f - 178.0f * S;
+			DrawRect(FLinearColor(0.18f, 0.04f, 0.01f, FlakWarn * 0.72f), WX - 10.0f * S, WY - 4.0f * S, TW + 20.0f * S, TH + 8.0f * S);
+			DrawText(WarnText, FLinearColor(1.0f, 0.62f, 0.16f, FlakWarn), WX, WY, WarnFont, 1.05f * S);
+		}
+	}
+
 	// Speed lines during Afterburner Boost or Gate Overdrive
 	const bool bFast = Pawn->IsBoosting() || Pawn->GetOverdriveTimer() > 0.0f;
 	if (bFast)
@@ -849,7 +916,7 @@ void ASpaceArenaHud::DrawTargetBracketsAndLeadPip(
 		}
 
 		FDisplayedRemoteShip Disp;
-		if (!Pawn->TryGetDisplayedRemoteShip(Entity.Id, Disp) || !Disp.bAlive)
+		if (!Pawn->TryGetDisplayedRemoteShip(Entity.Id, Disp) || !Disp.bAlive || SpaceArenaAssault::IsSubsystem(Disp.EntityKind))
 		{
 			continue;
 		}
@@ -961,7 +1028,14 @@ void ASpaceArenaHud::DrawTargetBracketsAndLeadPip(
 			}
 			else if (!bBracketHitsPanel)
 			{
-				const FString Label = FString::Printf(TEXT("%.0fm"), DistM);
+				const TCHAR* UnitTag = TEXT("");
+				if (!bFriendly && Pawn->IsCarriersAssault())
+				{
+					if (Disp.EntityKind == SpaceArenaAssault::Torpedo) { UnitTag = TEXT("TORP "); }
+					else if (Disp.EntityKind == SpaceArenaAssault::Bomber) { UnitTag = TEXT("BOMB "); }
+					else { UnitTag = TEXT("FTR "); }
+				}
+				const FString Label = FString::Printf(TEXT("%s%.0fm"), UnitTag, DistM);
 				const float LabelScale = 0.90f * S;
 				float TextW = 0.0f;
 				float TextH = 0.0f;
@@ -2429,10 +2503,15 @@ void ASpaceArenaHud::DrawChaseGauges(
 
 	// Bottom controls strip
 	const bool bInvertY = Pawn->IsMouseYInverted();
-	const FString Hint = bInvertY
-		? TEXT("W/S Throttle | A/D Roll | T Target | M Match Speed | Shift Boost | LMB Lasers | RMB Missile | [I] Invert Y: ON | V View | Esc Menu")
-		: TEXT("W/S Throttle | A/D Roll | T Target | M Match Speed | Shift Boost | LMB Lasers | RMB Missile | [I] Invert Y | V View | Esc Menu");
-	const float HintW = FMath::Min(980.0f * S, Canvas->SizeX - 40.0f * S);
+	const FString TargetKeys = Pawn->IsCarriersAssault()
+		? TEXT("T Ship | R Capital | Y Reticle | H Threat")
+		: TEXT("T Target | Y Reticle");
+	const FString Hint = FString::Printf(
+		TEXT("W/S Throttle | A/D Turn | %s | M Match | Shift Boost | LMB Laser | RMB Missile | [I] Invert Y%s | V View | Esc Menu"),
+		*TargetKeys,
+		bInvertY ? TEXT(": ON") : TEXT("")
+	);
+	const float HintW = FMath::Min(1160.0f * S, Canvas->SizeX - 40.0f * S);
 	const float HintH = 22.0f * S;
 	const float HintX = (Canvas->SizeX - HintW) * 0.5f;
 	const float HintY = Canvas->SizeY - HintH - 10.0f * S;
@@ -2765,19 +2844,35 @@ void ASpaceArenaHud::DrawCarrierAssaultHud(const ASpaceArenaPawn* Pawn, UFont* F
 			&& Screen.Y > Margin && Screen.Y < Canvas->SizeY - Margin;
 		if (bOnScreen)
 		{
-			const bool bSelected = bSubsystem && Marker.EntityId == Pawn->GetLockedTargetId();
+			if (!bSubsystem)
+			{
+				// Enemy bombers/torpedoes on screen already have square unit brackets + lead pips in DrawTargetBracketsAndLeadPip;
+				// diamonds are reserved strictly for capital ship subsystems so ship targets and capital targets never blur together.
+				continue;
+			}
+			const bool bSelected = Marker.EntityId == Pawn->GetLockedTargetId();
+			const float LockProg = bSelected ? Pawn->GetMissileLockProgress() : 0.0f;
 			const FLinearColor MarkerCol = bSelected
-				? FLinearColor(1.0f, 0.96f, 0.55f, 1.0f)
+				? (LockProg >= 1.0f ? FLinearColor(1.0f, 0.25f, 0.22f, 1.0f) : FLinearColor(1.0f, 0.96f, 0.55f, 1.0f))
 				: Col;
-			DrawDiamond(Screen.X, Screen.Y, (bSelected ? 13.5f : 9.0f) * S, MarkerCol, (bSelected ? 2.6f : 1.8f) * S);
+			DrawDiamond(Screen.X, Screen.Y, (bSelected ? 14.5f : 9.0f) * S, MarkerCol, (bSelected ? 2.8f : 1.8f) * S);
 			if (bSelected)
 			{
-				DrawDiamond(Screen.X, Screen.Y, 9.0f * S, Col, 1.5f * S);
+				DrawDiamond(Screen.X, Screen.Y, 9.5f * S, Col, 1.6f * S);
 			}
-			DrawText(Tag, MarkerCol, Screen.X + (bSelected ? 18.0f : 14.0f) * S, Screen.Y - 7.0f * S, Font, (bSelected ? 0.95f : 0.85f) * S);
+			FString DisplayTag = Tag;
+			if (bSelected)
+			{
+				DisplayTag = (LockProg >= 1.0f)
+					? FString::Printf(TEXT("%s [TORP LOCK]"), *Tag)
+					: (LockProg > 0.02f
+						? FString::Printf(TEXT("%s [LOCK %d%%]"), *Tag, FMath::RoundToInt(LockProg * 100.0f))
+						: FString::Printf(TEXT("%s [LOCKED]"), *Tag));
+			}
+			DrawText(DisplayTag, MarkerCol, Screen.X + (bSelected ? 19.0f : 14.0f) * S, Screen.Y - 7.0f * S, Font, (bSelected ? 0.95f : 0.85f) * S);
 			if (Marker.MaxHp > 0.0f)
 			{
-				DrawProgressBar(Screen.X - 24.0f * S, Screen.Y + (bSelected ? 16.0f : 12.0f) * S, 48.0f * S, 4.0f * S, Marker.Hp / Marker.MaxHp, MarkerCol, FLinearColor(0.05f, 0.05f, 0.08f, 0.8f), MarkerCol, S);
+				DrawProgressBar(Screen.X - 24.0f * S, Screen.Y + (bSelected ? 17.0f : 12.0f) * S, 48.0f * S, 4.0f * S, Marker.Hp / Marker.MaxHp, MarkerCol, FLinearColor(0.05f, 0.05f, 0.08f, 0.8f), MarkerCol, S);
 			}
 		}
 		else if (!Marker.bIsFriendly)

@@ -342,6 +342,49 @@ impl SpaceBotAi {
             goal_dir = v_add(goal_dir, v_scale(bound, 1.8));
             let obs_push = compute_obstacle_avoidance(&self.obstacles, me_pos);
             goal_dir = v_add(goal_dir, v_scale(obs_push, 2.2));
+            let is_rearming = me.character == KIND_BOMBER && self.torpedoes_remaining == 0;
+            if self.carriers_map
+                && !self.launch_phase
+                && !is_rearming
+                && !rules_space::carriers::is_in_hangar_zone(me_pos)
+            {
+                let lookahead = (self.cmd_speed * 1.8).max(180.0);
+                let heading_probe = rules_space::carriers::probe_hull_clearance(
+                    me_pos,
+                    v_add(me_pos, v_scale(self.heading, lookahead)),
+                    30.0,
+                );
+                let goal_probe = rules_space::carriers::probe_hull_clearance(
+                    me_pos,
+                    v_add(me_pos, v_scale(v_norm(goal_dir), lookahead)),
+                    30.0,
+                );
+                let hit = match (heading_probe, goal_probe) {
+                    (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+                    (a, b) => a.or(b),
+                };
+                if let Some((t, normal)) = hit {
+                    // On a subsystem strafe run, peel off instead of hovering against the hull.
+                    if t < 0.65
+                        && let Some(tgt) = target
+                        && target_is_static_or_torpedo(tgt)
+                        && tgt.character != KIND_TORPEDO
+                    {
+                        self.start_extend(me_pos, [tgt.x, tgt.y, tgt.z], EXTEND_SECS);
+                        goal_dir = v_add(self.extend_dir, v_scale(normal, 3.0));
+                    } else if t < 0.35 {
+                        // Imminent hull contact: prioritize immediate normal breakaway.
+                        goal_dir = normal;
+                    } else {
+                        let weight = 2.5 + (1.0 - t) * 6.0;
+                        let inward = v_dot(goal_dir, normal);
+                        if inward < 0.0 {
+                            goal_dir = v_sub(goal_dir, v_scale(normal, inward));
+                        }
+                        goal_dir = v_add(goal_dir, v_scale(normal, weight));
+                    }
+                }
+            }
         }
         goal_dir = v_norm(goal_dir);
 

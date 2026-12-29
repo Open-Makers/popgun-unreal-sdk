@@ -130,6 +130,9 @@ public:
 	float GetHitmarkerAlpha() const { return HitmarkerAlpha; }
 	float GetDamageFlashAlpha() const { return DamageFlashAlpha; }
 	float GetShieldFlashAlpha() const { return ShieldFlashAlpha; }
+	float GetDamageIndicatorAlpha() const { return DamageIndicatorAlpha; }
+	float GetFlakWarningAlpha() const { return FlakWarningAlpha; }
+	bool TryGetLastDamageSourcePos(FVector& OutPosCm) const;
 	float GetBeaconHealFlashAlpha() const { return BeaconHealFlashAlpha; }
 	float GetOverdriveTimer() const { return OverdriveTimer; }
 	float GetRespawnTimer() const { return RespawnTimer; }
@@ -289,7 +292,11 @@ private:
 	void RebuildOwnShipVisual();
 	void UpdateLocalThrusterPlumes();
 	void CycleBotCount();
-	void CycleTarget(bool bNearestUnderReticle, bool bPlayAudio = true);
+	void CycleTarget(
+		bool bNearestUnderReticle,
+		bool bPlayAudio = true,
+		SpaceArenaAssault::ETargetFilter Filter = SpaceArenaAssault::ETargetFilter::All
+	);
 	void RecordPredictionSample(double TimeSec, const FVector& PosCm);
 	FVector SamplePredictionHistory(double TargetTimeSec) const;
 	void ClearAndSeedPredictionHistory(double TimeSec, const FVector& PosCm);
@@ -314,7 +321,7 @@ private:
 		bool bByPlayer,
 		bool bIsServerReconcile = false
 	);
-	void DamageLocalPlayer(float Damage, const FVector& HitPosCm, bool bIsServerReconcile = false);
+	void DamageLocalPlayer(float Damage, const FVector& HitPosCm, bool bIsServerReconcile = false, bool bFlak = false);
 	void TriggerLocalDeath(const FVector& ExplosionPosCm);
 	void ResetMissileLock(int64 NewTargetId = -1);
 	void ClearMissileLockProgress();
@@ -464,6 +471,10 @@ private:
 	SpaceArenaAssault::EHitFeedback HitFeedbackKind = SpaceArenaAssault::EHitFeedback::None;
 	FString HitFeedbackLabel;
 	float HitFeedbackAlpha = 0.0f;
+	int64 LastDamageSourceEntityId = -1;
+	FVector LastDamageSourcePosCm = FVector::ZeroVector;
+	float DamageIndicatorAlpha = 0.0f;
+	float FlakWarningAlpha = 0.0f;
 	int32 Kills = 0;
 	int32 Deaths = 0;
 	bool bLocalDead = false;

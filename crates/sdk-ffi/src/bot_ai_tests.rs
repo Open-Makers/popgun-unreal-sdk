@@ -1954,3 +1954,70 @@ fn carriers_turn_fight_stalemate_triggers_boost_extend() {
     assert!(tick > 105, "extend before 3.5 s of stalemate (tick {tick})");
     assert!(tick <= 120, "extend too late (tick {tick})");
 }
+
+#[test]
+fn carriers_bots_avoid_bastion_bridge_and_flanks_without_penetrating() {
+    use rules_space::carriers::{
+        CARRIERS_MAP, CARRIERS_MAP_HASH, carrier_spawn, hull_penetration, launch_direction,
+        probe_hull_clearance,
+    };
+    use rules_space::{TEAM_AURORA, TEAM_BASTION};
+
+    // Both teams' bomber rearm points must sit physically clear of the carrier hull (ship radius 4 m).
+    for team in [TEAM_AURORA, TEAM_BASTION] {
+        let spawn = carrier_spawn(team, 0);
+        let home = v_add(spawn, v_scale(launch_direction(team), 140.0));
+        assert_eq!(
+            hull_penetration(home, 4.0),
+            0.0,
+            "team {team} rearm standoff must be physically clear of carrier hull"
+        );
+    }
+
+    // Place a fighter outside Bastion's flank (server center ~[160, 480, -1120]) heading straight
+    // toward the hull toward an enemy on the far side; predictive hull avoidance must steer around.
+    let mut ai = SpaceBotAi::new(2);
+    ai.sync_map(CARRIERS_MAP, CARRIERS_MAP_HASH);
+    let mut bot_pos = [820.0_f32, 520.0, -1120.0];
+    assert_eq!(
+        hull_penetration(bot_pos, 4.0),
+        0.0,
+        "test bot must start outside Bastion hull"
+    );
+    let mut bot_vel = [-120.0_f32, 0.0, 0.0];
+    ai.set_heading(v_norm(bot_vel));
+    let target_pos = [-220.0_f32, 500.0, -1120.0];
+    let dt = 1.0 / 30.0;
+    let mut max_overlap = 0.0_f32;
+    let mut saw_probe = false;
+    for tick in 1..=240u32 {
+        if probe_hull_clearance(
+            bot_pos,
+            v_add(bot_pos, v_scale(v_norm(bot_vel), 150.0)),
+            26.0,
+        )
+        .is_some()
+        {
+            saw_probe = true;
+        }
+        let me = mk_unit(1, bot_pos, TEAM_AURORA, 0);
+        let foe = mk_unit(2, target_pos, TEAM_BASTION, 0);
+        let (inp, vert) = ai.step(
+            dt,
+            1,
+            None,
+            BotDifficulty::Normal,
+            tick,
+            30,
+            tick,
+            &[me, foe],
+        );
+        step_bot_kinematics(&mut bot_pos, &mut bot_vel, inp, vert, dt);
+        max_overlap = max_overlap.max(hull_penetration(bot_pos, 4.0));
+    }
+    assert!(saw_probe, "test path should engage predictive hull probe");
+    assert!(
+        max_overlap < 1.0,
+        "bot penetrated Bastion hull during flank pass: overlap {max_overlap:.2} m"
+    );
+}

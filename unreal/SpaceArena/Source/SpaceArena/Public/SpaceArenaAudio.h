@@ -59,8 +59,9 @@ public:
 	void PlayLockAcquired(UWorld* World);
 	void PlayLockDenied(UWorld* World);
 	void PlayMissileLaunch(UWorld* World);
-	void PlayShieldHit(UWorld* World, float VolumeScale = 0.85f);
-	void PlayHullHit(UWorld* World, float VolumeScale = 0.85f);
+	void PlayEnemyShipHit(UWorld* World, bool bShieldHit, bool bBomber = false);
+	void PlayCapitalShipHit(UWorld* World, bool bSubsystemHit, bool bDeflected = false);
+	void PlayPlayerHit(UWorld* World, bool bShieldHit, bool bFlak = false);
 	void PlayCollision(UWorld* World, float ImpactSpeedMps);
 	void PlayExplosion3D(UWorld* World, const FVector& Location, bool bLocalDeath = false);
 	void PlayGateBoost(UWorld* World);
@@ -88,6 +89,9 @@ private:
 	float SmoothSpeed = 0.0f;
 	float SmoothBoost = 0.0f;
 	float EngineActiveGain = 0.0f;
+	double LastEnemyHitSfxTime = -1.0;
+	double LastCapitalHitSfxTime = -1.0;
+	double LastPlayerHitSfxTime = -1.0;
 
 	TWeakObjectPtr<UWorld> ActiveWorld;
 	TWeakObjectPtr<AActor> AudioHostActor;

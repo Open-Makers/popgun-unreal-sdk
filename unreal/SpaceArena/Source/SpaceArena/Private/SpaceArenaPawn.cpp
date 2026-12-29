@@ -63,7 +63,8 @@ namespace
 		float& PitchRateDeg,
 		const FVector2D& StickDelta,
 		float SafeDt,
-		float MaxTurnDeg
+		float MaxTurnDeg,
+		float KeyboardYawCmd = 0.0f
 	)
 	{
 		const double RecenterDecay = FMath::Exp(-SafeDt / StickRecenterTauSec);
@@ -86,10 +87,11 @@ namespace
 
 		const FVector2D EffectiveStick = ApplyVirtualStickDeadzone(Stick);
 		const float RateAlpha = 1.0f - FMath::Exp(-SafeDt / SteeringRateTauSec);
-		YawRateDeg = FMath::Lerp(YawRateDeg, static_cast<float>(EffectiveStick.X * MaxTurnDeg), RateAlpha);
+		const float CombinedYawNorm = FMath::Clamp(static_cast<float>(EffectiveStick.X) + KeyboardYawCmd * 0.85f, -1.0f, 1.0f);
+		YawRateDeg = FMath::Lerp(YawRateDeg, CombinedYawNorm * MaxTurnDeg, RateAlpha);
 		PitchRateDeg = FMath::Lerp(PitchRateDeg, static_cast<float>(EffectiveStick.Y * MaxTurnDeg), RateAlpha);
 
-		if (EffectiveStick.IsNearlyZero() && YawRateDeg * YawRateDeg + PitchRateDeg * PitchRateDeg < 0.0225f)
+		if (EffectiveStick.IsNearlyZero() && FMath::IsNearlyZero(KeyboardYawCmd) && YawRateDeg * YawRateDeg + PitchRateDeg * PitchRateDeg < 0.0225f)
 		{
 			YawRateDeg = 0.0f;
 			PitchRateDeg = 0.0f;
@@ -950,6 +952,31 @@ bool ASpaceArenaPawn::TryGetRemoteShipVelocity(int64 EntityId, FVector& OutVelCm
 	return false;
 }
 
+bool ASpaceArenaPawn::TryGetLastDamageSourcePos(FVector& OutPosCm) const
+{
+	if (DamageIndicatorAlpha <= 0.01f)
+	{
+		return false;
+	}
+	if (LastDamageSourceEntityId >= 0)
+	{
+		if (const FRemoteShipState* State = RemoteShips.Find(LastDamageSourceEntityId))
+		{
+			if (State->Actor.IsValid())
+			{
+				OutPosCm = State->Actor->GetActorLocation();
+				return true;
+			}
+		}
+	}
+	if (!LastDamageSourcePosCm.IsNearlyZero())
+	{
+		OutPosCm = LastDamageSourcePosCm;
+		return true;
+	}
+	return false;
+}
+
 bool ASpaceArenaPawn::IsRemoteShipFriendly(int64 EntityId) const
 {
 	if (const FRemoteShipState* State = RemoteShips.Find(EntityId))
@@ -1479,7 +1506,7 @@ void ASpaceArenaPawn::CycleBotCount()
 	SaveUserPreferences();
 }
 
-void ASpaceArenaPawn::CycleTarget(bool bNearestUnderReticle, bool bPlayAudio)
+void ASpaceArenaPawn::CycleTarget(bool bNearestUnderReticle, bool bPlayAudio, SpaceArenaAssault::ETargetFilter Filter)
 {
 	if (!PopgunClient)
 	{
@@ -1496,7 +1523,7 @@ void ASpaceArenaPawn::CycleTarget(bool bNearestUnderReticle, bool bPlayAudio)
 	int64 BestReticleId = -1;
 	float BestScore = -FLT_MAX;
 
-	if (!bNearestUnderReticle && IsCarriersAssault() && IsEnemyStage1Alive())
+	if (!bNearestUnderReticle && Filter != SpaceArenaAssault::ETargetFilter::ShipsOnly && IsCarriersAssault() && IsEnemyStage1Alive())
 	{
 		for (const TPair<int64, FRemoteShipState>& Entry : RemoteShips)
 		{
@@ -1513,7 +1540,7 @@ void ASpaceArenaPawn::CycleTarget(bool bNearestUnderReticle, bool bPlayAudio)
 	for (const TPair<int64, FRemoteShipState>& Entry : RemoteShips)
 	{
 		const FRemoteShipState& State = Entry.Value;
-		if (!IsHostileTargetSelectable(State))
+		if (!IsHostileTargetSelectable(State) || !SpaceArenaAssault::MatchesTargetFilter(State.EntityKind, Filter))
 		{
 			continue;
 		}
@@ -1544,7 +1571,10 @@ void ASpaceArenaPawn::CycleTarget(bool bNearestUnderReticle, bool bPlayAudio)
 
 	if (HostileIds.Num() == 0)
 	{
-		ResetMissileLock(-1);
+		if (Filter == SpaceArenaAssault::ETargetFilter::All)
+		{
+			ResetMissileLock(-1);
+		}
 		if (bPlayAudio && Audio)
 		{
 			Audio->PlayLockDenied(World);
@@ -1555,14 +1585,14 @@ void ASpaceArenaPawn::CycleTarget(bool bNearestUnderReticle, bool bPlayAudio)
 	HostileIds.Sort();
 
 	int64 NextTargetId = -1;
-	if (bNearestUnderReticle || LockedTargetId < 0)
+	const int32 CurrentIdx = HostileIds.IndexOfByKey(LockedTargetId);
+	if (bNearestUnderReticle || LockedTargetId < 0 || CurrentIdx == INDEX_NONE)
 	{
 		NextTargetId = (BestReticleId >= 0) ? BestReticleId : HostileIds[0];
 	}
 	else
 	{
-		const int32 CurrentIdx = HostileIds.IndexOfByKey(LockedTargetId);
-		const int32 NextIdx = (CurrentIdx == INDEX_NONE) ? 0 : ((CurrentIdx + 1) % HostileIds.Num());
+		const int32 NextIdx = (CurrentIdx + 1) % HostileIds.Num();
 		NextTargetId = HostileIds[NextIdx];
 	}
 
@@ -1630,6 +1660,8 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 	HitmarkerAlpha = FMath::Max(0.0f, HitmarkerAlpha - SafeDt * 5.0f);
 	DamageFlashAlpha = FMath::Max(0.0f, DamageFlashAlpha - SafeDt * 2.2f);
 	ShieldFlashAlpha = FMath::Max(0.0f, ShieldFlashAlpha - SafeDt * 2.6f);
+	DamageIndicatorAlpha = FMath::Max(0.0f, DamageIndicatorAlpha - SafeDt * 1.4f);
+	FlakWarningAlpha = FMath::Max(0.0f, FlakWarningAlpha - SafeDt * 0.85f);
 	BeaconHealFlashAlpha = FMath::Max(0.0f, BeaconHealFlashAlpha - SafeDt * 1.8f);
 	OverdriveTimer = FMath::Max(0.0f, OverdriveTimer - SafeDt);
 	CameraShake = FMath::Max(0.0f, CameraShake - SafeDt * 2.4f);
@@ -1836,12 +1868,21 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 
 		if (PC->WasInputKeyJustPressed(EKeys::T) || PC->WasInputKeyJustPressed(EKeys::Tab))
 		{
-			CycleTarget(false);
+			CycleTarget(
+				false,
+				true,
+				IsCarriersAssault() ? SpaceArenaAssault::ETargetFilter::ShipsOnly : SpaceArenaAssault::ETargetFilter::All
+			);
+		}
+
+		if (PC->WasInputKeyJustPressed(EKeys::R) && IsCarriersAssault())
+		{
+			CycleTarget(false, true, SpaceArenaAssault::ETargetFilter::SubsystemsOnly);
 		}
 
 		if (PC->WasInputKeyJustPressed(EKeys::Y))
 		{
-			CycleTarget(true);
+			CycleTarget(true, true, SpaceArenaAssault::ETargetFilter::All);
 		}
 
 		if (PC->WasInputKeyJustPressed(EKeys::H))
@@ -1925,15 +1966,18 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 			}
 		}
 
-		// A / D = Roll Left / Right
-		float RollCmd = 0.0f;
-		if (PC->IsInputKeyDown(EKeys::A))
+		// A / D = Banked Airplane Turn Left / Right (feeds yaw + automatic bank)
+		float TurnCmd = 0.0f;
+		if (!bLocalDead)
 		{
-			RollCmd -= 1.0f;
-		}
-		if (PC->IsInputKeyDown(EKeys::D))
-		{
-			RollCmd += 1.0f;
+			if (PC->IsInputKeyDown(EKeys::A))
+			{
+				TurnCmd -= 1.0f;
+			}
+			if (PC->IsInputKeyDown(EKeys::D))
+			{
+				TurnCmd += 1.0f;
+			}
 		}
 
 		// Q / E = Lateral Strafe Left / Right
@@ -1976,13 +2020,13 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 			SmoothedPitchRateDeg,
 			StickDelta,
 			SafeDt,
-			MaxTurnDeg
+			MaxTurnDeg,
+			TurnCmd
 		);
 
 		const FQuat LocalYaw(FVector::UpVector, FMath::DegreesToRadians(SteerStepDeg.X));
 		const FQuat LocalPitch(FVector::RightVector, FMath::DegreesToRadians(-SteerStepDeg.Y));
 
-		if (!bCockpitView)
 		{
 			FQuat NextShipQuat = (ShipQuat * LocalYaw * LocalPitch).GetNormalized();
 
@@ -1996,7 +2040,9 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 			{
 				const FVector DesiredUp = HorizUpRaw / FMath::Sqrt(HorizSq);
 				const float PitchFade = FMath::Clamp((0.86f - FMath::Abs(NextFwd.Z)) / 0.36f, 0.0f, 1.0f);
-				const float LevelRate = (NextUp.Z < 0.0f) ? 1.8f : 3.2f;
+				const float LevelRate = bCockpitView
+					? ((NextUp.Z < 0.0f) ? 1.0f : 1.2f)
+					: ((NextUp.Z < 0.0f) ? 1.8f : 3.2f);
 				const float LevelAlpha = (1.0f - FMath::Exp(-SafeDt * LevelRate)) * PitchFade;
 				const float RollErrRad = FMath::Atan2(
 					FVector::DotProduct(FVector::CrossProduct(NextUp, DesiredUp), NextFwd),
@@ -2008,35 +2054,7 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 			{
 				ShipQuat = NextShipQuat;
 			}
-
-			if (!bLocalDead && FMath::Abs(RollCmd) > 0.01f)
-			{
-				PlayerVisualRollDeg += RollCmd * 175.0f * SafeDt;
-				if (PlayerVisualRollDeg > 3600.0f || PlayerVisualRollDeg < -3600.0f)
-				{
-					PlayerVisualRollDeg = FMath::Fmod(PlayerVisualRollDeg, 360.0f);
-				}
-			}
-			else
-			{
-				const float NearestLevel = FMath::RoundToFloat(PlayerVisualRollDeg / 360.0f) * 360.0f;
-				PlayerVisualRollDeg = FMath::FInterpTo(PlayerVisualRollDeg, NearestLevel, SafeDt, 3.2f);
-				if (FMath::Abs(PlayerVisualRollDeg - NearestLevel) < 0.15f)
-				{
-					PlayerVisualRollDeg = 0.0f;
-				}
-			}
-		}
-		else
-		{
-			const float RollStepDeg = bLocalDead ? 0.0f : (RollCmd * 150.0f * SafeDt);
-			const FQuat LocalRoll = FRotator(0.0f, 0.0f, RollStepDeg).Quaternion();
-			const FQuat NextShipQuat = (ShipQuat * LocalYaw * LocalPitch * LocalRoll).GetNormalized();
-			if (!NextShipQuat.ContainsNaN())
-			{
-				ShipQuat = NextShipQuat;
-			}
-			PlayerVisualRollDeg = FMath::FInterpTo(PlayerVisualRollDeg, 0.0f, SafeDt, 10.0f);
+			PlayerVisualRollDeg = FMath::FInterpTo(PlayerVisualRollDeg, 0.0f, SafeDt, 8.0f);
 		}
 
 		const float TargetBankDeg = bCockpitView
@@ -2457,7 +2475,67 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 				const float Unexplained = FMath::Max(0.0f, ServerDrop - Absorbed);
 				if (Unexplained > 0.25f)
 				{
-					DamageLocalPlayer(Unexplained, GetActorLocation(), true);
+					const FVector LocalPosCm = GetActorLocation();
+					bool bFlak = false;
+					if (IsCarriersAssault())
+					{
+						int32 ThreatTurrets = 0;
+						int64 NearestTurretId = -1;
+						FVector NearestTurretPos = FVector::ZeroVector;
+						double BestDistSq = DBL_MAX;
+						for (const TPair<int64, FRemoteShipState>& Entry : RemoteShips)
+						{
+							const FRemoteShipState& S = Entry.Value;
+							if (!S.bClientAlive || S.bIsFriendly || S.EntityKind != SpaceArenaAssault::Turret || !S.Actor.IsValid())
+							{
+								continue;
+							}
+							const FVector TurretPos = S.Actor->GetActorLocation();
+							if (!SpaceArenaAssault::IsInFlakEnvelopeCm(TurretPos, LocalPosCm))
+							{
+								continue;
+							}
+							++ThreatTurrets;
+							const double DistSq = FVector::DistSquared(TurretPos, LocalPosCm);
+							if (DistSq < BestDistSq)
+							{
+								BestDistSq = DistSq;
+								NearestTurretId = Entry.Key;
+								NearestTurretPos = TurretPos;
+							}
+						}
+						if (SpaceArenaAssault::IsLikelyFlakDamage(Unexplained, ThreatTurrets))
+						{
+							bFlak = true;
+							LastDamageSourceEntityId = NearestTurretId;
+							LastDamageSourcePosCm = NearestTurretPos;
+							DamageIndicatorAlpha = 1.0f;
+							FlakWarningAlpha = 1.0f;
+						}
+					}
+					if (!bFlak)
+					{
+						// Attribute non-flak server-reconciled damage to nearest live enemy ship so directional arc still fires
+						double BestDistSq = 120000.0 * 120000.0;
+						for (const TPair<int64, FRemoteShipState>& Entry : RemoteShips)
+						{
+							const FRemoteShipState& S = Entry.Value;
+							if (!S.bClientAlive || S.bIsFriendly || SpaceArenaAssault::IsSubsystem(S.EntityKind) || !S.Actor.IsValid())
+							{
+								continue;
+							}
+							const FVector EnemyPos = S.Actor->GetActorLocation();
+							const double DistSq = FVector::DistSquared(EnemyPos, LocalPosCm);
+							if (DistSq < BestDistSq)
+							{
+								BestDistSq = DistSq;
+								LastDamageSourceEntityId = Entry.Key;
+								LastDamageSourcePosCm = EnemyPos;
+								DamageIndicatorAlpha = 1.0f;
+							}
+						}
+					}
+					DamageLocalPlayer(Unexplained, LocalPosCm, true, bFlak);
 				}
 
 				if (PendingLocalDamage <= 0.5f)
@@ -2981,6 +3059,23 @@ bool FSpaceArenaVirtualStickSteeringTest::RunTest(const FString& Parameters)
 		FMath::IsNearlyEqual(CruiseMaxSpeedCm(true), 13000.0f) &&
 		FMath::IsNearlyEqual(CruiseMaxSpeedCm(true) * BoostSpeedMultiplier(true), 20500.0f, 0.1f) &&
 		FMath::IsNearlyEqual(CruiseMaxSpeedCm(false), 25000.0f));
+
+	// Keyboard A/D banked airplane turn: D (+1) turns right cleanly, combined mouse+D stays clamped
+	Stick = FVector2D::ZeroVector;
+	YawRate = 0.0f;
+	PitchRate = 0.0f;
+	for (int32 Step = 0; Step < 20; ++Step)
+	{
+		StepSteering(Stick, YawRate, PitchRate, FVector2D::ZeroVector, 1.0f / 60.0f, 118.0f, 1.0f);
+	}
+	TestTrue(TEXT("Holding D turns right with positive yaw rate"), YawRate > 40.0f);
+	const float DOnlyYaw = YawRate;
+	Stick = FVector2D(1.0, 0.0);
+	for (int32 Step = 0; Step < 30; ++Step)
+	{
+		StepSteering(Stick, YawRate, PitchRate, FVector2D(0.5, 0.0), 1.0f / 60.0f, 118.0f, 1.0f);
+	}
+	TestTrue(TEXT("Combined mouse + D yaw is clamped to max turn rate"), YawRate <= 118.5f && YawRate >= DOnlyYaw);
 	return true;
 }
 

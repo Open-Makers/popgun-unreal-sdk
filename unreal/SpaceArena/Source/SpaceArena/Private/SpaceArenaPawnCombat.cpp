@@ -734,6 +734,9 @@ void ASpaceArenaPawn::UpdateLaserBolts(float DeltaSeconds)
 				{
 					bHit = true;
 					NextPos = Closest;
+					LastDamageSourceEntityId = Bolt.OwnerEntityId;
+					LastDamageSourcePosCm = PrevPos;
+					DamageIndicatorAlpha = 1.0f;
 					DamageLocalPlayer(Bolt.Damage, Closest);
 				}
 			}
@@ -819,6 +822,17 @@ void ASpaceArenaPawn::DamageRemoteShip(
 	{
 		SpawnHitSparks(SafeHitPos, FLinearColor(1.0f, 0.56f, 0.16f), 6);
 	}
+	if (bByPlayer && Audio && !bIsServerReconcile && (bHitShield || bHitHull))
+	{
+		if (SpaceArenaAssault::IsSubsystem(State.EntityKind))
+		{
+			Audio->PlayCapitalShipHit(World, true, false);
+		}
+		else
+		{
+			Audio->PlayEnemyShipHit(World, bHitShield && !bHitHull, State.EntityKind == SpaceArenaAssault::Bomber);
+		}
+	}
 
 	if (State.ClientHp <= 0.0f)
 	{
@@ -854,7 +868,7 @@ void ASpaceArenaPawn::DamageRemoteShip(
 	}
 }
 
-void ASpaceArenaPawn::DamageLocalPlayer(float Damage, const FVector& HitPosCm, bool bIsServerReconcile)
+void ASpaceArenaPawn::DamageLocalPlayer(float Damage, const FVector& HitPosCm, bool bIsServerReconcile, bool bFlak)
 {
 	if (bLocalDead || (!bIsServerReconcile && bMenuVisible))
 	{
@@ -899,20 +913,24 @@ void ASpaceArenaPawn::DamageLocalPlayer(float Damage, const FVector& HitPosCm, b
 	if (bHullHit)
 	{
 		DamageFlashAlpha = 1.0f;
-		CameraShake = FMath::Max(CameraShake, 0.55f);
+		CameraShake = FMath::Max(CameraShake, bFlak ? 0.65f : 0.55f);
 		SpawnHitSparks(SafeHitPos, FLinearColor(1.0f, 0.56f, 0.16f), 5);
 		if (Audio)
 		{
-			Audio->PlayHullHit(World);
+			Audio->PlayPlayerHit(World, false, bFlak);
 		}
 	}
 	else if (bShieldHit)
 	{
 		ShieldFlashAlpha = 1.0f;
+		if (bFlak)
+		{
+			CameraShake = FMath::Max(CameraShake, 0.35f);
+		}
 		SpawnHitSparks(SafeHitPos, FLinearColor(0.22f, 0.82f, 1.0f), 5);
 		if (Audio)
 		{
-			Audio->PlayShieldHit(World);
+			Audio->PlayPlayerHit(World, true, bFlak);
 		}
 	}
 }
