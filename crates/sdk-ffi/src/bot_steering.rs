@@ -503,8 +503,13 @@ pub(crate) fn compute_obstacle_avoidance(
     v_clamp_len(push, 1.8)
 }
 
+#[cfg(test)]
 pub fn velocity_to_thrust(desired_vel: [f32; 3]) -> (i8, i8, i8) {
-    let cmd = v_clamp_len(v_scale(desired_vel, 1.0 / RULE_MAX_SPEED), 1.0);
+    velocity_to_thrust_at(desired_vel, RULE_MAX_SPEED)
+}
+
+pub fn velocity_to_thrust_at(desired_vel: [f32; 3], max_speed: f32) -> (i8, i8, i8) {
+    let cmd = v_clamp_len(v_scale(desired_vel, 1.0 / max_speed), 1.0);
     (axis_to_i8(cmd[0]), axis_to_i8(cmd[1]), axis_to_i8(-cmd[2]))
 }
 

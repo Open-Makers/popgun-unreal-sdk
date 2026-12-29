@@ -51,6 +51,19 @@ struct LocalBot {
     entities: Vec<DecodedEntity>,
 }
 
+/// Quantizes a finite octahedral aim in `[-1, 1]^2` for the carriers map; `(0, 0)` is reserved by
+/// the server for "unset", so a straight `+Y` aim is nudged to `(1, 0)`.
+pub(crate) fn carrier_aim_oct(aim: Option<(f32, f32)>, carriers: bool) -> (i16, i16) {
+    let Some((ax, ay)) = aim.filter(|&(x, y)| carriers && x.is_finite() && y.is_finite()) else {
+        return (0, 0);
+    };
+    let quantize = |v: f32| (v.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16;
+    match (quantize(ax), quantize(ay)) {
+        (0, 0) => (1, 0),
+        oct => oct,
+    }
+}
+
 pub struct PopgunClient {
     rules_name: String,
     player_name: String,
@@ -537,6 +550,8 @@ impl PopgunClient {
                             } else {
                                 let (mx, my, mz) = self.move_override.unwrap_or((0.0, 0.0, 0.0));
                                 let (ax, ay) = self.aim_override.unwrap_or((0.0, 0.0));
+                                let (aim_oct_x, aim_oct_y) =
+                                    carrier_aim_oct(self.aim_override, session.is_carriers_map());
                                 let buttons = Self::take_outbound_buttons(
                                     self.fire_input,
                                     self.boost_input,
@@ -550,6 +565,8 @@ impl PopgunClient {
                                     aim_x: axis_to_i8(ax),
                                     aim_y: axis_to_i8(ay),
                                     buttons,
+                                    aim_oct_x,
+                                    aim_oct_y,
                                 };
                                 session.send_basic_input(input, axis_to_i8(my));
                             }

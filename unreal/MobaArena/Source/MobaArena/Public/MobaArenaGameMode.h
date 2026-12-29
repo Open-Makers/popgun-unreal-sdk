@@ -10,7 +10,9 @@ class AMobaArenaMapActor;
 class AMobaUnitActor;
 class SMobaArenaMenu;
 class SWidget;
+class UMaterialInterface;
 class UPopgunClientComponent;
+class UStaticMesh;
 
 UCLASS()
 class MOBAARENA_API AMobaArenaGameMode : public AGameModeBase
@@ -26,6 +28,8 @@ public:
 
 	UPopgunClientComponent* GetPopgunClient() const { return PopgunClient; }
 	const TArray<FPopgunEntity>& GetLatestEntities() const { return LatestEntities; }
+	const TArray<FVector>& GetFriendlyVisionSources() const { return FriendlyVisionSources; }
+	float GetMatchElapsedSeconds() const { return MatchElapsedSeconds; }
 	bool GetMobaHudData(FPopgunMobaHud& OutHud) const;
 	bool GetLocalHeroPositionCm(FVector& OutPosCm) const;
 	bool IsEntityVisibleInFog(int64 EntityId) const;
@@ -39,6 +43,7 @@ public:
 	void DisconnectFromServer();
 
 	void SpawnMoveClickVfx(const FVector& TargetWorldCm);
+	void SpawnAttackMoveVfx(const FVector& TargetWorldCm);
 	void SpawnAbilityCastVfx(int32 AbilitySlot, const FVector& TargetWorldCm);
 
 private:
@@ -57,13 +62,22 @@ private:
 	UPROPERTY()
 	TMap<int64, TObjectPtr<AMobaUnitActor>> UnitActors;
 
+	// Cooker-rooted shared assets so UAT always cooks them via GlobalDefaultGameMode
+	UPROPERTY()
+	TObjectPtr<UStaticMesh> CookedPlaneMesh;
+
+	UPROPERTY()
+	TObjectPtr<UMaterialInterface> CookedTranslucentMaterial;
+
 	TArray<FPopgunEntity> LatestEntities;
+	TArray<FVector> FriendlyVisionSources; // X=SimX, Y=SimZ, Z=RadiusM
 	TSet<int64> VisibleEntityIds;
 	FPopgunMobaHud LatestHud;
 	bool bHasLatestHud = false;
 
 	FMobaArenaLaunchConfig LaunchConfig;
 	int32 LastMatchEpoch = -1;
+	float MatchElapsedSeconds = 0.0f;
 	bool bWasConnected = false;
 	bool bBotsConfiguredForSession = false;
 	int32 DesiredBotCount = 5;

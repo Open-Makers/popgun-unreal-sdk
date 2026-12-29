@@ -648,6 +648,17 @@ impl Session {
         (latest, received)
     }
 
+    pub(crate) fn is_carriers_map(&self) -> bool {
+        #[cfg(feature = "genre-space")]
+        {
+            rules_space::carriers::is_carriers_map(&self.map_name, self.map_hash)
+        }
+        #[cfg(not(feature = "genre-space"))]
+        {
+            false
+        }
+    }
+
     pub(crate) fn send_basic_input(&mut self, input: BasicInput, vertical: i8) {
         self.tick = self.tick.wrapping_add(1);
         let payload =

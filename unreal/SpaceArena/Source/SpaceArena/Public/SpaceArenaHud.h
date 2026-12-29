@@ -20,11 +20,13 @@ public:
 private:
 	void DrawScreenVignettes(const ASpaceArenaPawn* Pawn, float S);
 	void DrawTargetBracketsAndLeadPip(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float S);
+	void DrawFs2SeekerLockIndicator(const ASpaceArenaPawn* Pawn, APlayerController* PC, UFont* Font, float S);
 	void DrawCockpitOverlay(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float S);
 	void DrawCenterReticle(const ASpaceArenaPawn* Pawn, APlayerController* PC, const UPopgunClientComponent* Client);
 	void DrawChaseGauges(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float S);
 	void DrawTopBar(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float S);
 	void DrawGravidar(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float CenterX, float CenterY, float S);
+	void DrawCarrierAssaultHud(const ASpaceArenaPawn* Pawn, UFont* Font, float S);
 	void DrawStatusBanners(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float S);
 	void DrawTelemetry(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float S);
 

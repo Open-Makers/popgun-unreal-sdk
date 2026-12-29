@@ -2,9 +2,11 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/Pawn.h"
+#include "SpaceArenaCarrierAssault.h"
 #include "SpaceArenaPawn.generated.h"
 
 class AActor;
+struct FPopgunEntity;
 class SWidget;
 class UCameraComponent;
 class UMaterialInstanceDynamic;
@@ -27,6 +29,26 @@ struct FDisplayedRemoteShip
 	bool bIsBot = false;
 	bool bIsFriendly = false;
 	uint8 ShipId = 0;
+	int32 EntityKind = 0;
+	int32 Team = 0;
+	float MaxHp = 100.0f;
+	float MaxShield = 100.0f;
+};
+
+// Carrier Assault battle state mirrored from replicated entities (index 1 = Aurora, 2 = Bastion).
+struct FCarrierAssaultHud
+{
+	float RemainingSecs = SpaceArenaAssault::MatchSecs;
+	int32 Stage1Alive[3] = {};
+	int32 Stage1Total[3] = {};
+	int32 TurretAlive[3] = {};
+	int32 TurretTotal[3] = {};
+	float CoreHp[3] = {};
+	bool bCoreSeen[3] = {};
+	bool bCoreAlive[3] = {};
+	bool bRoundOver = false;
+	int32 WinnerTeam = 0;
+	float NextSortieSecs = 0.0f;
 };
 
 struct FSpaceArenaRadarContact
@@ -122,6 +144,29 @@ public:
 	float GetMissileLockRemainingSeconds() const { return IsMissileLocked() ? MissileLockRemainingSec : 0.0f; }
 	bool IsMissileLocked() const { return LockedTargetId >= 0 && MissileLockProgress >= 1.0f && MissileLockRemainingSec > 0.0f; }
 	int64 GetLockedTargetId() const { return LockedTargetId; }
+
+	// Carrier Assault HUD state
+	bool IsCarriersAssault() const;
+	int32 GetLocalTeam() const { return LocalTeam; }
+	const FCarrierAssaultHud& GetAssaultHud() const { return Assault; }
+	bool IsEnemyStage1Alive() const;
+	void GatherAssaultMarkers(TArray<FDisplayedRemoteShip>& OutMarkers) const;
+	int32 GetTorpedoAmmo() const { return TorpedoAmmo; }
+	int32 GetMaxTorpedoes() const { return SpaceArenaAssault::MaxTorpedoes; }
+	float GetTorpedoReloadRemainingSec() const { return TorpedoCooldown; }
+	float GetTorpedoCooldownProgress() const
+	{
+		return TorpedoCooldown > 0.0f
+			? 1.0f - FMath::Clamp(TorpedoCooldown / SpaceArenaAssault::TorpedoCooldownSec, 0.0f, 1.0f)
+			: 1.0f;
+	}
+	bool IsNearResupply() const;
+	float GetResupplyFlashAlpha() const { return ResupplyFlashAlpha; }
+	float GetShieldsDownBannerTimer() const { return ShieldsDownBannerTimer; }
+	const FString& GetShieldsDownBannerText() const { return ShieldsDownBannerText; }
+	SpaceArenaAssault::EHitFeedback GetHitFeedbackKind() const { return HitFeedbackKind; }
+	const FString& GetHitFeedbackLabel() const { return HitFeedbackLabel; }
+	float GetHitFeedbackAlpha() const { return HitFeedbackAlpha; }
 	float GetMissileWarningTimer() const { return MissileWarningTimer; }
 	const FString& GetMissileWarningText() const { return MissileWarningText; }
 
@@ -184,6 +229,12 @@ private:
 		bool bHitByPlayer = false;
 		bool bKillCountedThisLife = false;
 		uint8 ShipId = 0;
+		int32 EntityKind = 0;
+		int32 Team = 0;
+		float MaxHp = 100.0f;
+		float MaxShield = 100.0f;
+		float NextDamageSparkTime = 0.0f;
+		SpaceArenaAssault::FObjectiveVisual Objective;
 	};
 
 	struct FLaserBoltState
@@ -278,6 +329,18 @@ private:
 	void SpawnExplosionVfx(const FVector& LocationCm, const FLinearColor& CoreColor);
 	void UpdateTransientVfx(float DeltaSeconds);
 	void ReconcileEntities(float DeltaSeconds);
+	void UpdateAssaultState(const TArray<FPopgunEntity>& Entities, float DeltaSeconds);
+	void RegisterHitFeedback(SpaceArenaAssault::EHitFeedback Kind, const TCHAR* Label);
+	void ShowMissileDenied(const TCHAR* Text);
+	void CyclePriorityThreat();
+	bool IsHostileTargetSelectable(const FRemoteShipState& State) const;
+	void ApplyLaunchFacing();
+	void UpdateCarrierLaserHits(
+		const FLaserBoltState& Bolt,
+		const FVector& PrevPos,
+		FVector& InOutNextPos,
+		bool& bOutHit
+	);
 	AActor* SpawnRemoteShipActor(
 		int64 EntityId,
 		bool bIsBot,
@@ -390,6 +453,17 @@ private:
 	int32 BotDifficultyCached = 1;
 	int64 LocalEntityId = 0;
 	int32 LocalTeam = 0;
+	FCarrierAssaultHud Assault;
+	bool bPendingLaunchFacing = false;
+	FVector LatchedTorpedoAimWorld = FVector::ZeroVector;
+	float LatchedTorpedoAimTimerSec = 0.0f;
+	float ShieldsDownBannerTimer = 0.0f;
+	FString ShieldsDownBannerText;
+	float ResupplyFlashAlpha = 0.0f;
+	float DeflectSoundCooldown = 0.0f;
+	SpaceArenaAssault::EHitFeedback HitFeedbackKind = SpaceArenaAssault::EHitFeedback::None;
+	FString HitFeedbackLabel;
+	float HitFeedbackAlpha = 0.0f;
 	int32 Kills = 0;
 	int32 Deaths = 0;
 	bool bLocalDead = false;
@@ -401,6 +475,8 @@ private:
 	float MissileRegenTimer = 0.0f;
 	float MissileRegenProgress = 0.0f;
 	float MissileCooldown = 0.0f;
+	int32 TorpedoAmmo = SpaceArenaAssault::MaxTorpedoes;
+	float TorpedoCooldown = 0.0f;
 	int64 LockedTargetId = -1;
 	float MissileLockProgress = 0.0f;
 	float MissileLockRemainingSec = 0.0f;

@@ -193,6 +193,12 @@ typedef uint32_t (*popgun_space_obstacles_fn)(PopgunObstacle *out_buf, uint32_t 
 typedef uint8_t (*popgun_space_carrier_contact_fn)(
     float from_x, float from_y, float from_z, float to_x, float to_y, float to_z,
     float *out_pos_xyz, float *out_normal_xyz);
+typedef uint8_t (*popgun_space_carrier_raycast_fn)(
+    const float *from_xyz,
+    const float *to_xyz,
+    float *out_hit_xyz,
+    float *out_normal_xyz,
+    uint8_t *out_team);
 typedef uint8_t (*popgun_client_send_moba_command_fn)(
     PopgunClient *client,
     uint8_t cmd_kind,
@@ -255,6 +261,16 @@ uint32_t popgun_space_obstacles(PopgunObstacle *out_buf, uint32_t max_count);
 uint8_t popgun_space_carrier_contact(
     float from_x, float from_y, float from_z, float to_x, float to_y, float to_z,
     float *out_pos_xyz, float *out_normal_xyz);
+/* Stateless ray from_xyz -> to_xyz (server metres, 3 floats each) against the carrier hulls.
+ * Returns 1 on a hit and fills out_hit_xyz, out_normal_xyz (unit, 3 floats each) and out_team
+ * (1 Aurora, 2 Bastion); returns 0 on a miss, any null pointer or non-finite input.
+ * Native targets only (absent on wasm32). */
+uint8_t popgun_space_carrier_raycast(
+    const float *from_xyz,
+    const float *to_xyz,
+    float *out_hit_xyz,
+    float *out_normal_xyz,
+    uint8_t *out_team);
 uint8_t popgun_client_send_moba_command(
     PopgunClient *client,
     uint8_t cmd_kind,

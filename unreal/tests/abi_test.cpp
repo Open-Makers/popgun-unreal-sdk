@@ -126,6 +126,7 @@ int main(int argc, char **argv) {
     auto fn_get_moba_hud = bind_fn<popgun_client_get_moba_hud_fn>(lib, "popgun_client_get_moba_hud");
 
     auto fn_carrier_contact = bind_fn<popgun_space_carrier_contact_fn>(lib, "popgun_space_carrier_contact");
+    auto fn_carrier_raycast = bind_fn<popgun_space_carrier_raycast_fn>(lib, "popgun_space_carrier_raycast");
 
     (void)fn_connect;
     (void)fn_clear_move;
@@ -190,6 +191,30 @@ int main(int argc, char **argv) {
     require_cond(fn_carrier_contact(nan, -350.0f, 950.0f, -30.0f, -350.0f, 950.0f, pos, normal) == 0u, "nan from");
     require_cond(fn_carrier_contact(-370.0f, -350.0f, 950.0f, -30.0f, inf, 950.0f, pos, normal) == 0u, "inf to");
 
+    const float ray_from[3] = {-100.0f, -350.0f, 950.0f};
+    const float ray_to[3] = {-30.0f, -350.0f, 950.0f};
+    float ray_hit[3] = {};
+    float ray_normal[3] = {};
+    uint8_t ray_team = 0u;
+    require_cond(fn_carrier_raycast(ray_from, ray_to, ray_hit, ray_normal, &ray_team) == 1u,
+                 "carrier_raycast hits hangar side wall");
+    require_cond(approx(ray_normal[0], -1.0) && approx(ray_normal[1], 0.0) && approx(ray_normal[2], 0.0),
+                 "carrier_raycast side wall normal -X");
+    require_cond(ray_team == 1u || ray_team == 2u, "carrier_raycast hit team valid");
+    const float open_from[3] = {0.0f, 0.0f, 0.0f};
+    const float open_to[3] = {10.0f, 0.0f, 0.0f};
+    require_cond(fn_carrier_raycast(open_from, open_to, ray_hit, ray_normal, &ray_team) == 0u,
+                 "carrier_raycast open space miss");
+    require_cond(fn_carrier_raycast(nullptr, ray_to, ray_hit, ray_normal, &ray_team) == 0u, "raycast null from");
+    require_cond(fn_carrier_raycast(ray_from, nullptr, ray_hit, ray_normal, &ray_team) == 0u, "raycast null to");
+    require_cond(fn_carrier_raycast(ray_from, ray_to, nullptr, ray_normal, &ray_team) == 0u, "raycast null hit");
+    require_cond(fn_carrier_raycast(ray_from, ray_to, ray_hit, nullptr, &ray_team) == 0u, "raycast null normal");
+    require_cond(fn_carrier_raycast(ray_from, ray_to, ray_hit, ray_normal, nullptr) == 0u, "raycast null team");
+    const float nan_from[3] = {nan, -350.0f, 950.0f};
+    const float inf_to[3] = {-30.0f, inf, 950.0f};
+    require_cond(fn_carrier_raycast(nan_from, ray_to, ray_hit, ray_normal, &ray_team) == 0u, "raycast nan from");
+    require_cond(fn_carrier_raycast(ray_from, inf_to, ray_hit, ray_normal, &ray_team) == 0u, "raycast inf to");
+
     PopgunClient *client = fn_create();
     require_cond(client != nullptr, "client_create");
 
@@ -226,6 +251,6 @@ int main(int argc, char **argv) {
     fn_destroy(client);
     close_lib(lib);
 
-    std::printf("PASS: abi_test (%u obstacles, 37 symbols, coords math)\n", obstacle_count);
+    std::printf("PASS: abi_test (%u obstacles, 38 symbols, coords math)\n", obstacle_count);
     return 0;
 }

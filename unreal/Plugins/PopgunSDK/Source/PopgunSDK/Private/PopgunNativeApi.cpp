@@ -191,6 +191,13 @@ bool FPopgunNativeApi::Load(const FString& PluginBaseDir)
 		UE_LOG(LogPopgunSDK, Warning, TEXT("popgun_ffi has no popgun_space_carrier_contact export; carrier hull prediction disabled."));
 	}
 
+	space_carrier_raycast = reinterpret_cast<popgun_space_carrier_raycast_fn>(
+		FPlatformProcess::GetDllExport(DllHandle, TEXT("popgun_space_carrier_raycast")));
+	if (space_carrier_raycast == nullptr)
+	{
+		UE_LOG(LogPopgunSDK, Warning, TEXT("popgun_ffi has no popgun_space_carrier_raycast export; carrier hull raycasts disabled."));
+	}
+
 	bLoaded = true;
 	UE_LOG(LogPopgunSDK, Log, TEXT("Loaded popgun_ffi (ABI v%u) from %s"), NativeAbi, *LoadedPath);
 	return true;
@@ -298,6 +305,7 @@ void FPopgunNativeApi::ResetPointers()
 	client_get_net_stats = nullptr;
 	space_obstacles = nullptr;
 	space_carrier_contact = nullptr;
+	space_carrier_raycast = nullptr;
 	client_send_moba_command = nullptr;
 	client_get_moba_hud = nullptr;
 }

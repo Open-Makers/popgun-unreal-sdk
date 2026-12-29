@@ -403,6 +403,16 @@ pub unsafe extern "C" fn popgun_client_get_entities(
         let own_id = c.player_id();
         let src = c.entities();
         let count = src.len().min(max_count as usize);
+        // The client does not expose its codec; only the carriers map (always `space`) needs the check.
+        #[cfg(feature = "genre-space")]
+        let space_codec = rules_space::carriers::is_carriers_map(c.map_name(), c.map_hash())
+            .then(|| genre::lookup_genre("space").ok())
+            .flatten();
+        #[cfg(feature = "genre-space")]
+        let controllable =
+            |e: &genre::DecodedEntity| space_codec.is_none_or(|k| k.is_controllable_own(e));
+        #[cfg(not(feature = "genre-space"))]
+        let controllable = |_: &genre::DecodedEntity| true;
         for (i, e) in src.iter().take(count).enumerate() {
             let entry = PopgunEntity {
                 id: e.id,
@@ -416,7 +426,7 @@ pub unsafe extern "C" fn popgun_client_get_entities(
                 owner: e.owner,
                 team: e.team,
                 alive: u8::from(e.alive),
-                is_own: u8::from(own_id != 0 && e.owner == own_id),
+                is_own: u8::from(own_id != 0 && e.owner == own_id && controllable(e)),
                 is_bot: u8::from(c.is_local_bot_owner(e.owner)),
                 shot_seq: e.shot_seq,
                 weapon: e.weapon,
@@ -604,6 +614,70 @@ pub unsafe extern "C" fn popgun_space_carrier_contact(
     }
 }
 
+/// Stateless ray `from -> to` (server metres) against the carrier hulls.
+///
+/// Returns 1 on a hit and writes the hit point and unit hull normal (3 `f32` each, server axes)
+/// and the hit hull's team (`1` Aurora, `2` Bastion); returns 0 on a miss, any null pointer,
+/// non-finite input, panic, or without `genre-space`.
+///
+/// # Safety
+/// Each pointer must be null or valid for reading (`from_xyz`, `to_xyz`: 3 `f32`) or writing
+/// (`out_hit_xyz`, `out_normal_xyz`: 3 `f32`; `out_team`: 1 `u8`).
+#[cfg(not(target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn popgun_space_carrier_raycast(
+    from_xyz: *const f32,
+    to_xyz: *const f32,
+    out_hit_xyz: *mut f32,
+    out_normal_xyz: *mut f32,
+    out_team: *mut u8,
+) -> u8 {
+    #[cfg(feature = "genre-space")]
+    {
+        if from_xyz.is_null()
+            || to_xyz.is_null()
+            || out_hit_xyz.is_null()
+            || out_normal_xyz.is_null()
+            || out_team.is_null()
+        {
+            return 0;
+        }
+        catch_unwind(AssertUnwindSafe(|| {
+            let (from, to) = unsafe {
+                (
+                    from_xyz.cast::<[f32; 3]>().read_unaligned(),
+                    to_xyz.cast::<[f32; 3]>().read_unaligned(),
+                )
+            };
+            if !from.iter().chain(&to).all(|c| c.is_finite()) {
+                return 0;
+            }
+            let Some(contact) = rules_space::carriers::raycast_hulls(from, to) else {
+                return 0;
+            };
+            let hit: [f32; 3] = std::array::from_fn(|i| from[i] + (to[i] - from[i]) * contact.t);
+            let team = match contact.hull {
+                rules_space::carriers::Hull::Aurora => rules_space::TEAM_AURORA,
+                rules_space::carriers::Hull::Bastion => rules_space::TEAM_BASTION,
+            };
+            unsafe {
+                out_hit_xyz.cast::<[f32; 3]>().write_unaligned(hit);
+                out_normal_xyz
+                    .cast::<[f32; 3]>()
+                    .write_unaligned(contact.normal.into());
+                out_team.write(team);
+            }
+            1
+        }))
+        .unwrap_or(0)
+    }
+    #[cfg(not(feature = "genre-space"))]
+    {
+        let _ = (from_xyz, to_xyz, out_hit_xyz, out_normal_xyz, out_team);
+        0
+    }
+}
+
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 unsafe fn ffi_connect_pump(client: *mut PopgunClient) -> u8 {
     if client.is_null() {
@@ -737,6 +811,9 @@ mod pump_tests {
         fw.write_f32(100.0);
         fw.write_f32(50.0);
         fw.write_u8(1);
+        fw.write_u8(1);
+        fw.write_u8(0);
+        fw.write_f32(0.0);
         EntityState {
             id,
             data: fw.as_bytes().to_vec(),

@@ -3,7 +3,10 @@
 #include "Components/SceneComponent.h"
 #include "Engine/World.h"
 #include "GameFramework/PlayerController.h"
+#include "HAL/PlatformApplicationMisc.h"
 #include "InputCoreTypes.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include "MobaArenaGameMode.h"
 #include "MobaArenaHud.h"
 #include "MobaArenaMapActor.h"
@@ -21,15 +24,35 @@ namespace
 	};
 
 	const FAbilityClientSpec AbilitySpecs[4] = {
-		{ 1400.0f, 350.0f, 45.0f,  FLinearColor(0.24f, 0.85f, 1.0f) },  // Q: Arcane Bolt
-		{ 1000.0f, 500.0f, 80.0f,  FLinearColor(0.95f, 0.78f, 0.22f) }, // W: Shockwave
-		{ 900.0f,  150.0f, 60.0f,  FLinearColor(0.68f, 0.36f, 1.0f) },  // E: Phase Step
-		{ 1600.0f, 650.0f, 120.0f, FLinearColor(1.0f,  0.34f, 0.18f) }, // R: Astral Meteor
+		{ 1400.f, 350.f, 45.f,  FLinearColor(0.24f, 0.85f, 1.f) },
+		{ 1000.f, 500.f, 80.f,  FLinearColor(0.95f, 0.78f, 0.22f) },
+		{ 900.f,  150.f, 60.f,  FLinearColor(0.68f, 0.36f, 1.f) },
+		{ 1600.f, 650.f, 120.f, FLinearColor(1.f,   0.34f, 0.18f) },
 	};
 
-	constexpr float MinArmLengthCm = 1500.0f;
-	constexpr float MaxArmLengthCm = 4200.0f;
+	constexpr float MinArmLengthCm = 1300.0f;
+	constexpr float MaxArmLengthCm = 19500.0f;
 	constexpr float MapClampCm = 5400.0f;
+	constexpr float AttackMoveRangeCm = 750.0f;
+	constexpr float AttackMoveSnapRadiusCm = 280.0f;
+	constexpr float AutoAttackStandRangeCm = 580.0f;
+	constexpr float AutoAttackStopDistCm = 560.0f;
+	constexpr int32 MobaStatusStunned = 1 << 0;
+	constexpr int32 MobaStatusCasting = 1 << 2;
+	constexpr int32 MobaStatusDead = 1 << 4;
+
+	AMobaArenaGameMode* GetMobaGameMode(const AActor* Actor)
+	{
+		return (Actor && Actor->GetWorld()) ? Cast<AMobaArenaGameMode>(Actor->GetWorld()->GetAuthGameMode()) : nullptr;
+	}
+
+	bool WasJustPressed(const APlayerController* PC, const FKey& Key, bool& bWasDown)
+	{
+		const bool bDown = PC->IsInputKeyDown(Key);
+		const bool bEdge = bDown && !bWasDown;
+		bWasDown = bDown;
+		return bEdge;
+	}
 }
 
 AMobaArenaPawn::AMobaArenaPawn()
@@ -44,41 +67,70 @@ AMobaArenaPawn::AMobaArenaPawn()
 	IsoCamera->FieldOfView = 50.0f;
 	IsoCamera->bUsePawnControlRotation = false;
 
-	// Start looking near Center Bridge until local Hero replicates
-	FocusPointCm = AMobaArenaMapActor::SimToUeCm(-12.0f, 0.0f, -12.0f);
+	FocusPointCm = AMobaArenaMapActor::SimToUeCm(-4.0f, 0.0f, -4.0f);
 }
 
 void AMobaArenaPawn::BeginPlay()
 {
 	Super::BeginPlay();
 
-	EnsureCursorVisible();
+	float CliZoomCm = 0.0f;
+	if (FParse::Value(FCommandLine::Get(), TEXT("popgun-zoom="), CliZoomCm) && CliZoomCm > 100.0f)
+	{
+		ArmLengthCm = TargetArmLengthCm = FMath::Clamp(CliZoomCm, MinArmLengthCm, MaxArmLengthCm);
+	}
+
+	UpdateCursorLockState(FPlatformApplicationMisc::IsThisApplicationForeground(), GetMobaGameMode(this));
+	UpdateCameraZoomAndFollow(0.0f, GetMobaGameMode(this));
 	UpdateCameraTransform();
 
 	if (UWorld* World = GetWorld())
 	{
 		FActorSpawnParameters Params;
 		Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-		TargetingReticle = World->SpawnActor<AMobaTargetingActor>(AMobaTargetingActor::StaticClass(), FVector::ZeroVector, FRotator::ZeroRotator, Params);
+		TargetingReticle = World->SpawnActor<AMobaTargetingActor>(
+			AMobaTargetingActor::StaticClass(), FVector::ZeroVector, FRotator::ZeroRotator, Params);
 	}
 }
 
-void AMobaArenaPawn::EnsureCursorVisible()
+int32 AMobaArenaPawn::GetArmedAbilitySlot() const { return (HeldCastSlot != INDEX_NONE) ? HeldCastSlot : ArmedAbilitySlot; }
+void AMobaArenaPawn::ToggleShop() { bShopOpen = !bShopOpen; }
+void AMobaArenaPawn::ToggleCameraLocked() { bCameraLocked = !bCameraLocked; }
+
+bool AMobaArenaPawn::GetMoveOrderGoalCm(FVector& OutGoalCm, bool& bOutAttackMove) const
+{
+	if (!bHasActiveMoveGoal) { return false; }
+	OutGoalCm = ActiveMoveGoalCm;
+	bOutAttackMove = bActiveMoveIsAttack;
+	return true;
+}
+
+void AMobaArenaPawn::UpdateCursorLockState(bool bAppFocused, const AMobaArenaGameMode* GM)
 {
 	APlayerController* PC = Cast<APlayerController>(GetController());
-	if (!PC)
-	{
-		return;
-	}
+	if (!PC) { return; }
 
-	PC->bShowMouseCursor = true;
-	PC->bEnableClickEvents = true;
-	PC->bEnableMouseOverEvents = true;
+	const bool bShouldLock = bAppFocused && (!GM || !GM->IsMenuOpen()) && !bShopOpen;
+	int32 ViewW = 0, ViewH = 0;
+	PC->GetViewportSize(ViewW, ViewH);
+	if (bHasInitializedCursorLock && bShouldLock == bLastCursorLocked
+		&& ViewW == LastViewportW && ViewH == LastViewportH && PC->bShowMouseCursor) { return; }
 
+	PC->bShowMouseCursor = PC->bEnableClickEvents = PC->bEnableMouseOverEvents = true;
 	FInputModeGameAndUI Mode;
 	Mode.SetHideCursorDuringCapture(false);
-	Mode.SetLockMouseToViewportBehavior(EMouseLockMode::DoNotLock);
+	Mode.SetLockMouseToViewportBehavior(bShouldLock ? EMouseLockMode::LockAlways : EMouseLockMode::DoNotLock);
 	PC->SetInputMode(Mode);
+	bHasInitializedCursorLock = true;
+	bLastCursorLocked = bShouldLock;
+	LastViewportW = ViewW;
+	LastViewportH = ViewH;
+}
+
+void AMobaArenaPawn::CancelTransientInputState()
+{
+	HeldCastSlot = ArmedAbilitySlot = INDEX_NONE;
+	bHeldCastCancelled = bAttackMoveArmed = bDraggingMiddleMouse = bDraggingMinimapLmb = bSpaceHeld = false;
 }
 
 void AMobaArenaPawn::SetFocusPointCm(const FVector& NewFocusCm)
@@ -91,393 +143,397 @@ void AMobaArenaPawn::SetFocusPointCm(const FVector& NewFocusCm)
 
 void AMobaArenaPawn::RecenterOnLocalHero()
 {
-	if (AMobaArenaGameMode* GM = GetWorld() ? Cast<AMobaArenaGameMode>(GetWorld()->GetAuthGameMode()) : nullptr)
+	FVector HeroPos;
+	if (AMobaArenaGameMode* GM = GetMobaGameMode(this); GM && GM->GetLocalHeroPositionCm(HeroPos))
 	{
-		FVector HeroPos;
-		if (GM->GetLocalHeroPositionCm(HeroPos))
-		{
-			SetFocusPointCm(FVector(HeroPos.X, HeroPos.Y, 0.0f));
-		}
+		SetFocusPointCm(FVector(HeroPos.X, HeroPos.Y, 0.0f));
 	}
 }
 
 void AMobaArenaPawn::UpdateCameraTransform()
 {
-	const FVector CameraLoc = FocusPointCm - CameraRot.Vector() * ArmLengthCm;
-	SetActorLocationAndRotation(CameraLoc, CameraRot);
-	if (IsoCamera)
-	{
-		IsoCamera->SetWorldLocationAndRotation(CameraLoc, CameraRot);
-	}
+	const FVector CameraLoc = FocusPointCm - CurrentCameraRot.Vector() * ArmLengthCm;
+	SetActorLocationAndRotation(CameraLoc, CurrentCameraRot);
+	if (IsoCamera) { IsoCamera->SetWorldLocationAndRotation(CameraLoc, CurrentCameraRot); }
 }
 
 bool AMobaArenaPawn::TryGetCursorGroundCm(FVector& OutWorldCm) const
 {
 	const APlayerController* PC = Cast<APlayerController>(GetController());
-	if (!PC)
-	{
-		return false;
-	}
-
-	FVector RayOrigin = FVector::ZeroVector;
-	FVector RayDir = FVector::ForwardVector;
-	if (!PC->DeprojectMousePositionToWorld(RayOrigin, RayDir))
-	{
-		return false;
-	}
-
-	if (FMath::Abs(RayDir.Z) < 1e-4f)
-	{
-		return false;
-	}
-
-	const FPlane GroundPlane(FVector::ZeroVector, FVector::UpVector);
-	const FVector Hit = FMath::LinePlaneIntersection(RayOrigin, RayOrigin + RayDir * 50000.0f, GroundPlane);
-	if (!Hit.ContainsNaN())
-	{
-		OutWorldCm = FVector(FMath::Clamp(Hit.X, -5500.0f, 5500.0f), FMath::Clamp(Hit.Y, -5500.0f, 5500.0f), 0.0f);
-		return true;
-	}
-	return false;
+	FVector RayOrigin, RayDir;
+	if (!PC || !PC->DeprojectMousePositionToWorld(RayOrigin, RayDir) || FMath::Abs(RayDir.Z) < 1e-4f) { return false; }
+	const FVector Hit = FMath::LinePlaneIntersection(
+		RayOrigin, RayOrigin + RayDir * 150000.0f, FPlane(FVector::ZeroVector, FVector::UpVector));
+	if (Hit.ContainsNaN()) { return false; }
+	OutWorldCm = FVector(FMath::Clamp(Hit.X, -5500.0f, 5500.0f), FMath::Clamp(Hit.Y, -5500.0f, 5500.0f), 0.0f);
+	return true;
 }
 
 void AMobaArenaPawn::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
+	AMobaArenaGameMode* GM = GetMobaGameMode(this);
+	if (!GM) { return; }
 
-	AMobaArenaGameMode* GM = GetWorld() ? Cast<AMobaArenaGameMode>(GetWorld()->GetAuthGameMode()) : nullptr;
-	if (!GM)
+	FPopgunMobaHud HudData;
+	if (GM->GetMobaHudData(HudData) && HudData.MatchEpoch != LastMatchEpoch)
 	{
-		return;
+		LastMatchEpoch = HudData.MatchEpoch;
+		bInitialHeroCenterDone = bHasActiveMoveGoal = false;
 	}
-
 	if (!bInitialHeroCenterDone)
 	{
-		FVector HeroPos;
-		if (GM->GetLocalHeroPositionCm(HeroPos))
+		if (FVector HeroPos; GM->GetLocalHeroPositionCm(HeroPos))
 		{
 			bInitialHeroCenterDone = true;
 			SetFocusPointCm(FVector(HeroPos.X, HeroPos.Y, 0.0f));
 		}
 	}
 
-	// Keep cursor visible even if Slate focus changed
-	if (APlayerController* PC = Cast<APlayerController>(GetController()))
-	{
-		if (!PC->bShowMouseCursor)
-		{
-			EnsureCursorVisible();
-		}
-	}
-
-	HandleKeyboardAndMouseInput(DeltaSeconds);
-	if (!GM->IsMenuOpen())
-	{
-		HandleCameraPan(DeltaSeconds);
-	}
+	const bool bAppFocused = FPlatformApplicationMisc::IsThisApplicationForeground();
+	HandleKeyboardAndMouseInput(DeltaSeconds, bAppFocused);
+	UpdateCursorLockState(bAppFocused, GM);
+	UpdateCameraZoomAndFollow(DeltaSeconds, GM);
+	if (bAppFocused && !GM->IsMenuOpen()) { HandleCameraPan(DeltaSeconds, GM); }
 	UpdateCameraTransform();
 	UpdateTargetingReticle();
 }
 
-void AMobaArenaPawn::HandleKeyboardAndMouseInput(float DeltaSeconds)
+void AMobaArenaPawn::HandleKeyboardAndMouseInput(float DeltaSeconds, bool bAppFocused)
 {
 	APlayerController* PC = Cast<APlayerController>(GetController());
-	AMobaArenaGameMode* GM = GetWorld() ? Cast<AMobaArenaGameMode>(GetWorld()->GetAuthGameMode()) : nullptr;
-	if (!PC || !GM)
+	AMobaArenaGameMode* GM = GetMobaGameMode(this);
+	if (!PC || !GM) { return; }
+
+	if (!bAppFocused || GM->IsMenuOpen())
 	{
+		CancelTransientInputState();
+		bWasBDown = bWasYDown = bWasSDown = bWasADown = bWasLmbDown = bWasRmbDown = bWasScrollUpDown = bWasScrollDownDown = false;
+		for (int32 i = 0; i < 4; ++i) { bWasAbilityDown[i] = bWasShopKeyDown[i] = false; }
+		if (bAppFocused && GM->IsMenuOpen()) { if (WasJustPressed(PC, EKeys::Escape, bWasEscapeDown)) { GM->CloseMenu(); } }
+		else { bWasEscapeDown = false; }
 		return;
 	}
 
-	// Escape: cancel targeting -> close shop -> toggle menu
-	const bool bEscDown = PC->IsInputKeyDown(EKeys::Escape);
-	if (bEscDown && !bWasEscapeDown)
+	// Escape priority: cancel targeting -> close shop -> toggle menu
+	if (WasJustPressed(PC, EKeys::Escape, bWasEscapeDown))
 	{
-		if (ArmedAbilitySlot != INDEX_NONE)
+		if (HeldCastSlot != INDEX_NONE || ArmedAbilitySlot != INDEX_NONE || bAttackMoveArmed)
 		{
-			ArmedAbilitySlot = INDEX_NONE;
+			if (HeldCastSlot != INDEX_NONE) { bHeldCastCancelled = true; }
+			HeldCastSlot = ArmedAbilitySlot = INDEX_NONE; bAttackMoveArmed = false;
 		}
-		else if (bShopOpen)
+		else if (bShopOpen) { bShopOpen = false; }
+		else { GM->ToggleMenu(); }
+	}
+	if (GM->IsMenuOpen()) { CancelTransientInputState(); return; }
+
+	float Wheel = PC->GetInputAnalogKeyState(EKeys::MouseWheelAxis);
+	const bool bUp = WasJustPressed(PC, EKeys::MouseScrollUp, bWasScrollUpDown);
+	const bool bDn = WasJustPressed(PC, EKeys::MouseScrollDown, bWasScrollDownDown);
+	if (FMath::IsNearlyZero(Wheel)) { Wheel = bUp ? 1.f : (bDn ? -1.f : 0.f); }
+	if (!bShopOpen && FMath::Abs(Wheel) > 0.01f)
+	{
+		const float ZoomStepCm = FMath::Max(240.0f, TargetArmLengthCm * 0.13f);
+		TargetArmLengthCm = FMath::Clamp(TargetArmLengthCm - Wheel * ZoomStepCm, MinArmLengthCm, MaxArmLengthCm);
+	}
+	if (!bShopOpen)
+	{
+		const float KeyZoomDir =
+			((PC->IsInputKeyDown(EKeys::Hyphen) || PC->IsInputKeyDown(EKeys::Subtract) || PC->IsInputKeyDown(EKeys::PageDown)) ? 1.0f : 0.0f)
+			- ((PC->IsInputKeyDown(EKeys::Equals) || PC->IsInputKeyDown(EKeys::Add) || PC->IsInputKeyDown(EKeys::PageUp)) ? 1.0f : 0.0f);
+		if (FMath::Abs(KeyZoomDir) > 0.01f)
 		{
-			bShopOpen = false;
+			TargetArmLengthCm = FMath::Clamp(TargetArmLengthCm + KeyZoomDir * FMath::Max(1800.0f, TargetArmLengthCm * 1.35f) * DeltaSeconds, MinArmLengthCm, MaxArmLengthCm);
 		}
-		else
+	}
+
+	bSpaceHeld = PC->IsInputKeyDown(EKeys::SpaceBar);
+	if (bSpaceHeld) { bDraggingMinimapLmb = bDraggingMiddleMouse = false; }
+	if (WasJustPressed(PC, EKeys::Y, bWasYDown)) { ToggleCameraLocked(); }
+	if (WasJustPressed(PC, EKeys::B, bWasBDown)) { ToggleShop(); }
+
+	// S: Stop Position
+	if (WasJustPressed(PC, EKeys::S, bWasSDown))
+	{
+		if (HeldCastSlot != INDEX_NONE) { bHeldCastCancelled = true; HeldCastSlot = INDEX_NONE; }
+		ArmedAbilitySlot = INDEX_NONE; bAttackMoveArmed = bHasActiveMoveGoal = false;
+		if (FVector HeroPos; GM->GetLocalHeroPositionCm(HeroPos))
 		{
-			GM->ToggleMenu();
+			if (UPopgunClientComponent* C = GM->GetPopgunClient()) { C->SendMobaMoveTo(HeroPos); }
 		}
 	}
-	bWasEscapeDown = bEscDown;
 
-	if (GM->IsMenuOpen())
+	// A: arm Attack-Move
+	if (WasJustPressed(PC, EKeys::A, bWasADown))
 	{
-		ArmedAbilitySlot = INDEX_NONE;
-		return;
+		if (HeldCastSlot != INDEX_NONE) { bHeldCastCancelled = true; HeldCastSlot = INDEX_NONE; }
+		bAttackMoveArmed = true; ArmedAbilitySlot = INDEX_NONE;
 	}
 
-	// Mouse wheel zoom
-	const float WheelDelta = PC->GetInputAnalogKeyState(EKeys::MouseWheelAxis);
-	if (FMath::Abs(WheelDelta) > 0.01f)
-	{
-		ArmLengthCm = FMath::Clamp(ArmLengthCm - WheelDelta * 220.0f, MinArmLengthCm, MaxArmLengthCm);
-	}
-
-	// Space: recenter camera on local Hero
-	const bool bSpaceDown = PC->IsInputKeyDown(EKeys::SpaceBar);
-	if (bSpaceDown && !bWasSpaceDown)
-	{
-		RecenterOnLocalHero();
-	}
-	bWasSpaceDown = bSpaceDown;
-
-	// B: toggle Relic Shop
-	const bool bBDown = PC->IsInputKeyDown(EKeys::B);
-	if (bBDown && !bWasBDown)
-	{
-		bShopOpen = !bShopOpen;
-	}
-	bWasBDown = bBDown;
-
-	// 1-4: buy shop item when shop is open
+	// 1-4: buy shop item while shop is open
 	const FKey ShopKeys[4] = { EKeys::One, EKeys::Two, EKeys::Three, EKeys::Four };
 	for (int32 i = 0; i < 4; ++i)
 	{
-		const bool bDown = PC->IsInputKeyDown(ShopKeys[i]);
-		if (bDown && !bWasShopKeyDown[i] && bShopOpen)
+		if (WasJustPressed(PC, ShopKeys[i], bWasShopKeyDown[i]) && bShopOpen)
 		{
-			if (UPopgunClientComponent* Client = GM->GetPopgunClient())
-			{
-				Client->SendMobaBuyItem(i + 1);
-			}
+			if (UPopgunClientComponent* C = GM->GetPopgunClient()) { C->SendMobaBuyItem(i + 1); }
 		}
-		bWasShopKeyDown[i] = bDown;
 	}
 
-	// Q/W/E/R: arm reticle or quick-cast on second press / Shift+key
+	// Q/W/E/R: Quick-Cast with Range Indicator (press to aim, release to cast, RMB cancels)
 	const FKey AbilityKeys[4] = { EKeys::Q, EKeys::W, EKeys::E, EKeys::R };
-	const bool bShiftDown = PC->IsInputKeyDown(EKeys::LeftShift) || PC->IsInputKeyDown(EKeys::RightShift);
 	for (int32 i = 0; i < 4; ++i)
 	{
 		const bool bDown = PC->IsInputKeyDown(AbilityKeys[i]);
-		if (bDown && !bWasAbilityDown[i])
+		if (bDown && !bWasAbilityDown[i] && CanUseAbility(GM, i))
 		{
-			if (bShiftDown)
-			{
-				CastAbilityAtCursor(i);
-			}
-			else
-			{
-				ArmOrCastAbility(i);
-			}
+			HeldCastSlot = i; bHeldCastCancelled = bAttackMoveArmed = false; ArmedAbilitySlot = INDEX_NONE;
+		}
+		else if (!bDown && bWasAbilityDown[i] && HeldCastSlot == i)
+		{
+			if (!bHeldCastCancelled) { CastAbilityAtCursor(i); }
+			HeldCastSlot = INDEX_NONE; bHeldCastCancelled = false;
 		}
 		bWasAbilityDown[i] = bDown;
 	}
 
-	float MouseX = 0.0f;
-	float MouseY = 0.0f;
+	float MouseX = 0.0f, MouseY = 0.0f;
 	const bool bHasMouse = PC->GetMousePosition(MouseX, MouseY);
-	AMobaArenaHud* MobaHud = Cast<AMobaArenaHud>(PC->GetHUD());
+	const FVector2D MousePos(MouseX, MouseY);
+	AMobaArenaHud* Hud = Cast<AMobaArenaHud>(PC->GetHUD());
 
-	// LMB: minimap camera pan, shop click, or confirm armed ability cast
+	// Grip Camera (MMB or LeftAlt + LMB Mac trackpad fallback) before LMB handlers
+	const bool bGripDown = PC->IsInputKeyDown(EKeys::MiddleMouseButton)
+		|| (PC->IsInputKeyDown(EKeys::LeftAlt) && PC->IsInputKeyDown(EKeys::LeftMouseButton));
+	if (bGripDown && !bSpaceHeld && !bCameraLocked && !bShopOpen && !bDraggingMinimapLmb && bHasMouse)
+	{
+		if (!bDraggingMiddleMouse) { bDraggingMiddleMouse = TryGetCursorGroundCm(DragAnchorWorldCm); }
+		else if (FVector Cur; TryGetCursorGroundCm(Cur))
+		{
+			const FVector D = DragAnchorWorldCm - Cur;
+			SetFocusPointCm(FocusPointCm + FVector(D.X, D.Y, 0.0f));
+		}
+	}
+	else { bDraggingMiddleMouse = false; }
+
+	// LMB: HUD pills, shop, skill cards, minimap peek, attack-move, or normal-cast confirm
 	const bool bLmbDown = PC->IsInputKeyDown(EKeys::LeftMouseButton);
-	if (bLmbDown && !bWasLmbDown && bHasMouse)
+	if (bLmbDown && !bWasLmbDown && !bGripDown && bHasMouse)
 	{
-		FVector MinimapWorldCm;
-		int32 ClickedItemId = 0;
-		if (MobaHud && MobaHud->TryMinimapScreenToWorldCm(FVector2D(MouseX, MouseY), MinimapWorldCm))
+		FVector MapWorld;
+		int32 ItemId = 0, HitSlot = INDEX_NONE;
+		if (Hud && Hud->IsMenuPillHit(MousePos))            { GM->ToggleMenu(); }
+		else if (Hud && Hud->IsCameraLockPillHit(MousePos)) { ToggleCameraLocked(); }
+		else if (Hud && Hud->IsShopToggleHit(MousePos))     { ToggleShop(); }
+		else if (bShopOpen && Hud && Hud->IsShopCloseHit(MousePos)) { CloseShop(); }
+		else if (bShopOpen && Hud && Hud->TryShopScreenToItemId(MousePos, ItemId))
 		{
-			SetFocusPointCm(MinimapWorldCm);
+			if (UPopgunClientComponent* C = GM->GetPopgunClient()) { C->SendMobaBuyItem(ItemId); }
 		}
-		else if (bShopOpen && MobaHud && MobaHud->TryShopScreenToItemId(FVector2D(MouseX, MouseY), ClickedItemId))
+		else if (Hud && Hud->TryHitAbilitySlot(MousePos, HitSlot))
 		{
-			if (UPopgunClientComponent* Client = GM->GetPopgunClient())
+			if (ArmedAbilitySlot == HitSlot) { ArmedAbilitySlot = INDEX_NONE; }
+			else if (CanUseAbility(GM, HitSlot)) { ArmedAbilitySlot = HitSlot; bAttackMoveArmed = false; }
+		}
+		else if (Hud && Hud->TryMinimapScreenToWorldCm(MousePos, MapWorld))
+		{
+			if (!bSpaceHeld) { bDraggingMinimapLmb = true; SetFocusPointCm(MapWorld); }
+		}
+		else if (!(Hud && Hud->IsPointOverInteractiveHud(MousePos)))
+		{
+			if (bAttackMoveArmed)
 			{
-				Client->SendMobaBuyItem(ClickedItemId);
+				if (FVector Cur; TryGetCursorGroundCm(Cur)) { ExecuteAttackMoveAtCursor(Cur); }
+				bAttackMoveArmed = false;
 			}
-		}
-		else if (ArmedAbilitySlot != INDEX_NONE)
-		{
-			CastAbilityAtCursor(ArmedAbilitySlot);
+			else if (ArmedAbilitySlot != INDEX_NONE) { CastAbilityAtCursor(ArmedAbilitySlot); }
 		}
 	}
-	else if (bLmbDown && bHasMouse)
+	else if (bLmbDown && bDraggingMinimapLmb && !bSpaceHeld && bHasMouse)
 	{
-		// Smooth drag-pan on minimap while holding LMB
-		FVector MinimapWorldCm;
-		if (MobaHud && MobaHud->TryMinimapScreenToWorldCm(FVector2D(MouseX, MouseY), MinimapWorldCm))
-		{
-			SetFocusPointCm(MinimapWorldCm);
-		}
+		if (FVector MapWorld; Hud && Hud->TryMinimapScreenToWorldCm(MousePos, MapWorld)) { SetFocusPointCm(MapWorld); }
 	}
+	else if (!bLmbDown) { bDraggingMinimapLmb = false; }
 	bWasLmbDown = bLmbDown;
 
-	// RMB: move order (on minimap or 3D ground) & cancel armed ability
-	const bool bRmbDown = PC->IsInputKeyDown(EKeys::RightMouseButton);
-	if (bRmbDown && !bWasRmbDown && bHasMouse)
+	// RMB: cancel held/armed indicator, or issue move order on minimap / world
+	if (WasJustPressed(PC, EKeys::RightMouseButton, bWasRmbDown) && bHasMouse)
 	{
-		ArmedAbilitySlot = INDEX_NONE;
-		FVector TargetWorldCm;
-		if (MobaHud && MobaHud->TryMinimapScreenToWorldCm(FVector2D(MouseX, MouseY), TargetWorldCm))
-		{
-			IssueMoveOrder(TargetWorldCm);
-		}
-		else if (TryGetCursorGroundCm(TargetWorldCm))
-		{
-			IssueMoveOrder(TargetWorldCm);
-		}
-	}
-	bWasRmbDown = bRmbDown;
-}
-
-void AMobaArenaPawn::HandleCameraPan(float DeltaSeconds)
-{
-	APlayerController* PC = Cast<APlayerController>(GetController());
-	if (!PC)
-	{
-		return;
-	}
-
-	// Screen-aligned pan directions for Camera Yaw = +90 deg:
-	// Screen UP = +UE.Y (+SimX), Screen RIGHT = -UE.X (+SimZ)
-	const FVector ScreenUp(0.0f, 1.0f, 0.0f);
-	const FVector ScreenRight(-1.0f, 0.0f, 0.0f);
-
-	FVector MoveDir = FVector::ZeroVector;
-	if (PC->IsInputKeyDown(EKeys::Up))    { MoveDir += ScreenUp; }
-	if (PC->IsInputKeyDown(EKeys::Down))  { MoveDir -= ScreenUp; }
-	if (PC->IsInputKeyDown(EKeys::Right)) { MoveDir += ScreenRight; }
-	if (PC->IsInputKeyDown(EKeys::Left))  { MoveDir -= ScreenRight; }
-
-	// Subtle edge panning when cursor is near viewport border
-	int32 ViewW = 0;
-	int32 ViewH = 0;
-	float MouseX = 0.0f;
-	float MouseY = 0.0f;
-	PC->GetViewportSize(ViewW, ViewH);
-	if (ViewW > 100 && ViewH > 100 && PC->GetMousePosition(MouseX, MouseY))
-	{
-		constexpr float EdgePx = 14.0f;
-		if (MouseX <= EdgePx)           { MoveDir -= ScreenRight; }
-		else if (MouseX >= ViewW - EdgePx) { MoveDir += ScreenRight; }
-		if (MouseY <= EdgePx)           { MoveDir += ScreenUp; }
-		else if (MouseY >= ViewH - EdgePx) { MoveDir -= ScreenUp; }
-	}
-
-	if (!MoveDir.IsNearlyZero())
-	{
-		MoveDir.Normalize();
-		constexpr float PanSpeedCmPerSec = 2600.0f;
-		SetFocusPointCm(FocusPointCm + MoveDir * PanSpeedCmPerSec * DeltaSeconds);
+		if (HeldCastSlot != INDEX_NONE) { bHeldCastCancelled = true; HeldCastSlot = INDEX_NONE; }
+		else if (ArmedAbilitySlot != INDEX_NONE || bAttackMoveArmed) { ArmedAbilitySlot = INDEX_NONE; bAttackMoveArmed = false; }
+		else if (FVector MinimapTarget; Hud && Hud->TryMinimapScreenToWorldCm(MousePos, MinimapTarget)) { IssueMoveOrder(MinimapTarget); }
+		else if (FVector GroundTarget; !(Hud && Hud->IsPointOverInteractiveHud(MousePos)) && TryGetCursorGroundCm(GroundTarget)) { IssueMoveOrder(GroundTarget); }
 	}
 }
 
-void AMobaArenaPawn::ArmOrCastAbility(int32 SlotIndex)
+void AMobaArenaPawn::UpdateCameraZoomAndFollow(float DeltaSeconds, const AMobaArenaGameMode* GM)
 {
-	if (SlotIndex < 0 || SlotIndex >= 4)
+	if (DeltaSeconds > 0.0f)
 	{
-		return;
-	}
-	if (ArmedAbilitySlot == SlotIndex)
-	{
-		CastAbilityAtCursor(SlotIndex);
+		ArmLengthCm = FMath::FInterpTo(ArmLengthCm, TargetArmLengthCm, DeltaSeconds, 12.0f);
 	}
 	else
 	{
-		ArmedAbilitySlot = SlotIndex;
+		ArmLengthCm = TargetArmLengthCm;
 	}
+	const float ZoomAlpha = FMath::Clamp((ArmLengthCm - MinArmLengthCm) / (MaxArmLengthCm - MinArmLengthCm), 0.0f, 1.0f);
+	CurrentCameraRot = FRotator(FMath::Lerp(-47.0f, -60.0f, ZoomAlpha), 90.0f, 0.0f);
+	if (!GM || GM->IsMenuOpen()) { return; }
+
+	FVector HeroPos;
+	if ((bSpaceHeld || (bCameraLocked && !bDraggingMinimapLmb)) && GM->GetLocalHeroPositionCm(HeroPos))
+	{
+		SetFocusPointCm(FMath::VInterpTo(FocusPointCm, FVector(HeroPos.X, HeroPos.Y, 0.0f), DeltaSeconds, bSpaceHeld ? 16.0f : 14.0f));
+	}
+}
+
+void AMobaArenaPawn::HandleCameraPan(float DeltaSeconds, const AMobaArenaGameMode* GM)
+{
+	if (bSpaceHeld || bCameraLocked || bShopOpen || bDraggingMiddleMouse || bDraggingMinimapLmb) { return; }
+	APlayerController* PC = Cast<APlayerController>(GetController());
+	if (!PC) { return; }
+
+	// Yaw = +90 deg: Screen UP = +UE.Y (+SimX), Screen RIGHT = -UE.X (+SimZ)
+	float PanR = (PC->IsInputKeyDown(EKeys::Right) ? 1.f : 0.f) - (PC->IsInputKeyDown(EKeys::Left) ? 1.f : 0.f);
+	float PanU = (PC->IsInputKeyDown(EKeys::Up) ? 1.f : 0.f) - (PC->IsInputKeyDown(EKeys::Down) ? 1.f : 0.f);
+	int32 W = 0, H = 0; float MX = 0.f, MY = 0.f;
+	PC->GetViewportSize(W, H);
+	const AMobaArenaHud* Hud = Cast<AMobaArenaHud>(PC->GetHUD());
+	if (W > 100 && H > 100 && PC->GetMousePosition(MX, MY) && (!Hud || !Hud->IsPointOverInteractiveHud(FVector2D(MX, MY))))
+	{
+		const float M = FMath::Max(24.f, static_cast<float>(W) * 0.022f);
+		if (MX < M)          { PanR -= FMath::Clamp(1.f - MX / M, 0.f, 1.f); }
+		else if (MX > W - M) { PanR += FMath::Clamp(1.f - (W - MX) / M, 0.f, 1.f); }
+		if (MY < M)          { PanU += FMath::Clamp(1.f - MY / M, 0.f, 1.f); }
+		else if (MY > H - M) { PanU -= FMath::Clamp(1.f - (H - MY) / M, 0.f, 1.f); }
+	}
+	FVector Dir(-PanR, PanU, 0.f);
+	if (const float Mag = Dir.Size2D(); Mag > KINDA_SMALL_NUMBER)
+	{
+		if (Mag > 1.f) { Dir /= Mag; }
+		SetFocusPointCm(FocusPointCm + Dir * (3300.f * (ArmLengthCm / 2600.f)) * DeltaSeconds);
+	}
+}
+
+bool AMobaArenaPawn::CanUseAbility(const AMobaArenaGameMode* GM, int32 SlotIndex) const
+{
+	if (!GM || SlotIndex < 0 || SlotIndex >= 4) { return false; }
+	FPopgunMobaHud Hud;
+	if (GM->GetMobaHudData(Hud))
+	{
+		const float Cds[4] = { Hud.CooldownQ, Hud.CooldownW, Hud.CooldownE, Hud.CooldownR };
+		if (Hud.WinnerTeam != 0 || Hud.RespawnTimerSecs > 0.01f
+			|| (Hud.StatusFlags & MobaStatusDead) != 0 || Cds[SlotIndex] > 0.01f) { return false; }
+	}
+	if (UPopgunClientComponent* C = GM->GetPopgunClient())
+	{
+		FPopgunEntity E;
+		if (C->TryGetLocalEntity(E) && (!E.bAlive || E.Shield + 0.5f < AbilitySpecs[SlotIndex].ManaCost)) { return false; }
+	}
+	return true;
 }
 
 void AMobaArenaPawn::CastAbilityAtCursor(int32 SlotIndex)
 {
-	if (SlotIndex < 0 || SlotIndex >= 4)
+	FVector TargetCm, HeroPos = FocusPointCm;
+	AMobaArenaGameMode* GM = GetMobaGameMode(this);
+	if (SlotIndex < 0 || SlotIndex >= 4 || !GM || !TryGetCursorGroundCm(TargetCm) || !GM->GetLocalHeroPositionCm(HeroPos))
 	{
-		return;
+		ArmedAbilitySlot = INDEX_NONE; return;
 	}
-
-	FVector TargetWorldCm;
-	if (!TryGetCursorGroundCm(TargetWorldCm))
+	const FAbilityClientSpec& Spec = AbilitySpecs[SlotIndex];
+	const FVector ClampedCm = AMobaTargetingActor::ClampTargetToRange(HeroPos, TargetCm, Spec.RangeCm);
+	if (UPopgunClientComponent* C = GM->GetPopgunClient())
 	{
-		return;
-	}
-
-	if (AMobaArenaGameMode* GM = GetWorld() ? Cast<AMobaArenaGameMode>(GetWorld()->GetAuthGameMode()) : nullptr)
-	{
-		FVector HeroPos = FocusPointCm;
-		if (!GM->GetLocalHeroPositionCm(HeroPos))
-		{
-			ArmedAbilitySlot = INDEX_NONE;
-			return;
-		}
-
-		const FAbilityClientSpec& Spec = AbilitySpecs[SlotIndex];
-		const FVector ClampedTargetCm = AMobaTargetingActor::ClampTargetToRange(
-			HeroPos,
-			TargetWorldCm,
-			Spec.RangeCm
-		);
-
-		if (UPopgunClientComponent* Client = GM->GetPopgunClient())
-		{
-			Client->SendMobaCastAbility(SlotIndex, ClampedTargetCm);
-
-			FPopgunMobaHud Hud;
-			const bool bHasHud = GM->GetMobaHudData(Hud);
-			const float Cooldowns[4] = { Hud.CooldownQ, Hud.CooldownW, Hud.CooldownE, Hud.CooldownR };
-
-			FPopgunEntity LocalEnt;
-			const bool bHasLocalEnt = Client->TryGetLocalEntity(LocalEnt);
-
-			constexpr int32 MobaStatusStunned = 1 << 0;
-			constexpr int32 MobaStatusCasting = 1 << 2;
-			constexpr int32 MobaStatusDead = 1 << 4;
-
-			const bool bHudAllowsCast = !bHasHud
-				|| (Hud.WinnerTeam == 0
-					&& (Hud.StatusFlags & (MobaStatusDead | MobaStatusStunned | MobaStatusCasting)) == 0
-					&& Cooldowns[SlotIndex] <= 0.05f);
-			const bool bEntAllowsCast = !bHasLocalEnt
-				|| (LocalEnt.bAlive
-					&& (LocalEnt.Weapon & (MobaStatusDead | MobaStatusStunned | MobaStatusCasting)) == 0
-					&& LocalEnt.Shield + 0.5f >= Spec.ManaCost);
-
-			if (bHudAllowsCast && bEntAllowsCast)
-			{
-				GM->SpawnAbilityCastVfx(SlotIndex, ClampedTargetCm);
-			}
-		}
+		C->SendMobaCastAbility(SlotIndex, ClampedCm);
+		FPopgunMobaHud Hud; FPopgunEntity Ent;
+		const int32 Block = MobaStatusDead | MobaStatusStunned | MobaStatusCasting;
+		const bool bHudOk = !GM->GetMobaHudData(Hud) || ((Hud.StatusFlags & Block) == 0 && CanUseAbility(GM, SlotIndex));
+		const bool bEntOk = !C->TryGetLocalEntity(Ent) || (Ent.bAlive && (Ent.Weapon & Block) == 0 && Ent.Shield + 0.5f >= Spec.ManaCost);
+		if (bHudOk && bEntOk) { GM->SpawnAbilityCastVfx(SlotIndex, ClampedCm); }
 	}
 	ArmedAbilitySlot = INDEX_NONE;
 }
 
 void AMobaArenaPawn::IssueMoveOrder(const FVector& TargetWorldCm)
 {
-	if (AMobaArenaGameMode* GM = GetWorld() ? Cast<AMobaArenaGameMode>(GetWorld()->GetAuthGameMode()) : nullptr)
+	AMobaArenaGameMode* GM = GetMobaGameMode(this);
+	if (UPopgunClientComponent* C = GM ? GM->GetPopgunClient() : nullptr)
 	{
-		if (UPopgunClientComponent* Client = GM->GetPopgunClient())
+		C->SendMobaMoveTo(TargetWorldCm);
+		ActiveMoveGoalCm = FVector(TargetWorldCm.X, TargetWorldCm.Y, 0.0f);
+		bActiveMoveIsAttack = false; bHasActiveMoveGoal = true;
+		GM->SpawnMoveClickVfx(TargetWorldCm);
+	}
+}
+
+void AMobaArenaPawn::ExecuteAttackMoveAtCursor(const FVector& CursorWorldCm)
+{
+	AMobaArenaGameMode* GM = GetMobaGameMode(this);
+	UPopgunClientComponent* C = GM ? GM->GetPopgunClient() : nullptr;
+	FVector HeroPos = FocusPointCm;
+	if (!GM || !C || !GM->GetLocalHeroPositionCm(HeroPos)) { return; }
+
+	FPopgunMobaHud Hud; FPopgunEntity LocalEnt;
+	int32 LocalTeam = GM->GetMobaHudData(Hud) ? Hud.LocalTeam : 0;
+	if (LocalTeam == 0 && C->TryGetLocalEntity(LocalEnt)) { LocalTeam = LocalEnt.Team; }
+
+	bool bFound = false;
+	float BestD2 = AttackMoveSnapRadiusCm * AttackMoveSnapRadiusCm;
+	FVector EnemyPos = FVector::ZeroVector;
+	for (const FPopgunEntity& E : GM->GetLatestEntities())
+	{
+		if (!E.bAlive || E.Hp <= 0.f || E.Team <= 0 || E.Team == LocalTeam || !GM->IsEntityVisibleInFog(E.Id)) { continue; }
+		if (const float D2 = FVector::DistSquared2D(E.PositionCm, CursorWorldCm); D2 < BestD2)
 		{
-			Client->SendMobaMoveTo(TargetWorldCm);
-			GM->SpawnMoveClickVfx(TargetWorldCm);
+			BestD2 = D2; EnemyPos = E.PositionCm; bFound = true;
 		}
 	}
+
+	FVector MovePos(CursorWorldCm.X, CursorWorldCm.Y, 0.f);
+	if (bFound)
+	{
+		if (FVector::Dist2D(HeroPos, EnemyPos) <= AutoAttackStandRangeCm) { MovePos = FVector(HeroPos.X, HeroPos.Y, 0.f); }
+		else
+		{
+			const FVector Dir = (EnemyPos - HeroPos).GetSafeNormal2D();
+			MovePos = FVector(EnemyPos.X - Dir.X * AutoAttackStopDistCm, EnemyPos.Y - Dir.Y * AutoAttackStopDistCm, 0.f);
+		}
+	}
+	C->SendMobaMoveTo(MovePos);
+	ActiveMoveGoalCm = MovePos;
+	bActiveMoveIsAttack = bHasActiveMoveGoal = true;
+	GM->SpawnAttackMoveVfx(CursorWorldCm);
 }
 
 void AMobaArenaPawn::UpdateTargetingReticle()
 {
-	if (!TargetingReticle)
+	if (!TargetingReticle) { return; }
+	const FVector Z = FVector::ZeroVector;
+	AMobaArenaGameMode* GM = GetMobaGameMode(this);
+	if (!GM || GM->IsMenuOpen())
 	{
+		TargetingReticle->UpdateReticle(false, Z, Z, 100.f, 100.f, FLinearColor::White);
+		TargetingReticle->UpdateMoveIndicator(false, Z, Z, false);
+		TargetingReticle->UpdateHeroSpotlight(false, Z);
 		return;
 	}
-
-	AMobaArenaGameMode* GM = GetWorld() ? Cast<AMobaArenaGameMode>(GetWorld()->GetAuthGameMode()) : nullptr;
-	if (!GM || GM->IsMenuOpen() || ArmedAbilitySlot < 0 || ArmedAbilitySlot >= 4)
-	{
-		TargetingReticle->UpdateReticle(false, FVector::ZeroVector, FVector::ZeroVector, 100.0f, 100.0f, FLinearColor::White);
-		return;
-	}
-
 	FVector HeroPos = FocusPointCm;
-	GM->GetLocalHeroPositionCm(HeroPos);
-	FVector CursorPos = HeroPos;
-	TryGetCursorGroundCm(CursorPos);
+	const bool bHasHero = GM->GetLocalHeroPositionCm(HeroPos);
+	FPopgunMobaHud Hud;
+	const bool bDead = GM->GetMobaHudData(Hud) && (Hud.RespawnTimerSecs > 0.01f || (Hud.StatusFlags & MobaStatusDead) != 0);
+	if (!bHasHero || bDead || (bHasActiveMoveGoal && FVector::Dist2D(HeroPos, ActiveMoveGoalCm) < 95.f)) { bHasActiveMoveGoal = false; }
 
-	const FAbilityClientSpec& Spec = AbilitySpecs[ArmedAbilitySlot];
-	TargetingReticle->UpdateReticle(true, HeroPos, CursorPos, Spec.RangeCm, Spec.AoeRadiusCm, Spec.Color);
+	TargetingReticle->UpdateMoveIndicator(bHasActiveMoveGoal && bHasHero, HeroPos, ActiveMoveGoalCm, bActiveMoveIsAttack);
+	TargetingReticle->UpdateHeroSpotlight(bSpaceHeld && bHasHero && !bDead, HeroPos);
+
+	const int32 Slot = GetArmedAbilitySlot();
+	if ((bAttackMoveArmed || (Slot >= 0 && Slot < 4)) && bHasHero && !bDead)
+	{
+		FVector Cur = HeroPos; TryGetCursorGroundCm(Cur);
+		if (bAttackMoveArmed) { TargetingReticle->UpdateReticle(true, HeroPos, Cur, AttackMoveRangeCm, 95.f, FLinearColor(1.f, 0.25f, 0.18f)); }
+		else { TargetingReticle->UpdateReticle(true, HeroPos, Cur, AbilitySpecs[Slot].RangeCm, AbilitySpecs[Slot].AoeRadiusCm, AbilitySpecs[Slot].Color); }
+	}
+	else { TargetingReticle->UpdateReticle(false, Z, Z, 100.f, 100.f, FLinearColor::White); }
 }

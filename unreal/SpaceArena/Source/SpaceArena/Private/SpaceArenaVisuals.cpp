@@ -5,7 +5,9 @@
 #include "GameFramework/Actor.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialInterface.h"
+#include "Engine/Engine.h"
 #include "Misc/PackageName.h"
+#include "UObject/UObjectGlobals.h"
 #include "UObject/ConstructorHelpers.h"
 
 USpaceArenaVisualAssets::USpaceArenaVisualAssets()
@@ -47,12 +49,21 @@ USpaceArenaVisualAssets::USpaceArenaVisualAssets()
 	}
 }
 
-void USpaceArenaVisualAssets::BeginDestroy()
+void USpaceArenaVisualSubsystem::Deinitialize()
 {
 	MeshCache.Empty();
 	MaterialCache.Empty();
 	MissingPackages.Empty();
-	Super::BeginDestroy();
+	Super::Deinitialize();
+}
+
+namespace
+{
+	// Null during early startup, CDO construction, commandlets and shutdown.
+	USpaceArenaVisualSubsystem* GetVisualSubsystem()
+	{
+		return GEngine && !IsEngineExitRequested() ? GEngine->GetEngineSubsystem<USpaceArenaVisualSubsystem>() : nullptr;
+	}
 }
 
 FVector USpaceArenaVisualAssets::ServerPosToUe(double Sx, double Sy, double Sz)
@@ -221,38 +232,37 @@ UStaticMesh* USpaceArenaVisualAssets::LoadStaticMeshLazy(
 		return nullptr;
 	}
 
-	USpaceArenaVisualAssets* Assets = GetMutableDefault<USpaceArenaVisualAssets>();
-	if (!Assets)
+	USpaceArenaVisualSubsystem* Cache = GetVisualSubsystem();
+	if (!Cache)
 	{
-		return Fallback;
+		UStaticMesh* Loaded = FPackageName::DoesPackageExist(PackagePath) ? LoadObject<UStaticMesh>(nullptr, *ObjectPath) : nullptr;
+		return Loaded ? Loaded : Fallback;
 	}
 
-	if (const TObjectPtr<UStaticMesh>* Found = Assets->MeshCache.Find(ObjectPath))
+	if (const TObjectPtr<UStaticMesh>* Found = Cache->MeshCache.Find(ObjectPath))
 	{
 		if (IsValid(Found->Get()))
 		{
 			return Found->Get();
 		}
+		Cache->MeshCache.Remove(ObjectPath);
 	}
 
-	if (Assets->MissingPackages.Contains(PackagePath))
+	if (Cache->MissingPackages.Contains(PackagePath))
 	{
 		return Fallback;
 	}
 
-	if (!FPackageName::DoesPackageExist(PackagePath))
+	if (FPackageName::DoesPackageExist(PackagePath))
 	{
-		Assets->MissingPackages.Add(PackagePath);
-		return Fallback;
+		if (UStaticMesh* Loaded = LoadObject<UStaticMesh>(nullptr, *ObjectPath))
+		{
+			Cache->MeshCache.Add(ObjectPath, Loaded);
+			return Loaded;
+		}
 	}
 
-	if (UStaticMesh* Loaded = LoadObject<UStaticMesh>(nullptr, *ObjectPath))
-	{
-		Assets->MeshCache.Add(ObjectPath, Loaded);
-		return Loaded;
-	}
-
-	Assets->MissingPackages.Add(PackagePath);
+	Cache->MissingPackages.Add(PackagePath);
 	return Fallback;
 }
 
@@ -266,31 +276,34 @@ UMaterialInterface* USpaceArenaVisualAssets::LoadMaterialLazy(
 		return nullptr;
 	}
 
-	USpaceArenaVisualAssets* Assets = GetMutableDefault<USpaceArenaVisualAssets>();
-	if (!Assets)
+	const USpaceArenaVisualAssets* Assets = GetDefault<USpaceArenaVisualAssets>();
+	USpaceArenaVisualSubsystem* Cache = GetVisualSubsystem();
+	if (!Cache)
 	{
-		return nullptr;
+		UMaterialInterface* Loaded = FPackageName::DoesPackageExist(PackagePath) ? LoadObject<UMaterialInterface>(nullptr, *ObjectPath) : nullptr;
+		return Loaded ? Loaded : Assets->BasicMaterial.Get();
 	}
 
-	if (const TObjectPtr<UMaterialInterface>* Found = Assets->MaterialCache.Find(ObjectPath))
+	if (const TObjectPtr<UMaterialInterface>* Found = Cache->MaterialCache.Find(ObjectPath))
 	{
 		if (IsValid(Found->Get()))
 		{
 			return Found->Get();
 		}
+		Cache->MaterialCache.Remove(ObjectPath);
 	}
 
-	if (!Assets->MissingPackages.Contains(PackagePath))
+	if (!Cache->MissingPackages.Contains(PackagePath))
 	{
 		if (FPackageName::DoesPackageExist(PackagePath))
 		{
 			if (UMaterialInterface* Loaded = LoadObject<UMaterialInterface>(nullptr, *ObjectPath))
 			{
-				Assets->MaterialCache.Add(ObjectPath, Loaded);
+				Cache->MaterialCache.Add(ObjectPath, Loaded);
 				return Loaded;
 			}
 		}
-		Assets->MissingPackages.Add(PackagePath);
+		Cache->MissingPackages.Add(PackagePath);
 	}
 
 	return Assets->BasicMaterial.Get();
@@ -761,3 +774,36 @@ UStaticMeshComponent* USpaceArenaVisualAssets::CreateColoredMeshComponent(
 	ApplyColorMaterial(MeshComponent, Color);
 	return MeshComponent;
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FSpaceArenaVisualCacheSurvivesGcTest,
+	"SpaceArena.Visuals.CacheSurvivesGc",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FSpaceArenaVisualCacheSurvivesGcTest::RunTest(const FString& Parameters)
+{
+	USpaceArenaVisualSubsystem* Cache = GEngine ? GEngine->GetEngineSubsystem<USpaceArenaVisualSubsystem>() : nullptr;
+	if (!TestNotNull(TEXT("Visual subsystem exists"), Cache))
+	{
+		return false;
+	}
+
+	UMaterialInstanceDynamic* First = USpaceArenaVisualAssets::CreateHollowRingMaterial(GetTransientPackage(), FLinearColor::White);
+	TestNotNull(TEXT("Hollow ring MID created"), First);
+	const TObjectPtr<UMaterialInterface>* Cached = Cache->MaterialCache.Find(TEXT("/Game/Materials/M_HollowRing.M_HollowRing"));
+	if (!TestNotNull(TEXT("Hollow ring parent cached in subsystem"), Cached))
+	{
+		return false;
+	}
+
+	CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+
+	Cached = Cache->MaterialCache.Find(TEXT("/Game/Materials/M_HollowRing.M_HollowRing"));
+	TestTrue(TEXT("Cached material survives GC"), Cached && IsValid(Cached->Get()));
+	TestNotNull(TEXT("Hollow ring MID created after GC"), USpaceArenaVisualAssets::CreateHollowRingMaterial(GetTransientPackage(), FLinearColor::White));
+	return true;
+}
+#endif

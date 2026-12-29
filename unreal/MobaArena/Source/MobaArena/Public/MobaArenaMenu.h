@@ -13,9 +13,9 @@ class SMobaArenaMenu : public SCompoundWidget
 {
 public:
 	SLATE_BEGIN_ARGS(SMobaArenaMenu)
-		: _InitialServerAddress(TEXT("127.0.0.1:7777"))
+		: _InitialServerAddress(TEXT(""))
 		, _InitialPlayerName(TEXT("Archmage"))
-		, _InitialBotCount(5)
+		, _InitialBotCount(9)
 		, _bIsConnected(false)
 	{}
 		SLATE_ARGUMENT(FString, InitialServerAddress)
@@ -37,6 +37,9 @@ private:
 	FReply HandleResumeClicked();
 	FReply HandleDisconnectClicked();
 	FReply HandleQuitClicked();
+	FReply HandleBotPresetClicked(int32 BotCount);
+	void HandleBotsTextChanged(const FText& NewText);
+	TSharedRef<SWidget> BuildBotPresetButton(const FString& Label, int32 BotCount);
 
 	TSharedPtr<SEditableTextBox> ServerInput;
 	TSharedPtr<SEditableTextBox> NameInput;
@@ -48,5 +51,6 @@ private:
 	FMobaSimpleDelegate OnDisconnectDelegate;
 	FMobaSimpleDelegate OnQuitDelegate;
 
+	int32 SelectedBotCount = 9;
 	bool bIsConnected = false;
 };

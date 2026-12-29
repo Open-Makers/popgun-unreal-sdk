@@ -28,7 +28,12 @@ public:
 
 	// Authoritative server obstacles kept in memory (never rendered as debug spheres)
 	const TArray<FPopgunObstacle>& GetServerObstacles() const { return ServerObstacles; }
+
+	// Pooled, deterministic carrier hull/shield impact effect (no-op outside the carriers layout)
+	void SpawnCarrierSurfaceImpact(const FVector& PosCm, const FVector& NormalUe, bool bShieldHit, float Scale = 1.0f, uint32 Seed = 0);
 	bool RaycastObstacle(const FVector& StartCm, const FVector& EndCm, FVector& OutHitCm) const;
+	// Exact carrier hull ray (carriers layout + FFI export only); OutHullTeam is 1 Aurora / 2 Bastion
+	bool RaycastCarrierHull(const FVector& StartCm, const FVector& EndCm, FVector& OutHitCm, FVector& OutNormalUe, int32& OutHullTeam) const;
 
 	// Interactive arena triggers matching godot/addons/popgun/demo/space_arena.gd
 	bool CheckGateBoost(const FVector& ShipUePos, FVector& OutImpulseUe);

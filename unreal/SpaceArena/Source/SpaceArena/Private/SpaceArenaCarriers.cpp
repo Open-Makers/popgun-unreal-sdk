@@ -162,6 +162,28 @@ namespace SpaceArenaCarriers
 		return Legacy;
 	}
 
+	uint32 HashMix(uint32 X)
+	{
+		X ^= X >> 16;
+		X *= 0x85ebca6bu;
+		X ^= X >> 13;
+		X *= 0xc2b2ae35u;
+		X ^= X >> 16;
+		return X;
+	}
+
+	uint32 HashCombine(uint32 Seed, uint32 Value)
+	{
+		return HashMix(Seed ^ (Value + 0x9e3779b9u + (Seed << 6) + (Seed >> 2)));
+	}
+
+	// Deterministic stream in [0, 1): advances Seed, never touches global RNG state
+	float NextRand(uint32& Seed)
+	{
+		Seed = HashMix(Seed + 0x9e3779b9u);
+		return static_cast<float>(Seed >> 8) / 16777216.0f;
+	}
+
 	// Locates the exact surface of the hull flank that faces the enemy carrier
 	FVector FlankTargetLocalCm(bool bTargetIsBastion, int32 Index)
 	{
@@ -170,13 +192,11 @@ namespace SpaceArenaCarriers
 		static const double BastionX[6] = { -1000, -650, -300, 100, 500, 800 };
 		static const double BastionZ[6] = { 10, -12, 20, 0, -18, 8 };
 		const int32 Slot = ((Index % 6) + 6) % 6;
-		if (bTargetIsBastion)
-		{
-			const FHullStation S = BastionHull().Sample(BastionX[Slot]);
-			return FVector(S.X, -S.HalfWidth, S.CenterZ + BastionZ[Slot]) * 100.0;
-		}
-		const FHullStation S = AuroraHull().Sample(AuroraX[Slot]);
-		return FVector(S.X, S.HalfWidth, AuroraZ[Slot]) * 100.0;
+		const FHullStation S = bTargetIsBastion ? BastionHull().Sample(BastionX[Slot]) : AuroraHull().Sample(AuroraX[Slot]);
+		const double RawZ = S.CenterZ + (bTargetIsBastion ? BastionZ[Slot] : AuroraZ[Slot]);
+		// Keep every impact on the real hull plating, never in empty space above or below it
+		const double Z = FMath::Clamp(RawZ, S.CenterZ - S.BottomHeight * 0.75, S.CenterZ + S.TopHeight * 0.75);
+		return FVector(S.X, bTargetIsBastion ? -S.HalfWidth : S.HalfWidth, Z) * 100.0;
 	}
 
 	struct FCarrierBattery
@@ -193,8 +213,7 @@ namespace SpaceArenaCarriers
 		float TracerLengthCm = 3000.0f;
 		float TracerWidthCm = 250.0f;
 		float MuzzleFlashCm = 1400.0f;
-		float ShieldFlashCm = 9000.0f;
-		float HullFlashCm = 4000.0f;
+		float ImpactScale = 1.0f;
 		FLinearColor Color = FLinearColor::White;
 	};
 
@@ -263,8 +282,7 @@ namespace SpaceArenaCarriers
 		Heavy.TracerLengthCm = 4500.0f;
 		Heavy.TracerWidthCm = 420.0f;
 		Heavy.MuzzleFlashCm = 2200.0f;
-		Heavy.ShieldFlashCm = 11000.0f;
-		Heavy.HullFlashCm = 5200.0f;
+		Heavy.ImpactScale = 1.4f;
 		Heavy.Color = BastionColor;
 		for (const double X : { -390.0, -335.0, -280.0 })
 		{
@@ -282,6 +300,8 @@ namespace SpaceArenaCarriers
 		bool bShieldHit = false;
 		FVector MuzzleWorldCm = FVector::ZeroVector;
 		FVector TargetWorldCm = FVector::ZeroVector;
+		FVector TargetNormalWorld = FVector::UpVector;
+		uint32 ImpactSeed = 0;
 		double FireSec = 0.0;
 		float FlightSec = 0.0f;
 	};
@@ -334,6 +354,8 @@ namespace SpaceArenaCarriers
 							TargetLocal.Y += (TargetLocal.Y >= 0.0 ? 1.0 : -1.0) * 2800.0;
 						}
 						Shot.TargetWorldCm = EnemyXf.TransformPosition(TargetLocal);
+						Shot.TargetNormalWorld = EnemyXf.TransformVectorNoScale(FVector(0.0, Battery.bBastion ? 1.0 : -1.0, 0.0)).GetSafeNormal();
+						Shot.ImpactSeed = HashCombine(HashCombine(HashCombine(HashCombine(static_cast<uint32>(Salvo), BatteryIndex), Group), Barrel), Round);
 						Shot.FlightSec = static_cast<float>(FVector::Dist(Shot.MuzzleWorldCm, Shot.TargetWorldCm) / Battery.SpeedCmPerSec);
 						Out.Add(Shot);
 					}
@@ -376,11 +398,14 @@ namespace SpaceArenaCarriers
 	}
 
 	constexpr int32 TracerPoolSize = 40;
-	constexpr int32 FlashPoolSize = 28;
+	constexpr int32 FlashPoolSize = 40;
+	constexpr int32 RingPoolSize = 24;
+	constexpr int32 SparkPoolSize = 64;
+	constexpr int32 LightPoolSize = 8;
+	constexpr int32 ScorchPoolSize = 16;
+	constexpr int32 PendingBurstPoolSize = 24;
 	constexpr double BackfillSec = 6.0;
 	constexpr double MuzzleFlashSec = 0.18;
-	constexpr double ShieldFlashSec = 0.55;
-	constexpr double HullFlashSec = 0.40;
 	constexpr double MuzzleFlashMaxAgeSec = 0.12;
 
 	struct FTracerFx
@@ -407,6 +432,43 @@ namespace SpaceArenaCarriers
 		float PeakDiameterCm = 1000.0f;
 		FLinearColor Color = FLinearColor::White;
 	};
+
+	// Shared by rings (Axis = surface normal), sparks (Axis = travel direction) and scorches (Axis = surface normal)
+	struct FImpactFx
+	{
+		TWeakObjectPtr<UStaticMeshComponent> Component;
+		TWeakObjectPtr<UMaterialInstanceDynamic> Material;
+		bool bActive = false;
+		double StartSec = 0.0;
+		float DurationSec = 0.5f;
+		FVector Location = FVector::ZeroVector;
+		FVector Axis = FVector::UpVector;
+		float SizeCm = 1000.0f;
+		float SpeedCmPerSec = 0.0f;
+		FLinearColor Color = FLinearColor::White;
+	};
+
+	struct FLightFx
+	{
+		TWeakObjectPtr<UPointLightComponent> Component;
+		bool bActive = false;
+		double StartSec = 0.0;
+		float DurationSec = 0.18f;
+		FVector Location = FVector::ZeroVector;
+		float RadiusCm = 6000.0f;
+		FLinearColor Color = FLinearColor::White;
+	};
+
+	// Secondary micro-explosion waiting for its start time; StartSec is the fire time
+	struct FPendingBurst
+	{
+		bool bActive = false;
+		double StartSec = 0.0;
+		FVector Location = FVector::ZeroVector;
+		FVector Normal = FVector::UpVector;
+		float Scale = 1.0f;
+		uint32 Seed = 0;
+	};
 }
 
 struct FCarrierBattleState
@@ -417,8 +479,14 @@ struct FCarrierBattleState
 	TArray<SpaceArenaCarriers::FCarrierBattery> Batteries = SpaceArenaCarriers::BuildBatteries();
 	TArray<SpaceArenaCarriers::FTracerFx> Tracers;
 	TArray<SpaceArenaCarriers::FFlashFx> Flashes;
+	TArray<SpaceArenaCarriers::FImpactFx> Rings;
+	TArray<SpaceArenaCarriers::FImpactFx> Sparks;
+	TArray<SpaceArenaCarriers::FImpactFx> Scorches;
+	TArray<SpaceArenaCarriers::FLightFx> Lights;
+	TArray<SpaceArenaCarriers::FPendingBurst> PendingBursts;
 	TArray<SpaceArenaCarriers::FCarrierShot> ShotScratch;
 	SpaceArenaCarriers::FCarrierClock Clock;
+	double LocalEffectSec = 0.0; // effect clock while no server clock is synced (offline, tests)
 	double LastProcessedSec = 0.0;
 	bool bHaveProcessed = false;
 };
@@ -502,41 +570,156 @@ namespace SpaceArenaCarriers
 		return Comp;
 	}
 
-	void DeactivateAllEffects(FCarrierBattleState& State)
+	template <typename FxT>
+	void HideAll(TArray<FxT>& Pool)
 	{
-		for (FTracerFx& Tracer : State.Tracers)
+		for (FxT& Fx : Pool)
 		{
-			Tracer.bActive = false;
-			if (UStaticMeshComponent* Comp = Tracer.Component.Get())
-			{
-				Comp->SetVisibility(false);
-			}
-		}
-		for (FFlashFx& Flash : State.Flashes)
-		{
-			Flash.bActive = false;
-			if (UStaticMeshComponent* Comp = Flash.Component.Get())
+			Fx.bActive = false;
+			if (auto* Comp = Fx.Component.Get())
 			{
 				Comp->SetVisibility(false);
 			}
 		}
 	}
 
-	void StartFlash(FCarrierBattleState& State, const FVector& LocationCm, double StartSec, double DurationSec, float DiameterCm, const FLinearColor& Color)
+	void DeactivateAllEffects(FCarrierBattleState& State)
 	{
-		for (FFlashFx& Flash : State.Flashes)
+		HideAll(State.Tracers);
+		HideAll(State.Flashes);
+		HideAll(State.Rings);
+		HideAll(State.Sparks);
+		HideAll(State.Scorches);
+		HideAll(State.Lights);
+		for (FPendingBurst& Burst : State.PendingBursts)
 		{
-			if (!Flash.bActive)
+			Burst.bActive = false;
+		}
+	}
+
+	// Oldest-first ring buffer: a free slot, else the slot with the smallest StartSec is recycled
+	template <typename FxT>
+	FxT* AcquireSlot(TArray<FxT>& Pool)
+	{
+		FxT* Oldest = nullptr;
+		for (FxT& Fx : Pool)
+		{
+			if (!Fx.bActive)
 			{
-				Flash.bActive = true;
-				Flash.LocationCm = LocationCm;
-				Flash.StartSec = StartSec;
-				Flash.DurationSec = static_cast<float>(DurationSec);
-				Flash.PeakDiameterCm = DiameterCm;
-				Flash.Color = Color;
-				return;
+				return &Fx;
+			}
+			if (!Oldest || Fx.StartSec < Oldest->StartSec)
+			{
+				Oldest = &Fx;
 			}
 		}
+		return Oldest;
+	}
+
+	void StartFlash(FCarrierBattleState& State, const FVector& LocationCm, double StartSec, double DurationSec, float DiameterCm, const FLinearColor& Color)
+	{
+		if (FFlashFx* Flash = AcquireSlot(State.Flashes))
+		{
+			Flash->bActive = true;
+			Flash->LocationCm = LocationCm;
+			Flash->StartSec = StartSec;
+			Flash->DurationSec = static_cast<float>(DurationSec);
+			Flash->PeakDiameterCm = DiameterCm;
+			Flash->Color = Color;
+		}
+	}
+
+	void StartImpactFx(TArray<FImpactFx>& Pool, const FVector& Location, const FVector& Axis, double StartSec, float DurationSec,
+		float SizeCm, float SpeedCmPerSec, const FLinearColor& Color)
+	{
+		if (FImpactFx* Fx = AcquireSlot(Pool))
+		{
+			Fx->bActive = true;
+			Fx->StartSec = StartSec;
+			Fx->DurationSec = DurationSec;
+			Fx->Location = Location;
+			Fx->Axis = Axis;
+			Fx->SizeCm = SizeCm;
+			Fx->SpeedCmPerSec = SpeedCmPerSec;
+			Fx->Color = Color;
+		}
+	}
+
+	// Unit tangent in the plane perpendicular to Normal, picked by Angle01 around the circle
+	FVector TangentAround(const FVector& Normal, float Angle01)
+	{
+		const FVector Ref = FMath::Abs(Normal.Z) < 0.9 ? FVector::UpVector : FVector::ForwardVector;
+		const FVector U = FVector::CrossProduct(Normal, Ref).GetSafeNormal();
+		const FVector V = FVector::CrossProduct(Normal, U);
+		const float Angle = Angle01 * UE_TWO_PI;
+		return U * FMath::Cos(Angle) + V * FMath::Sin(Angle);
+	}
+
+	// Streaks leaving the surface; CosMin..CosMax is the allowed dot(dir, Normal) range
+	void SpawnSparkStreaks(FCarrierBattleState& State, const FVector& Pos, const FVector& Normal, double StartSec, int32 Count,
+		float CosMin, float CosMax, float Scale, const FLinearColor& Color, uint32& Seed)
+	{
+		for (int32 Idx = 0; Idx < Count; ++Idx)
+		{
+			const float CosTheta = FMath::Lerp(CosMin, CosMax, NextRand(Seed));
+			const FVector Tangent = TangentAround(Normal, NextRand(Seed));
+			const FVector Dir = (Normal * CosTheta + Tangent * FMath::Sqrt(1.0f - CosTheta * CosTheta)).GetSafeNormal();
+			const float Length = FMath::Lerp(1200.0f, 2400.0f, NextRand(Seed)) * Scale;
+			const float Speed = FMath::Lerp(6000.0f, 12000.0f, NextRand(Seed)) * Scale;
+			const float Life = FMath::Lerp(0.22f, 0.34f, NextRand(Seed));
+			StartImpactFx(State.Sparks, Pos, Dir, StartSec, Life, Length, Speed, Color);
+		}
+	}
+
+	// One pooled spawner for salvo arrivals and the public SpawnCarrierSurfaceImpact entry point
+	void SpawnSurfaceImpact(FCarrierBattleState& State, const FVector& PosCm, const FVector& Normal, bool bShieldHit, float Scale, uint32 Seed, double NowSec)
+	{
+		uint32 Rng = HashMix(Seed ^ 0x51ed270bu);
+		if (bShieldHit)
+		{
+			const FLinearColor Cyan(0.45f, 0.8f, 1.0f);
+			StartImpactFx(State.Rings, PosCm, Normal, NowSec, FMath::Lerp(0.40f, 0.55f, NextRand(Rng)), 7000.0f * Scale, 0.0f, Cyan);
+			StartFlash(State, PosCm, NowSec, 0.14, FMath::Lerp(1200.0f, 2200.0f, NextRand(Rng)) * Scale, FLinearColor(0.3f, 0.7f, 1.0f));
+			SpawnSparkStreaks(State, PosCm, Normal, NowSec, 3 + static_cast<int32>(NextRand(Rng) * 2.0f), 0.05f, 0.5f, Scale, Cyan, Rng);
+			return;
+		}
+
+		const FLinearColor Amber(1.0f, 0.62f, 0.22f);
+		StartFlash(State, PosCm, NowSec, 0.11, FMath::Lerp(1400.0f, 2200.0f, NextRand(Rng)) * Scale, FLinearColor(1.0f, 0.92f, 0.7f));
+		SpawnSparkStreaks(State, PosCm, Normal, NowSec, 4 + static_cast<int32>(NextRand(Rng) * 3.0f), 0.4f, 1.0f, Scale, Amber, Rng);
+		const int32 BurstCount = 2 + static_cast<int32>(NextRand(Rng) * 2.0f);
+		for (int32 Idx = 0; Idx < BurstCount; ++Idx)
+		{
+			const FVector Offset = TangentAround(Normal, NextRand(Rng)) * FMath::Lerp(200.0f, 800.0f, NextRand(Rng)) * Scale;
+			if (FPendingBurst* Burst = AcquireSlot(State.PendingBursts))
+			{
+				Burst->bActive = true;
+				Burst->StartSec = NowSec + FMath::Lerp(0.05, 0.18, NextRand(Rng));
+				Burst->Location = PosCm + Offset;
+				Burst->Normal = Normal;
+				Burst->Scale = Scale;
+				Burst->Seed = HashMix(Rng + Idx);
+			}
+		}
+		StartImpactFx(State.Rings, PosCm, Normal, NowSec, 0.45f, FMath::Lerp(4000.0f, 5500.0f, NextRand(Rng)) * Scale, 0.0f, FLinearColor(1.0f, 0.5f, 0.12f));
+		if (FLightFx* Light = AcquireSlot(State.Lights))
+		{
+			Light->bActive = true;
+			Light->StartSec = NowSec;
+			Light->DurationSec = 0.18f;
+			Light->Location = PosCm + Normal * 600.0f;
+			Light->RadiusCm = FMath::Lerp(6000.0f, 9000.0f, NextRand(Rng)) * Scale;
+			Light->Color = FLinearColor(1.0f, 0.55f, 0.2f);
+		}
+		StartImpactFx(State.Scorches, PosCm + Normal * 25.0f, Normal, NowSec, FMath::Lerp(3.0f, 5.0f, NextRand(Rng)),
+			FMath::Lerp(600.0f, 900.0f, NextRand(Rng)) * Scale, 0.0f, FLinearColor::White);
+	}
+
+	void FireBurst(FCarrierBattleState& State, const FPendingBurst& Burst)
+	{
+		uint32 Rng = Burst.Seed;
+		StartFlash(State, Burst.Location, Burst.StartSec, 0.1, FMath::Lerp(600.0f, 1000.0f, NextRand(Rng)) * Burst.Scale, FLinearColor(1.0f, 0.8f, 0.45f));
+		SpawnSparkStreaks(State, Burst.Location, Burst.Normal, Burst.StartSec, 2, 0.4f, 1.0f, Burst.Scale * 0.6f, FLinearColor(1.0f, 0.62f, 0.22f), Rng);
 	}
 
 	void StartTracer(FCarrierBattleState& State, const FCarrierShot& Shot, const FCarrierBattery& Battery, double NowSec)
@@ -582,12 +765,8 @@ namespace SpaceArenaCarriers
 				if (Comp)
 				{
 					Comp->SetVisibility(false);
-					const FCarrierBattery& Battery = State.Batteries[Tracer.Shot.Battery];
-					const bool bShield = Tracer.Shot.bShieldHit;
-					StartFlash(State, Tracer.Shot.TargetWorldCm, Tracer.Shot.FireSec + Tracer.Shot.FlightSec,
-						bShield ? ShieldFlashSec : HullFlashSec,
-						bShield ? Battery.ShieldFlashCm : Battery.HullFlashCm,
-						bShield ? FLinearColor(0.55f, 0.82f, 1.0f) : FLinearColor(1.0f, 0.62f, 0.22f));
+					SpawnSurfaceImpact(State, Tracer.Shot.TargetWorldCm, Tracer.Shot.TargetNormalWorld, Tracer.Shot.bShieldHit,
+						State.Batteries[Tracer.Shot.Battery].ImpactScale, Tracer.Shot.ImpactSeed, Tracer.Shot.FireSec + Tracer.Shot.FlightSec);
 				}
 				continue;
 			}
@@ -635,6 +814,153 @@ namespace SpaceArenaCarriers
 				Mat->SetScalarParameterValue(TEXT("Intensity"), 2.2f * Fade);
 			}
 		}
+	}
+
+	// Returns progress in [0, 1) or -1 after retiring the effect
+	template <typename FxT>
+	float ProgressOrRetire(FxT& Fx, double NowSec)
+	{
+		const float T = static_cast<float>((NowSec - Fx.StartSec) / Fx.DurationSec);
+		if (T >= 1.0f || !Fx.Component.Get())
+		{
+			Fx.bActive = false;
+			if (auto* Comp = Fx.Component.Get())
+			{
+				Comp->SetVisibility(false);
+			}
+			return -1.0f;
+		}
+		return FMath::Max(T, 0.0f);
+	}
+
+	void UpdateImpactFx(FCarrierBattleState& State, double NowSec)
+	{
+		for (FPendingBurst& Burst : State.PendingBursts)
+		{
+			if (Burst.bActive && NowSec >= Burst.StartSec)
+			{
+				Burst.bActive = false;
+				FireBurst(State, Burst);
+			}
+		}
+		UpdateFlashes(State, NowSec);
+
+		for (FImpactFx& Ring : State.Rings)
+		{
+			const float T = Ring.bActive ? ProgressOrRetire(Ring, NowSec) : -1.0f;
+			if (T < 0.0f)
+			{
+				continue;
+			}
+			const float Fade = FMath::Square(1.0f - T);
+			UStaticMeshComponent* Comp = Ring.Component.Get();
+			Comp->SetWorldLocationAndRotation(Ring.Location, FRotationMatrix::MakeFromZ(Ring.Axis).ToQuat());
+			Comp->SetWorldScale3D(FVector(Ring.SizeCm * (0.15f + 0.85f * FMath::Sqrt(T)) / 100.0f));
+			Comp->SetVisibility(true);
+			if (UMaterialInstanceDynamic* Mat = Ring.Material.Get())
+			{
+				Mat->SetVectorParameterValue(TEXT("Color"), Ring.Color);
+				Mat->SetScalarParameterValue(TEXT("Opacity"), 0.9f * Fade);
+			}
+		}
+
+		for (FImpactFx& Spark : State.Sparks)
+		{
+			const float T = Spark.bActive ? ProgressOrRetire(Spark, NowSec) : -1.0f;
+			if (T < 0.0f)
+			{
+				continue;
+			}
+			const float Age = static_cast<float>(FMath::Max(0.0, NowSec - Spark.StartSec));
+			const float Length = Spark.SizeCm * (1.0f - T);
+			const float Width = FMath::Max(Spark.SizeCm * 0.05f, 30.0f);
+			UStaticMeshComponent* Comp = Spark.Component.Get();
+			Comp->SetWorldLocationAndRotation(Spark.Location + Spark.Axis * (Spark.SpeedCmPerSec * Age), FRotationMatrix::MakeFromX(Spark.Axis).ToQuat());
+			Comp->SetWorldScale3D(FVector(Length / 100.0f, Width / 100.0f, Width / 100.0f));
+			Comp->SetVisibility(true);
+			if (UMaterialInstanceDynamic* Mat = Spark.Material.Get())
+			{
+				Mat->SetVectorParameterValue(TEXT("Color"), Spark.Color);
+				Mat->SetScalarParameterValue(TEXT("Glow"), 4.0f * (1.0f - T));
+			}
+		}
+
+		for (FImpactFx& Scorch : State.Scorches)
+		{
+			const float T = Scorch.bActive ? ProgressOrRetire(Scorch, NowSec) : -1.0f;
+			if (T < 0.0f)
+			{
+				continue;
+			}
+			// Molten orange cooling to a dim ember
+			const FLinearColor Heat = FMath::Lerp(FLinearColor(1.0f, 0.45f, 0.1f), FLinearColor(0.25f, 0.04f, 0.0f), FMath::Sqrt(T));
+			const float Intensity = FMath::Lerp(2.4f, 0.15f, T);
+			UStaticMeshComponent* Comp = Scorch.Component.Get();
+			Comp->SetWorldLocationAndRotation(Scorch.Location, FRotationMatrix::MakeFromZ(Scorch.Axis).ToQuat());
+			Comp->SetWorldScale3D(FVector(Scorch.SizeCm / 100.0f));
+			Comp->SetVisibility(true);
+			if (UMaterialInstanceDynamic* Mat = Scorch.Material.Get())
+			{
+				Mat->SetVectorParameterValue(TEXT("Color"), Heat);
+				Mat->SetVectorParameterValue(TEXT("CoreColor"), Heat);
+				Mat->SetVectorParameterValue(TEXT("HaloColor"), Heat * 0.5f);
+				Mat->SetScalarParameterValue(TEXT("Intensity"), Intensity);
+			}
+		}
+
+		for (FLightFx& Light : State.Lights)
+		{
+			const float T = Light.bActive ? ProgressOrRetire(Light, NowSec) : -1.0f;
+			if (T < 0.0f)
+			{
+				continue;
+			}
+			UPointLightComponent* Comp = Light.Component.Get();
+			Comp->SetWorldLocation(Light.Location);
+			Comp->SetLightColor(Light.Color);
+			Comp->SetAttenuationRadius(Light.RadiusCm);
+			Comp->SetIntensity(12.0f * FMath::Square(1.0f - T));
+			Comp->SetVisibility(true);
+		}
+	}
+
+	void BuildEffectPools(FCarrierBattleState& State, AActor* FxActor, const USpaceArenaVisualAssets* Assets)
+	{
+		auto AddFlat = [&](TArray<FImpactFx>& Pool, int32 Count, UStaticMesh* Mesh, auto MakeMaterial)
+		{
+			for (int32 Idx = 0; Mesh && Idx < Count; ++Idx)
+			{
+				UMaterialInstanceDynamic* Mat = MakeMaterial();
+				if (!Mat)
+				{
+					break;
+				}
+				FImpactFx& Fx = Pool.AddDefaulted_GetRef();
+				Fx.Material = Mat;
+				Fx.Component = CreateFxComponent(FxActor, Mesh, Mat);
+			}
+		};
+		AddFlat(State.Rings, RingPoolSize, Assets->PlaneMesh, [&] { return USpaceArenaVisualAssets::CreateHollowRingMaterial(FxActor, FLinearColor::White); });
+		AddFlat(State.Sparks, SparkPoolSize, Assets->SphereMesh, [&] { return USpaceArenaVisualAssets::CreateUnlitEmissiveMaterial(FxActor, FLinearColor::White, 4.0f); });
+		AddFlat(State.Scorches, ScorchPoolSize, Assets->PlaneMesh, [&]
+		{
+			UMaterialInstanceDynamic* Mat = USpaceArenaVisualAssets::CreateViperPlasmaGlowMaterial(FxActor, FLinearColor::White, FLinearColor::White);
+			return Mat ? Mat : USpaceArenaVisualAssets::CreateAdditiveGlowMaterial(FxActor, FLinearColor::White, 1.0f);
+		});
+
+		for (int32 Idx = 0; Idx < LightPoolSize; ++Idx)
+		{
+			UPointLightComponent* Light = NewObject<UPointLightComponent>(FxActor);
+			Light->SetMobility(EComponentMobility::Movable);
+			Light->SetCastShadows(false);
+			Light->bUseInverseSquaredFalloff = false;
+			Light->LightFalloffExponent = 2.0f;
+			Light->SetVisibility(false);
+			Light->SetupAttachment(FxActor->GetRootComponent());
+			Light->RegisterComponent();
+			State.Lights.AddDefaulted_GetRef().Component = Light;
+		}
+		State.PendingBursts.SetNum(PendingBurstPoolSize);
 	}
 }
 
@@ -812,6 +1138,19 @@ void ASpaceArenaGameMode::CreateCarrierEffectPools()
 		Flash.Material = Mat;
 		Flash.Component = SpaceArenaCarriers::CreateFxComponent(FxActor, Assets->SphereMesh, Mat);
 	}
+	SpaceArenaCarriers::BuildEffectPools(*CarrierBattle, FxActor, Assets);
+}
+
+void ASpaceArenaGameMode::SpawnCarrierSurfaceImpact(const FVector& PosCm, const FVector& NormalUe, bool bShieldHit, float Scale, uint32 Seed)
+{
+	if (!bCarriersLayout || !CarrierBattle.IsValid() || !CarrierBattle->FxActor.IsValid())
+	{
+		return;
+	}
+	FCarrierBattleState& State = *CarrierBattle;
+	const FVector Normal = NormalUe.GetSafeNormal(UE_SMALL_NUMBER, FVector::UpVector);
+	const double NowSec = State.Clock.bValid ? State.Clock.SyncedSec : State.LocalEffectSec;
+	SpaceArenaCarriers::SpawnSurfaceImpact(State, PosCm, Normal, bShieldHit, FMath::Clamp(Scale, 0.2f, 3.0f), Seed, NowSec);
 }
 
 void ASpaceArenaGameMode::UpdateCarrierSalvos(float DeltaSeconds)
@@ -843,8 +1182,13 @@ void ASpaceArenaGameMode::UpdateCarrierSalvos(float DeltaSeconds)
 	const bool bJumped = AdvanceCarrierClock(State.Clock, DeltaSeconds, SnapshotTick, TickHz);
 	if (!State.Clock.bValid)
 	{
-		DeactivateAllEffects(State);
-		State.bHaveProcessed = false;
+		if (State.bHaveProcessed)
+		{
+			DeactivateAllEffects(State);
+			State.bHaveProcessed = false;
+		}
+		State.LocalEffectSec += DeltaSeconds;
+		UpdateImpactFx(State, State.LocalEffectSec);
 		return;
 	}
 	const double NowSec = State.Clock.SyncedSec;
@@ -864,10 +1208,21 @@ void ASpaceArenaGameMode::UpdateCarrierSalvos(float DeltaSeconds)
 	State.LastProcessedSec = NowSec;
 	for (const FCarrierShot& Shot : State.ShotScratch)
 	{
+		if (Pawn)
+		{
+			// Carrier AA fire thins out as its turret subsystems are destroyed
+			const FCarrierAssaultHud& Battle = Pawn->GetAssaultHud();
+			const int32 Team = Shot.bBastion ? 2 : 1;
+			if (Battle.TurretTotal[Team] > 0
+				&& (Battle.TurretAlive[Team] == 0 || static_cast<int32>(Shot.ImpactSeed % static_cast<uint32>(Battle.TurretTotal[Team])) >= Battle.TurretAlive[Team]))
+			{
+				continue;
+			}
+		}
 		StartTracer(State, Shot, State.Batteries[Shot.Battery], NowSec);
 	}
 	UpdateTracers(State, NowSec);
-	UpdateFlashes(State, NowSec);
+	UpdateImpactFx(State, NowSec);
 }
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -1023,6 +1378,90 @@ bool FSpaceArenaCarrierSalvoTest::RunTest(const FString& Parameters)
 
 	FCarrierBattleState State;
 	TestTrue(TEXT("Effect pools are bounded"), TracerPoolSize <= 64 && FlashPoolSize <= 64);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FSpaceArenaCarrierSurfaceImpactTest,
+	"SpaceArena.Carriers.SurfaceImpacts",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FSpaceArenaCarrierSurfaceImpactTest::RunTest(const FString& Parameters)
+{
+	using namespace SpaceArenaCarriers;
+	for (const bool bTargetBastion : { false, true })
+	{
+		const FHullProfile& Hull = bTargetBastion ? BastionHull() : AuroraHull();
+		for (int32 Index = 0; Index < 12; ++Index)
+		{
+			const FVector Local = FlankTargetLocalCm(bTargetBastion, Index) / 100.0;
+			const FHullStation S = Hull.Sample(Local.X);
+			TestTrue(TEXT("Flank target Z stays within the hull height"), Local.Z >= S.CenterZ - S.BottomHeight && Local.Z <= S.CenterZ + S.TopHeight);
+			TestTrue(TEXT("Flank target Y stays within the hull width"), FMath::Abs(Local.Y) <= S.HalfWidth + UE_KINDA_SMALL_NUMBER);
+		}
+	}
+
+	UWorld* World = UWorld::CreateWorld(EWorldType::Game, false);
+	if (!TestNotNull(TEXT("Transient world"), World))
+	{
+		return false;
+	}
+	auto MakeState = [World](FCarrierBattleState& State)
+	{
+		AActor* Fx = World->SpawnActor<AActor>();
+		USceneComponent* Root = NewObject<USceneComponent>(Fx);
+		Fx->SetRootComponent(Root);
+		Root->RegisterComponent();
+		BuildEffectPools(State, Fx, GetDefault<USpaceArenaVisualAssets>());
+		State.FxActor = Fx;
+		return Fx;
+	};
+	FCarrierBattleState A;
+	FCarrierBattleState B;
+	FCarrierBattleState C;
+	AActor* FxA = MakeState(A);
+	MakeState(B);
+	MakeState(C);
+	const FVector Pos(1000.0, 2000.0, 3000.0);
+	const FVector Normal(0.0, 1.0, 0.0);
+	SpawnSurfaceImpact(A, Pos, Normal, false, 1.0f, 77u, 5.0);
+	SpawnSurfaceImpact(B, Pos, Normal, false, 1.0f, 77u, 5.0);
+	SpawnSurfaceImpact(C, Pos, Normal, false, 1.0f, 78u, 5.0);
+	TestTrue(TEXT("Hull impact emits sparks"), !A.Sparks.IsEmpty() && A.Sparks[0].bActive);
+	bool bSame = true;
+	bool bDiffer = false;
+	for (int32 Idx = 0; Idx < A.Sparks.Num(); ++Idx)
+	{
+		bSame &= A.Sparks[Idx].Axis == B.Sparks[Idx].Axis && A.Sparks[Idx].SpeedCmPerSec == B.Sparks[Idx].SpeedCmPerSec;
+		bDiffer |= A.Sparks[Idx].Axis != C.Sparks[Idx].Axis;
+		if (A.Sparks[Idx].bActive)
+		{
+			TestTrue(TEXT("Hull sparks fly out along the normal cone"), FVector::DotProduct(A.Sparks[Idx].Axis, Normal) > 0.35);
+		}
+	}
+	for (int32 Idx = 0; Idx < A.PendingBursts.Num(); ++Idx)
+	{
+		bSame &= A.PendingBursts[Idx].bActive == B.PendingBursts[Idx].bActive && A.PendingBursts[Idx].Location == B.PendingBursts[Idx].Location
+			&& A.PendingBursts[Idx].StartSec == B.PendingBursts[Idx].StartSec;
+		bDiffer |= A.PendingBursts[Idx].Location != C.PendingBursts[Idx].Location;
+	}
+	TestTrue(TEXT("Same seed gives identical impact state"), bSame);
+	TestTrue(TEXT("Different seed varies the impact"), bDiffer);
+
+	const int32 ComponentCount = FxA->GetComponents().Num();
+	for (int32 Idx = 0; Idx < 200; ++Idx)
+	{
+		SpawnSurfaceImpact(A, Pos, Normal, (Idx & 1) != 0, 1.0f, static_cast<uint32>(Idx), 5.0 + Idx * 0.001);
+	}
+	TestEqual(TEXT("Impacts never add components"), FxA->GetComponents().Num(), ComponentCount);
+	TestTrue(TEXT("Pools stay at fixed capacity"), A.Sparks.Num() == SparkPoolSize && A.Rings.Num() == RingPoolSize
+		&& A.Scorches.Num() == ScorchPoolSize && A.Lights.Num() == LightPoolSize && A.PendingBursts.Num() == PendingBurstPoolSize);
+	for (const FLightFx& Light : A.Lights)
+	{
+		TestTrue(TEXT("Impact lights never cast shadows"), Light.Component.IsValid() && !Light.Component->CastShadows);
+	}
+
+	World->DestroyWorld(false);
 	return true;
 }
 

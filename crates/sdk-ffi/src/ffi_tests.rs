@@ -159,6 +159,9 @@ fn loopback_handshake_and_snapshot_decode() {
                     fw.write_f32(88.0);
                     fw.write_f32(42.0);
                     fw.write_u8(1);
+                    fw.write_u8(2);
+                    fw.write_u8(1);
+                    fw.write_f32(1.25);
                     let snap = FullSnapshot {
                         tick: 101,
                         map_epoch: 1,
@@ -202,6 +205,28 @@ fn loopback_handshake_and_snapshot_decode() {
         assert_eq!(entities[0].id, 99);
         assert_eq!(entities[0].owner, 7);
         assert_eq!(entities[0].is_own, 1);
+        assert_eq!((entities[0].team, entities[0].character), (2, 1));
+        assert!((entities[0].yaw - 1.25).abs() < 1e-6);
+        let space = crate::genre::lookup_genre("space").unwrap();
+        let mut carrier_turret = crate::genre::DecodedEntity {
+            id: 1,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            owner: 7,
+            team: 2,
+            hp: 1.0,
+            shield: 0.0,
+            alive: true,
+            shot_seq: 0,
+            weapon: 0,
+            character: 3,
+        };
+        assert!(!space.is_controllable_own(&carrier_turret));
+        carrier_turret.character = 1;
+        assert!(space.is_controllable_own(&carrier_turret));
         assert_eq!(entities[0].alive, 1);
         assert!((entities[0].x - 12.5).abs() < 1e-4);
         assert!((entities[0].y - 3.0).abs() < 1e-4);
@@ -366,4 +391,109 @@ fn moba_pump_sim_roundtrip_buy_cast_and_hud() {
 
         popgun_client_destroy(client);
     }
+}
+
+#[cfg(feature = "genre-space")]
+#[test]
+fn carrier_raycast_hits_both_hulls_and_rejects_bad_input() {
+    use rules_space::carriers::{Hull, raycast_hulls};
+
+    // Aim at each hull's own centre-line boxes from far outside along several axes.
+    let probe = |from: [f32; 3], to: [f32; 3]| {
+        let (mut hit, mut normal, mut team) = ([0.0_f32; 3], [0.0_f32; 3], 0u8);
+        let r = unsafe {
+            popgun_space_carrier_raycast(
+                from.as_ptr(),
+                to.as_ptr(),
+                hit.as_mut_ptr(),
+                normal.as_mut_ptr(),
+                &mut team,
+            )
+        };
+        (r, hit, normal, team)
+    };
+    let mut seen = [false; 2];
+    for axis in 0..3 {
+        for dir in [-1.0_f32, 1.0] {
+            for centre in [
+                [0.0; 3],
+                rules_space::carriers::carrier_spawn(1, 0),
+                rules_space::carriers::carrier_spawn(2, 0),
+            ] {
+                let mut from = centre;
+                let mut to = centre;
+                from[axis] += 4000.0 * dir;
+                to[axis] -= 4000.0 * dir;
+                let (r, hit, normal, team) = probe(from, to);
+                let expected = raycast_hulls(from, to);
+                assert_eq!(r, u8::from(expected.is_some()));
+                if let Some(c) = expected {
+                    let len = normal.iter().map(|n| n * n).sum::<f32>().sqrt();
+                    assert!((len - 1.0).abs() < 1e-3);
+                    assert_eq!(normal, c.normal.to_array());
+                    assert_eq!(hit.map(|h| h.is_finite()), [true; 3]);
+                    match c.hull {
+                        Hull::Aurora => {
+                            assert_eq!(team, rules_space::TEAM_AURORA);
+                            seen[0] = true;
+                        }
+                        Hull::Bastion => {
+                            assert_eq!(team, rules_space::TEAM_BASTION);
+                            seen[1] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(seen, [true, true], "both hulls must be hit by some probe");
+
+    assert_eq!(probe([1e6, 1e6, 1e6], [1e6, 1e6, 2e6]).0, 0, "empty space");
+    assert_eq!(probe([f32::NAN, 0.0, 0.0], [0.0; 3]).0, 0);
+    assert_eq!(probe([0.0; 3], [f32::INFINITY, 0.0, 0.0]).0, 0);
+
+    let (from, to) = ([0.0_f32; 3], [1.0_f32; 3]);
+    let (mut hit, mut normal, mut team) = ([0.0_f32; 3], [0.0_f32; 3], 0u8);
+    let (hp, np, tp) = (hit.as_mut_ptr(), normal.as_mut_ptr(), &raw mut team);
+    unsafe {
+        assert_eq!(
+            popgun_space_carrier_raycast(ptr::null(), to.as_ptr(), hp, np, tp),
+            0
+        );
+        assert_eq!(
+            popgun_space_carrier_raycast(from.as_ptr(), ptr::null(), hp, np, tp),
+            0
+        );
+        assert_eq!(
+            popgun_space_carrier_raycast(from.as_ptr(), to.as_ptr(), ptr::null_mut(), np, tp),
+            0
+        );
+        assert_eq!(
+            popgun_space_carrier_raycast(from.as_ptr(), to.as_ptr(), hp, ptr::null_mut(), tp),
+            0
+        );
+        assert_eq!(
+            popgun_space_carrier_raycast(from.as_ptr(), to.as_ptr(), hp, np, ptr::null_mut()),
+            0
+        );
+    }
+}
+
+#[test]
+fn carrier_aim_bridge_is_nonzero_only_on_carriers_and_clears() {
+    use crate::client::carrier_aim_oct;
+
+    assert_eq!(carrier_aim_oct(Some((0.0, 0.0)), true), (1, 0));
+    assert_eq!(
+        carrier_aim_oct(Some((1.0, -1.0)), true),
+        (i16::MAX, -i16::MAX)
+    );
+    assert_eq!(carrier_aim_oct(Some((9.0, 0.5)), true).0, i16::MAX);
+    assert_eq!(carrier_aim_oct(Some((f32::NAN, 0.2)), true), (0, 0));
+    assert_eq!(
+        carrier_aim_oct(Some((0.3, 0.2)), false),
+        (0, 0),
+        "legacy maps"
+    );
+    assert_eq!(carrier_aim_oct(None, true), (0, 0), "cleared override");
 }

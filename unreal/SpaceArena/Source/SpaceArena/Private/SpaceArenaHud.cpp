@@ -533,8 +533,9 @@ void ASpaceArenaHud::DrawHUD()
 	// 1. Screen Vignettes
 	DrawScreenVignettes(Pawn, S);
 
-	// 2. 3D World Target Brackets, Ballistic Lead Pip & Missile Lock Reticle
+	// 2. 3D World Target Brackets, Ballistic Lead Pip & FS2 Flying Seeker Lock Triangle
 	DrawTargetBracketsAndLeadPip(Pawn, Client, SmallFont, S);
+	DrawFs2SeekerLockIndicator(Pawn, GetOwningPlayerController(), SmallFont, S);
 
 	// 3. 1st-Person Cockpit Canopy & Instrument Console (when in cockpit view)
 	if (Pawn->IsCockpitView())
@@ -554,6 +555,10 @@ void ASpaceArenaHud::DrawHUD()
 		DrawGravidar(Pawn, Client, SmallFont, RadarCx, RadarCy, S);
 	}
 	DrawTopBar(Pawn, Client, SmallFont, S);
+	if (Pawn->IsCarriersAssault())
+	{
+		DrawCarrierAssaultHud(Pawn, SmallFont, S);
+	}
 
 	// 6. Status & Warning Banners
 	DrawStatusBanners(Pawn, Client, SmallFont, S);
@@ -2467,6 +2472,256 @@ void ASpaceArenaHud::DrawGravidar(
 	}
 
 	DrawText(TEXT("GRAVIDAR 600M"), FLinearColor(0.45f, 0.86f, 0.98f, 0.86f), CenterX - 44.0f * S, CenterY + Ry + 4.0f * S, Font, 0.78f * S);
+}
+
+void ASpaceArenaHud::DrawFs2SeekerLockIndicator(const ASpaceArenaPawn* Pawn, APlayerController* PC, UFont* Font, float S)
+{
+	if (!Pawn || !PC || !Canvas)
+	{
+		return;
+	}
+
+	const int64 LockedId = Pawn->GetLockedTargetId();
+	const float LockProg = Pawn->GetMissileLockProgress();
+	const bool bLocked = Pawn->IsMissileLocked();
+	if (LockedId < 0 || (!bLocked && LockProg <= 0.01f))
+	{
+		return;
+	}
+
+	FDisplayedRemoteShip Disp;
+	if (!Pawn->TryGetDisplayedRemoteShip(LockedId, Disp) || !Disp.bAlive || Disp.bIsFriendly)
+	{
+		return;
+	}
+
+	const FTransform CamTransform = Pawn->GetCameraWorldTransform();
+	const FVector CamLoc = CamTransform.GetLocation();
+	const FVector CamFwd = CamTransform.GetUnitAxis(EAxis::X);
+	const FVector ToTarget = Disp.PositionCm - CamLoc;
+	if (ToTarget.IsNearlyZero() || FVector::DotProduct(CamFwd, ToTarget.GetSafeNormal()) <= 0.05f)
+	{
+		return;
+	}
+
+	FVector2D TargetScreen;
+	if (!PC->ProjectWorldLocationToScreen(Disp.PositionCm, TargetScreen, false)
+		|| !FMath::IsFinite(TargetScreen.X) || !FMath::IsFinite(TargetScreen.Y))
+	{
+		return;
+	}
+
+	FVector2D OriginScreen(Canvas->SizeX * 0.5f, Canvas->SizeY * 0.5f);
+	const FVector ConvWorld = Pawn->GetAimConvergenceWorld();
+	const FVector ToConv = ConvWorld - CamLoc;
+	FVector2D ConvScreen;
+	if (!ToConv.IsNearlyZero()
+		&& FVector::DotProduct(CamFwd, ToConv.GetSafeNormal()) > 0.05f
+		&& PC->ProjectWorldLocationToScreen(ConvWorld, ConvScreen, false)
+		&& FMath::IsFinite(ConvScreen.X) && FMath::IsFinite(ConvScreen.Y)
+		&& ConvScreen.X >= 0.0f && ConvScreen.X <= Canvas->SizeX
+		&& ConvScreen.Y >= 0.0f && ConvScreen.Y <= Canvas->SizeY)
+	{
+		OriginScreen = ConvScreen;
+	}
+
+	const float Now = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0f;
+	const SpaceArenaAssault::FFs2SeekerTriangle Tri = SpaceArenaAssault::ComputeFs2SeekerTriangle(
+		OriginScreen, TargetScreen, LockProg, bLocked, Now, S);
+	if (!Tri.bVisible)
+	{
+		return;
+	}
+
+	const FLinearColor Color = Tri.bLocked
+		? FLinearColor(1.0f, 0.20f, 0.18f, 0.98f)
+		: FLinearColor(1.0f, 0.74f, 0.16f, 0.96f);
+	const float EdgeThick = (Tri.bLocked ? 2.5f : 2.0f) * S;
+
+	for (int32 K = 0; K < 3; ++K)
+	{
+		const FVector2D& A = Tri.Vertices[K];
+		const FVector2D& B = Tri.Vertices[(K + 1) % 3];
+		DrawLine(A.X, A.Y, B.X, B.Y, Color, EdgeThick);
+	}
+
+	if (Tri.bLocked)
+	{
+		const float TickThick = 2.2f * S;
+		for (int32 K = 0; K < 3; ++K)
+		{
+			DrawLine(Tri.TickStarts[K].X, Tri.TickStarts[K].Y, Tri.TickEnds[K].X, Tri.TickEnds[K].Y, Color, TickThick);
+		}
+		const FString LockTag = SpaceArenaAssault::IsSubsystem(Disp.EntityKind) ? TEXT("TORP LOCK") : TEXT("LOCK");
+		DrawCenteredShadowedText(*this, Canvas, Font, LockTag, Tri.Center.X, Tri.Center.Y + Tri.RadiusPx + 9.0f * S, 0.85f * S, Color, 1.0f);
+	}
+}
+
+void ASpaceArenaHud::DrawCarrierAssaultHud(const ASpaceArenaPawn* Pawn, UFont* Font, float S)
+{
+	using namespace SpaceArenaAssault;
+	const FCarrierAssaultHud& Battle = Pawn->GetAssaultHud();
+	const int32 LocalTeam = Pawn->GetLocalTeam();
+	const int32 EnemyTeam = LocalTeam == 1 ? 2 : 1;
+	const FLinearColor AuroraCol(0.34f, 0.76f, 1.0f);
+	const FLinearColor BastionCol(1.0f, 0.48f, 0.22f);
+	const FLinearColor Ink(0.88f, 0.96f, 1.0f);
+	const float HalfW = Canvas->SizeX * 0.5f;
+	const float HalfH = Canvas->SizeY * 0.5f;
+
+	// Battle bar: per-team Stage-1 pips and core HP either side of the match clock
+	const float BarW = 620.0f * S;
+	const float BarX = HalfW - BarW * 0.5f;
+	const float BarY = 50.0f * S;
+	DrawRect(FLinearColor(0.03f, 0.05f, 0.11f, 0.72f), BarX, BarY, BarW, 46.0f * S);
+	for (int32 Team = 1; Team <= 2; ++Team)
+	{
+		const bool bLeft = Team == 1;
+		const FLinearColor Col = bLeft ? AuroraCol : BastionCol;
+		const float X = bLeft ? BarX + 10.0f * S : BarX + BarW * 0.5f + 62.0f * S;
+		DrawText(bLeft ? TEXT("AURORA") : TEXT("BASTION"), Col, X, BarY + 4.0f * S, Font, 0.95f * S);
+		for (int32 Pip = 0; Pip < Battle.Stage1Total[Team]; ++Pip)
+		{
+			const FLinearColor PipCol = Pip < Battle.Stage1Alive[Team] ? Col : FLinearColor(0.25f, 0.25f, 0.28f, 0.8f);
+			DrawRect(PipCol, X + 70.0f * S + Pip * 16.0f * S, BarY + 6.0f * S, 11.0f * S, 11.0f * S);
+		}
+		DrawProgressBar(X, BarY + 28.0f * S, 230.0f * S, 9.0f * S, Battle.CoreHp[Team], Col, FLinearColor(0.05f, 0.06f, 0.1f, 0.9f), Col, S);
+	}
+	const int32 Secs = FMath::Max(0, FMath::CeilToInt(Battle.RemainingSecs));
+	DrawText(FString::Printf(TEXT("%02d:%02d"), Secs / 60, Secs % 60), Ink, HalfW - 22.0f * S, BarY + 5.0f * S, Font, 1.25f * S);
+	const bool bEnemyShielded = LocalTeam > 0 && Battle.Stage1Alive[EnemyTeam] > 0;
+	const FString Objective = bEnemyShielded ? TEXT("DESTROY [1] SHIELD GEN + TURRETS") : TEXT("HIT THE [2] CORE");
+	DrawText(Objective, FLinearColor(1.0f, 0.82f, 0.30f), HalfW - 105.0f * S, BarY + 28.0f * S, Font, 0.85f * S);
+
+	// [1] / [2] markers (hostile) and PROTECT markers (friendly), with edge chevrons when off screen
+	APlayerController* PC = GetOwningPlayerController();
+	TArray<FDisplayedRemoteShip> Markers;
+	Pawn->GatherAssaultMarkers(Markers);
+	for (const FDisplayedRemoteShip& Marker : Markers)
+	{
+		const bool bSubsystem = IsSubsystem(Marker.EntityKind);
+		if (Marker.bIsFriendly && !bSubsystem)
+		{
+			continue;
+		}
+		FString Tag;
+		FLinearColor Col = FLinearColor(1.0f, 0.82f, 0.30f);
+		if (Marker.bIsFriendly)
+		{
+			Tag = Marker.EntityKind == Core ? TEXT("PROTECT [2]") : TEXT("PROTECT [1]");
+			Col = FLinearColor(0.30f, 1.0f, 0.62f);
+		}
+		else if (Marker.EntityKind == Torpedo)
+		{
+			Tag = TEXT("TORPEDO — INTERCEPT [H]");
+			Col = FLinearColor(1.0f, 0.25f, 0.25f);
+		}
+		else if (Marker.EntityKind == Bomber)
+		{
+			Tag = TEXT("BOMBER");
+			Col = FLinearColor(1.0f, 0.45f, 0.25f);
+		}
+		else if (Marker.EntityKind == Core)
+		{
+			Tag = Pawn->IsEnemyStage1Alive() ? TEXT("[2] CORE — SHIELDED") : TEXT("[2] CORE");
+		}
+		else
+		{
+			Tag = TEXT("[1] ") + FString(Marker.EntityKind == ShieldGen ? TEXT("SHIELD GEN") : TEXT("TURRET"));
+		}
+
+		FVector2D Screen;
+		const bool bProjected = PC && PC->ProjectWorldLocationToScreen(Marker.PositionCm, Screen, false);
+		const float Margin = 40.0f * S;
+		const bool bOnScreen = bProjected && Screen.X > Margin && Screen.X < Canvas->SizeX - Margin
+			&& Screen.Y > Margin && Screen.Y < Canvas->SizeY - Margin;
+		if (bOnScreen)
+		{
+			const bool bSelected = bSubsystem && Marker.EntityId == Pawn->GetLockedTargetId();
+			const FLinearColor MarkerCol = bSelected
+				? FLinearColor(1.0f, 0.96f, 0.55f, 1.0f)
+				: Col;
+			DrawDiamond(Screen.X, Screen.Y, (bSelected ? 13.5f : 9.0f) * S, MarkerCol, (bSelected ? 2.6f : 1.8f) * S);
+			if (bSelected)
+			{
+				DrawDiamond(Screen.X, Screen.Y, 9.0f * S, Col, 1.5f * S);
+			}
+			DrawText(Tag, MarkerCol, Screen.X + (bSelected ? 18.0f : 14.0f) * S, Screen.Y - 7.0f * S, Font, (bSelected ? 0.95f : 0.85f) * S);
+			if (Marker.MaxHp > 0.0f)
+			{
+				DrawProgressBar(Screen.X - 24.0f * S, Screen.Y + (bSelected ? 16.0f : 12.0f) * S, 48.0f * S, 4.0f * S, Marker.Hp / Marker.MaxHp, MarkerCol, FLinearColor(0.05f, 0.05f, 0.08f, 0.8f), MarkerCol, S);
+			}
+		}
+		else if (!Marker.bIsFriendly)
+		{
+			// Behind the camera the projection flips, so the chevron points away from the mirrored position
+			FVector2D Dir = bProjected ? (Screen - FVector2D(HalfW, HalfH)) : FVector2D(0.0f, 1.0f);
+			Dir = Dir.GetSafeNormal();
+			if (Dir.IsNearlyZero())
+			{
+				Dir = FVector2D(0.0f, 1.0f);
+			}
+			const float Scale = FMath::Min((HalfW - Margin) / FMath::Max(FMath::Abs(Dir.X), 0.001f), (HalfH - Margin) / FMath::Max(FMath::Abs(Dir.Y), 0.001f));
+			const FVector2D Edge = FVector2D(HalfW, HalfH) + Dir * Scale;
+			const FVector2D Side(-Dir.Y, Dir.X);
+			const FVector2D Tip = Edge + Dir * 10.0f * S;
+			const FVector2D Left = Edge - Dir * 8.0f * S + Side * 9.0f * S;
+			const FVector2D Right = Edge - Dir * 8.0f * S - Side * 9.0f * S;
+			DrawLine(Tip.X, Tip.Y, Left.X, Left.Y, Col, 2.0f * S);
+			DrawLine(Tip.X, Tip.Y, Right.X, Right.Y, Col, 2.0f * S);
+			DrawText(Tag, Col, Edge.X - 30.0f * S, Edge.Y + 12.0f * S, Font, 0.75f * S);
+		}
+	}
+
+	// Torpedo rack block
+	const float RackX = 30.0f * S;
+	const float RackY = Canvas->SizeY - 150.0f * S;
+	DrawRect(FLinearColor(0.03f, 0.05f, 0.11f, 0.72f), RackX, RackY, 250.0f * S, 78.0f * S);
+	DrawText(FString::Printf(TEXT("TORPEDOES %d/%d"), Pawn->GetTorpedoAmmo(), Pawn->GetMaxTorpedoes()), Ink, RackX + 10.0f * S, RackY + 6.0f * S, Font, 1.05f * S);
+	const float Reload = Pawn->GetTorpedoReloadRemainingSec();
+	DrawProgressBar(RackX + 10.0f * S, RackY + 30.0f * S, 230.0f * S, 8.0f * S, Pawn->GetTorpedoCooldownProgress(), FLinearColor(1.0f, 0.62f, 0.2f), FLinearColor(0.05f, 0.06f, 0.1f, 0.9f), FLinearColor(1.0f, 0.62f, 0.2f), S);
+	DrawText(Reload > 0.0f ? FString::Printf(TEXT("RELOADING %.0fs"), Reload) : FString(TEXT("READY")), Ink, RackX + 10.0f * S, RackY + 42.0f * S, Font, 0.8f * S);
+	if (Pawn->GetResupplyFlashAlpha() > 0.02f)
+	{
+		DrawText(TEXT("RESUPPLIED"), FLinearColor(0.30f, 1.0f, 0.62f, Pawn->GetResupplyFlashAlpha()), RackX + 120.0f * S, RackY + 42.0f * S, Font, 0.9f * S);
+	}
+	else if (Pawn->GetTorpedoAmmo() < Pawn->GetMaxTorpedoes() && Pawn->IsNearResupply() == false)
+	{
+		DrawText(TEXT("RESUPPLY NEAR CARRIER"), FLinearColor(1.0f, 0.82f, 0.30f), RackX + 10.0f * S, RackY + 58.0f * S, Font, 0.8f * S);
+	}
+	DrawText(TEXT("[H] THREAT"), FLinearColor(0.6f, 0.7f, 0.8f), RackX + 160.0f * S, RackY + 58.0f * S, Font, 0.75f * S);
+
+	// Hit feedback label under the crosshair
+	if (Pawn->GetHitFeedbackAlpha() > 0.02f)
+	{
+		FLinearColor Col(1.0f, 0.35f, 0.18f);
+		switch (Pawn->GetHitFeedbackKind())
+		{
+		case EHitFeedback::Shield: Col = FLinearColor(0.25f, 0.8f, 1.0f); break;
+		case EHitFeedback::Subsystem: Col = FLinearColor(1.0f, 0.82f, 0.30f); break;
+		case EHitFeedback::DeflectedShielded: Col = FLinearColor(0.45f, 0.6f, 1.0f); break;
+		case EHitFeedback::DeflectedArmor: Col = FLinearColor(0.7f, 0.7f, 0.72f); break;
+		default: break;
+		}
+		Col.A = Pawn->GetHitFeedbackAlpha();
+		DrawText(Pawn->GetHitFeedbackLabel(), Col, HalfW - 90.0f * S, HalfH + 70.0f * S, Font, 1.0f * S);
+	}
+
+	if (Pawn->GetShieldsDownBannerTimer() > 0.0f)
+	{
+		const float Alpha = FMath::Clamp(Pawn->GetShieldsDownBannerTimer(), 0.0f, 1.0f);
+		DrawText(Pawn->GetShieldsDownBannerText(), FLinearColor(1.0f, 0.82f, 0.30f, Alpha), HalfW - 190.0f * S, Canvas->SizeY * 0.26f, Font, 1.5f * S);
+	}
+
+	if (Battle.bRoundOver)
+	{
+		const bool bDraw = Battle.WinnerTeam == 0;
+		const bool bWon = Battle.WinnerTeam == LocalTeam;
+		const FLinearColor Col = bDraw ? FLinearColor(0.9f, 0.9f, 0.9f) : (bWon ? FLinearColor(0.30f, 1.0f, 0.62f) : FLinearColor(1.0f, 0.3f, 0.3f));
+		DrawRect(FLinearColor(0.0f, 0.0f, 0.0f, 0.55f), 0.0f, HalfH - 80.0f * S, Canvas->SizeX, 160.0f * S);
+		DrawText(bDraw ? TEXT("DRAW") : (bWon ? TEXT("VICTORY") : TEXT("DEFEAT")), Col, HalfW - 90.0f * S, HalfH - 55.0f * S, Font, 3.2f * S);
+		DrawText(FString::Printf(TEXT("NEXT SORTIE IN %d"), FMath::CeilToInt(Battle.NextSortieSecs)), Ink, HalfW - 80.0f * S, HalfH + 30.0f * S, Font, 1.3f * S);
+	}
 }
 
 void ASpaceArenaHud::DrawStatusBanners(

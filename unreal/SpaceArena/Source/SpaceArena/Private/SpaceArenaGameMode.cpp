@@ -17,6 +17,8 @@
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Math/RandomStream.h"
 #include "PopgunBlueprintLibrary.h"
+#include "PopgunNativeApi.h"
+#include "popgun_coords_math.h"
 #include "SpaceArenaAudio.h"
 #include "SpaceArenaHud.h"
 #include "SpaceArenaPawn.h"
@@ -414,6 +416,38 @@ void ASpaceArenaGameMode::SyncBackdropToCamera(const FVector& CameraWorldLoc)
 	}
 }
 
+bool ASpaceArenaGameMode::RaycastCarrierHull(
+	const FVector& StartCm,
+	const FVector& EndCm,
+	FVector& OutHitCm,
+	FVector& OutNormalUe,
+	int32& OutHullTeam
+) const
+{
+	const popgun_space_carrier_raycast_fn Raycast = FPopgunNativeApi::Get().space_carrier_raycast;
+	if (!bCarriersLayout || Raycast == nullptr)
+	{
+		return false;
+	}
+	const PopgunVec3f From = popgun_ue_to_server_pos_m(StartCm.X, StartCm.Y, StartCm.Z);
+	const PopgunVec3f To = popgun_ue_to_server_pos_m(EndCm.X, EndCm.Y, EndCm.Z);
+	const float FromXyz[3] = {From.x, From.y, From.z};
+	const float ToXyz[3] = {To.x, To.y, To.z};
+	float Hit[3] = {};
+	float Normal[3] = {};
+	uint8 Team = 0;
+	if (Raycast(FromXyz, ToXyz, Hit, Normal, &Team) == 0)
+	{
+		return false;
+	}
+	const PopgunVec3d HitUe = popgun_server_to_ue_pos_cm(Hit[0], Hit[1], Hit[2]);
+	const PopgunVec3d NormalUe = popgun_server_to_ue_dir(Normal[0], Normal[1], Normal[2]);
+	OutHitCm = FVector(HitUe.x, HitUe.y, HitUe.z);
+	OutNormalUe = FVector(NormalUe.x, NormalUe.y, NormalUe.z).GetSafeNormal();
+	OutHullTeam = static_cast<int32>(Team);
+	return true;
+}
+
 bool ASpaceArenaGameMode::RaycastObstacle(
 	const FVector& StartCm,
 	const FVector& EndCm,
@@ -427,9 +461,15 @@ bool ASpaceArenaGameMode::RaycastObstacle(
 		return false;
 	}
 
+	// With the exact hull ray the 72 coarse carrier spheres (Kind 0) are skipped; only asteroids remain
+	const bool bExactHull = bCarriersLayout && FPopgunNativeApi::Get().space_carrier_raycast != nullptr;
 	double BestT = 2.0;
 	for (const FPopgunObstacle& Obs : ServerObstacles)
 	{
+		if (bExactHull && Obs.Kind == 0)
+		{
+			continue;
+		}
 		const FVector ToCenter = StartCm - Obs.PositionCm;
 		const double A = SegLenSq;
 		const double B = 2.0 * FVector::DotProduct(ToCenter, Seg);
@@ -446,6 +486,17 @@ bool ASpaceArenaGameMode::RaycastObstacle(
 		if (T >= 0.0 && T < BestT)
 		{
 			BestT = T;
+		}
+	}
+
+	FVector HullHitCm, HullNormal;
+	int32 HullTeam = 0;
+	if (bExactHull && RaycastCarrierHull(StartCm, EndCm, HullHitCm, HullNormal, HullTeam))
+	{
+		const double HullT = FVector::DotProduct(HullHitCm - StartCm, Seg) / SegLenSq;
+		if (HullT < BestT)
+		{
+			BestT = HullT;
 		}
 	}
 

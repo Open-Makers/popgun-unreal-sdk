@@ -4,7 +4,7 @@ use crate::bot_steering::{
     compute_arena_pull, compute_obstacle_avoidance, rotate_toward, step_heading_smooth, v_add,
     v_clamp_len, v_dot, v_len, v_lerp, v_norm, v_scale, v_sub, velocity_to_thrust,
 };
-use crate::genre::{BTN_BOOST, BTN_FIRE, BasicInput, DecodedEntity};
+use crate::genre::{BTN_BOOST, BTN_FIRE, BTN_FIRE_MISSILE, BasicInput, DecodedEntity};
 
 fn mk_ship(owner: u32, pos: [f32; 3], hp: f32, shield: f32) -> DecodedEntity {
     DecodedEntity {
@@ -1596,7 +1596,7 @@ fn bot_obstacles_follow_own_welcome_map_without_reallocating() {
 }
 
 #[test]
-fn carriers_bots_converge_on_human_without_entering_hulls() {
+fn carriers_bots_converge_on_enemies_without_entering_hulls() {
     use rules_space::carriers::{CARRIERS_MAP, CARRIERS_MAP_HASH, carriers_obstacles};
     use rules_space::{SpaceConfig, SpaceInput, SpaceRules};
     use sim::{JoinData, MapData, PlayerId, Sim};
@@ -1632,7 +1632,10 @@ fn carriers_bots_converge_on_human_without_entering_hulls() {
             .map(|id| {
                 let ship = sim.state.ship_of(*id).expect("ship");
                 let p = sim.world.get(ship.entity).expect("entity").position;
-                mk_ship(id.0, p.to_array(), ship.hull, ship.shield)
+                DecodedEntity {
+                    team: ship.team,
+                    ..mk_ship(id.0, p.to_array(), ship.hull, ship.shield)
+                }
             })
             .collect()
     };
@@ -1662,11 +1665,11 @@ fn carriers_bots_converge_on_human_without_entering_hulls() {
                     ..SpaceInput::default()
                 },
             );
+            // Teams decide hostility, so each bot converges on the nearest enemy ship.
             let me = snap.iter().find(|e| e.owner == id.0).unwrap();
-            *best = best.min(v_len(v_sub(
-                [me.x, me.y, me.z],
-                [snap[0].x, snap[0].y, snap[0].z],
-            )));
+            for foe in snap.iter().filter(|e| e.team != me.team) {
+                *best = best.min(v_len(v_sub([me.x, me.y, me.z], [foe.x, foe.y, foe.z])));
+            }
             // Flight collides with exact hull boxes; the coarse spheres only steer the AI.
             deepest_hull_overlap = deepest_hull_overlap.max(
                 rules_space::carriers::hull_penetration([me.x, me.y, me.z], 4.0),
@@ -1676,7 +1679,7 @@ fn carriers_bots_converge_on_human_without_entering_hulls() {
     }
     assert!(
         closest.iter().all(|&d| d < 400.0),
-        "bots must converge on the human, closest approaches {closest:?}"
+        "bots must converge on enemy ships, closest approaches {closest:?}"
     );
     assert!(
         deepest_hull_overlap < 1.0,
@@ -1728,7 +1731,10 @@ fn carriers_first_bot_launches_clear_of_its_hull_and_same_slot_bots_do_not_overl
             .chain(ids)
             .map(|id| {
                 let ship = sim.state.ship_of(id).expect("ship");
-                mk_ship(id.0, pos(&sim, id), ship.hull, ship.shield)
+                DecodedEntity {
+                    team: ship.team,
+                    ..mk_ship(id.0, pos(&sim, id), ship.hull, ship.shield)
+                }
             })
             .collect();
         let mut inputs = BTreeMap::new();
@@ -1761,4 +1767,190 @@ fn carriers_first_bot_launches_clear_of_its_hull_and_same_slot_bots_do_not_overl
             "bot scraped a hull during launch at tick {tick}"
         );
     }
+}
+
+fn mk_unit(owner: u32, pos: [f32; 3], team: u8, character: u8) -> DecodedEntity {
+    DecodedEntity {
+        team,
+        character,
+        ..mk_ship(owner, pos, 100.0, 100.0)
+    }
+}
+
+fn carriers_bot(index: u32) -> SpaceBotAi {
+    use rules_space::carriers::{CARRIERS_MAP, CARRIERS_MAP_HASH};
+    let mut ai = SpaceBotAi::new(index);
+    ai.sync_map(CARRIERS_MAP, CARRIERS_MAP_HASH);
+    ai
+}
+
+fn step_carriers_bot(ai: &mut SpaceBotAi, tick: u32, entities: &[DecodedEntity]) -> BasicInput {
+    ai.step(
+        1.0 / 30.0,
+        1,
+        None,
+        BotDifficulty::Normal,
+        tick,
+        30,
+        tick,
+        entities,
+    )
+    .0
+}
+
+#[test]
+fn carriers_aurora_bots_launch_out_of_the_hangar_unharmed() {
+    use rules_space::carriers::{CARRIERS_MAP, CARRIERS_MAP_HASH, carrier_spawn};
+    use rules_space::{SpaceConfig, SpaceEvent, SpaceInput, SpaceRules, TEAM_AURORA};
+    use sim::{JoinData, MapData, PlayerId, Sim};
+    use std::collections::BTreeMap;
+
+    let mut sim = Sim::<SpaceRules>::new(&MapData::default(), SpaceConfig::carriers(), 3, 30);
+    // Team balancing alternates Aurora/Bastion, so even ids land in the Aurora hangar.
+    let ids: Vec<PlayerId> = (0..8).map(PlayerId).collect();
+    for id in &ids {
+        sim.join(
+            *id,
+            &JoinData {
+                name: format!("BOT-{:02}-{}", id.0 + 1, id.0 + 1),
+            },
+        );
+    }
+    let aurora: Vec<PlayerId> = ids
+        .iter()
+        .copied()
+        .filter(|id| sim.state.ship_of(*id).expect("ship").team == TEAM_AURORA)
+        .collect();
+    assert_eq!(aurora.len(), 4);
+    let mut bots: Vec<SpaceBotAi> = aurora
+        .iter()
+        .map(|id| {
+            let mut ai = SpaceBotAi::new(id.0 + 1);
+            ai.sync_map(CARRIERS_MAP, CARRIERS_MAP_HASH);
+            ai
+        })
+        .collect();
+
+    let snapshot = |sim: &Sim<SpaceRules>| -> Vec<DecodedEntity> {
+        ids.iter()
+            .map(|id| {
+                let ship = sim.state.ship_of(*id).expect("ship");
+                let p = sim.world.get(ship.entity).expect("entity").position;
+                DecodedEntity {
+                    team: ship.team,
+                    character: ship.kind,
+                    ..mk_ship(id.0, p.to_array(), ship.hull, ship.shield)
+                }
+            })
+            .collect()
+    };
+    let dt = 1.0 / 30.0;
+    for tick in 1..=240u32 {
+        let snap = snapshot(&sim);
+        let mut inputs = BTreeMap::new();
+        for (id, ai) in aurora.iter().zip(&mut bots) {
+            let (inp, vert) = ai.step(dt, id.0, None, BotDifficulty::Normal, tick, 30, tick, &snap);
+            inputs.insert(
+                *id,
+                SpaceInput {
+                    thrust_x: inp.move_x,
+                    thrust_y: vert,
+                    thrust_z: inp.move_y,
+                    aim_oct_x: inp.aim_oct_x,
+                    aim_oct_y: inp.aim_oct_y,
+                    ..SpaceInput::default()
+                },
+            );
+        }
+        let events = sim.tick(inputs);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, SpaceEvent::Collision { .. })),
+            "hull collision during launch at tick {tick}"
+        );
+    }
+    let spawn_z = carrier_spawn(TEAM_AURORA, 0)[2];
+    for (id, e) in aurora
+        .iter()
+        .map(|id| (id, snapshot(&sim).into_iter().find(|e| e.owner == id.0)))
+    {
+        let e = e.expect("entity");
+        assert!(
+            e.z < 730.0,
+            "bot {} stuck in hangar at z={} (spawn z={spawn_z})",
+            id.0,
+            e.z
+        );
+        assert_eq!(e.hp, 100.0);
+    }
+}
+
+#[test]
+fn carriers_bomber_prefers_subsystems_then_core_and_fires_torpedo_in_window() {
+    let mut bomber = mk_unit(1, [0.0, 0.0, 0.0], 1, 1);
+    let fighter = mk_unit(2, [100.0, 0.0, 0.0], 2, 0);
+    let mut shield_gen = mk_unit(3, [0.0, 0.0, -500.0], 2, 2);
+    let core = mk_unit(4, [0.0, 0.0, -450.0], 2, 4);
+
+    let mut ai = carriers_bot(1);
+    let inp = step_carriers_bot(&mut ai, 1, &[bomber, fighter, shield_gen, core]);
+    assert_eq!(
+        ai.tracked_target(),
+        Some(3),
+        "shield gen outranks fighter and core"
+    );
+    assert_ne!(
+        inp.buttons & BTN_FIRE_MISSILE,
+        0,
+        "torpedo inside the 420-680 m window"
+    );
+
+    shield_gen.alive = false;
+    let mut ai = carriers_bot(1);
+    step_carriers_bot(&mut ai, 1, &[bomber, fighter, shield_gen, core]);
+    assert_eq!(
+        ai.tracked_target(),
+        Some(4),
+        "core once stage-1 subsystems are down"
+    );
+
+    bomber.character = 0;
+    let mut ai = carriers_bot(1);
+    step_carriers_bot(&mut ai, 1, &[bomber, fighter, shield_gen, core]);
+    assert_eq!(
+        ai.tracked_target(),
+        Some(2),
+        "interceptor ignores subsystems while a fighter lives"
+    );
+}
+
+#[test]
+fn carriers_interceptor_prioritizes_enemy_torpedo() {
+    let me = mk_unit(1, [0.0, 0.0, 0.0], 1, 0);
+    let fighter = mk_unit(2, [0.0, 0.0, -80.0], 2, 0);
+    let torpedo = mk_unit(3, [300.0, 0.0, 0.0], 2, 5);
+    let mut ai = carriers_bot(1);
+    let inp = step_carriers_bot(&mut ai, 1, &[me, fighter, torpedo]);
+    assert_eq!(ai.tracked_target(), Some(3));
+    assert_ne!(inp.buttons & BTN_BOOST, 0);
+}
+
+#[test]
+fn carriers_turn_fight_stalemate_triggers_boost_extend() {
+    let me = mk_unit(1, [0.0, 0.0, 0.0], 1, 0);
+    let enemy = mk_unit(2, [150.0, 0.0, 0.0], 2, 0);
+    let mut ai = carriers_bot(1);
+    let mut first_boost = None;
+    for tick in 1..=180u32 {
+        ai.set_heading([-1.0, 0.0, 0.0]);
+        let inp = step_carriers_bot(&mut ai, tick, &[me, enemy]);
+        if inp.buttons & BTN_BOOST != 0 {
+            first_boost = Some(tick);
+            break;
+        }
+    }
+    let tick = first_boost.expect("boost extend");
+    assert!(tick > 105, "extend before 3.5 s of stalemate (tick {tick})");
+    assert!(tick <= 120, "extend too late (tick {tick})");
 }

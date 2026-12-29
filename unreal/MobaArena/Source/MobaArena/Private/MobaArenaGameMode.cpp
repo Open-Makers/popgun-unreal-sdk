@@ -1,11 +1,15 @@
 #include "MobaArenaGameMode.h"
 #include "Engine/Engine.h"
 #include "Engine/GameViewportClient.h"
+#include "Engine/StaticMesh.h"
 #include "Engine/World.h"
+#include "Framework/Application/SlateApplication.h"
 #include "GameFramework/PlayerController.h"
 #include "HAL/PlatformMisc.h"
 #include "Kismet/KismetSystemLibrary.h"
+#include "Materials/MaterialInterface.h"
 #include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include "MobaArenaHud.h"
 #include "MobaArenaMapActor.h"
 #include "MobaArenaMenu.h"
@@ -13,6 +17,7 @@
 #include "MobaArenaPawn.h"
 #include "MobaArenaVisuals.h"
 #include "PopgunClientComponent.h"
+#include "UObject/ConstructorHelpers.h"
 #include "UnrealClient.h"
 #include "Widgets/SWeakWidget.h"
 
@@ -67,6 +72,19 @@ AMobaArenaGameMode::AMobaArenaGameMode()
 	PopgunClient = CreateDefaultSubobject<UPopgunClientComponent>(TEXT("PopgunClient"));
 	PopgunClient->RulesName = TEXT("moba");
 	PopgunClient->bAutoConnect = false;
+
+	static ConstructorHelpers::FObjectFinder<UStaticMesh> PlaneFinder(TEXT("/Engine/BasicShapes/Plane.Plane"));
+	if (PlaneFinder.Succeeded())
+	{
+		CookedPlaneMesh = PlaneFinder.Object;
+	}
+
+	static ConstructorHelpers::FObjectFinder<UMaterialInterface> TranslucentFinder(
+		TEXT("/Engine/EngineMaterials/Widget3DPassThrough_Translucent.Widget3DPassThrough_Translucent"));
+	if (TranslucentFinder.Succeeded())
+	{
+		CookedTranslucentMaterial = TranslucentFinder.Object;
+	}
 }
 
 void AMobaArenaGameMode::BeginPlay()
@@ -114,8 +132,9 @@ void AMobaArenaGameMode::OpenMenu()
 	}
 
 	const bool bConnected = PopgunClient && PopgunClient->IsConnected();
+	const FString MenuServerAddress = (LaunchConfig.bHasServerAddressArg || bConnected) ? LaunchConfig.ServerAddress : FString();
 	SAssignNew(MenuWidget, SMobaArenaMenu)
-		.InitialServerAddress(LaunchConfig.ServerAddress)
+		.InitialServerAddress(MenuServerAddress)
 		.InitialPlayerName(LaunchConfig.PlayerName)
 		.InitialBotCount(DesiredBotCount)
 		.bIsConnected(bConnected)
@@ -153,6 +172,11 @@ void AMobaArenaGameMode::CloseMenu()
 	MenuViewportContainer.Reset();
 	MenuWidget.Reset();
 	bMenuOpen = false;
+
+	if (FSlateApplication::IsInitialized())
+	{
+		FSlateApplication::Get().SetAllUserFocusToGameViewport();
+	}
 }
 
 void AMobaArenaGameMode::ToggleMenu()
@@ -205,6 +229,7 @@ void AMobaArenaGameMode::DisconnectFromServer()
 	bWasConnected = false;
 	bBotsConfiguredForSession = false;
 	LastMatchEpoch = -1;
+	MatchElapsedSeconds = 0.0f;
 
 	if (MenuWidget.IsValid())
 	{
@@ -224,7 +249,13 @@ void AMobaArenaGameMode::WipeUnitActors()
 	}
 	UnitActors.Empty();
 	LatestEntities.Empty();
+	FriendlyVisionSources.Empty();
 	VisibleEntityIds.Empty();
+	if (MapActor)
+	{
+		const TArray<FMobaVisionCircle> EmptyCircles;
+		MapActor->UpdateGroundFogOfWar(EmptyCircles, false);
+	}
 }
 
 bool AMobaArenaGameMode::GetMobaHudData(FPopgunMobaHud& OutHud) const
@@ -264,6 +295,19 @@ void AMobaArenaGameMode::SpawnMoveClickVfx(const FVector& TargetWorldCm)
 		if (AMobaVfxActor* Vfx = World->SpawnActor<AMobaVfxActor>(AMobaVfxActor::StaticClass(), TargetWorldCm, FRotator::ZeroRotator, Params))
 		{
 			Vfx->InitClickRing(TargetWorldCm, FLinearColor(0.24f, 0.95f, 0.45f));
+		}
+	}
+}
+
+void AMobaArenaGameMode::SpawnAttackMoveVfx(const FVector& TargetWorldCm)
+{
+	if (UWorld* World = GetWorld())
+	{
+		FActorSpawnParameters Params;
+		Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		if (AMobaVfxActor* Vfx = World->SpawnActor<AMobaVfxActor>(AMobaVfxActor::StaticClass(), TargetWorldCm, FRotator::ZeroRotator, Params))
+		{
+			Vfx->InitClickRing(TargetWorldCm, FLinearColor(1.0f, 0.26f, 0.18f));
 		}
 	}
 }
@@ -309,6 +353,7 @@ void AMobaArenaGameMode::Tick(float DeltaSeconds)
 		bWasConnected = false;
 		bBotsConfiguredForSession = false;
 		LastMatchEpoch = -1;
+		MatchElapsedSeconds = 0.0f;
 		WipeUnitActors();
 		if (MenuWidget.IsValid())
 		{
@@ -321,11 +366,16 @@ void AMobaArenaGameMode::Tick(float DeltaSeconds)
 		bHasLatestHud = PopgunClient->GetMobaHud(LatestHud);
 		if (bHasLatestHud && LastMatchEpoch >= 0 && LatestHud.MatchEpoch != LastMatchEpoch)
 		{
+			MatchElapsedSeconds = 0.0f;
 			WipeUnitActors();
 		}
 		if (bHasLatestHud)
 		{
 			LastMatchEpoch = LatestHud.MatchEpoch;
+		}
+		if (!bHasLatestHud || LatestHud.WinnerTeam == 0)
+		{
+			MatchElapsedSeconds += DeltaSeconds;
 		}
 		ReconcileEntities(DeltaSeconds);
 	}
@@ -455,46 +505,51 @@ void AMobaArenaGameMode::ReconcileEntities(float DeltaSeconds)
 void AMobaArenaGameMode::ComputeFogOfWar(const TArray<FPopgunEntity>& Entities, int32 LocalTeam)
 {
 	VisibleEntityIds.Reset();
+	FriendlyVisionSources.Reset();
 
-	struct FVisionCircle
-	{
-		float SimX;
-		float SimZ;
-		float RadiusSq;
-	};
-
-	TArray<FVisionCircle> Circles;
-	Circles.Reserve(Entities.Num());
+	TArray<FMobaVisionCircle> MapVisionCircles;
+	MapVisionCircles.Reserve(Entities.Num());
+	FriendlyVisionSources.Reserve(Entities.Num());
 
 	for (const FPopgunEntity& E : Entities)
 	{
 		if (E.bAlive && E.Hp > 0.0f && E.Team == LocalTeam)
 		{
 			const EPopgunMobaUnitKind Kind = UPopgunClientComponent::UnpackMobaUnitKind(E.Character);
-			const float R = GetVisionRadiusMeters(Kind);
-			Circles.Add({ static_cast<float>(E.RawServerPositionM.X), static_cast<float>(E.RawServerPositionM.Z), R * R });
+			const float RadiusM = GetVisionRadiusMeters(Kind);
+			const float SimX = static_cast<float>(E.RawServerPositionM.X);
+			const float SimZ = static_cast<float>(E.RawServerPositionM.Z);
+			FriendlyVisionSources.Add(FVector(SimX, SimZ, RadiusM));
+			MapVisionCircles.Add({ SimX, SimZ, RadiusM });
 		}
 	}
 
+	constexpr float EnemyVisibilitySlackM = 1.5f;
 	for (const FPopgunEntity& E : Entities)
 	{
-		const EPopgunMobaUnitKind Kind = UPopgunClientComponent::UnpackMobaUnitKind(E.Character);
-		if (E.Team == LocalTeam || Kind == EPopgunMobaUnitKind::Tower || Kind == EPopgunMobaUnitKind::Core)
+		if (E.Team == LocalTeam)
 		{
 			VisibleEntityIds.Add(E.Id);
 			continue;
 		}
 
-		for (const FVisionCircle& C : Circles)
+		for (const FMobaVisionCircle& C : MapVisionCircles)
 		{
 			const float Dx = static_cast<float>(E.RawServerPositionM.X) - C.SimX;
 			const float Dz = static_cast<float>(E.RawServerPositionM.Z) - C.SimZ;
-			if (Dx * Dx + Dz * Dz <= C.RadiusSq)
+			const float EffectiveR = C.RadiusM + EnemyVisibilitySlackM;
+			if (Dx * Dx + Dz * Dz <= EffectiveR * EffectiveR)
 			{
 				VisibleEntityIds.Add(E.Id);
 				break;
 			}
 		}
+	}
+
+	if (MapActor)
+	{
+		const bool bMatchActive = PopgunClient && PopgunClient->IsConnected() && Entities.Num() > 0;
+		MapActor->UpdateGroundFogOfWar(MapVisionCircles, bMatchActive);
 	}
 }
 
@@ -568,7 +623,26 @@ void AMobaArenaGameMode::TickScreenshotCapture(float DeltaSeconds)
 
 	if (!bScreenshotRequested)
 	{
-		if (PopgunClient && PopgunClient->IsConnected() && LatestEntities.Num() > 0)
+		const bool bConnectedReady = PopgunClient && PopgunClient->IsConnected() && LatestEntities.Num() > 0;
+		const bool bMenuReady = !LaunchConfig.bAutoConnect && bMenuOpen;
+		const bool bDemoMid = FParse::Param(FCommandLine::Get(), TEXT("popgun-demo-mid"))
+			|| FParse::Param(FCommandLine::Get(), TEXT("-popgun-demo-mid"));
+		if (bConnectedReady && bDemoMid)
+		{
+			if (APlayerController* PC = GetWorld() ? GetWorld()->GetFirstPlayerController() : nullptr)
+			{
+				if (AMobaArenaPawn* P = Cast<AMobaArenaPawn>(PC->GetPawn()))
+				{
+					P->SetCameraLocked(true);
+				}
+			}
+			if (FMath::FloorToInt(ScreenshotCountdown * 2.0f) != FMath::FloorToInt((ScreenshotCountdown - DeltaSeconds) * 2.0f))
+			{
+				PopgunClient->SendMobaMoveTo(AMobaArenaMapActor::SimToUeCm(-4.5f, 0.0f, -4.5f));
+			}
+		}
+
+		if (bConnectedReady || bMenuReady)
 		{
 			ScreenshotCountdown -= DeltaSeconds;
 			if (ScreenshotCountdown <= 0.0f)

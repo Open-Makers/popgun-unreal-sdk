@@ -33,6 +33,9 @@ pub struct BasicInput {
     pub aim_x: i8,
     pub aim_y: i8,
     pub buttons: u8,
+    /// Octahedral 3D aim (`(0, 0)` = unset); consumed by the space `carriers` map only.
+    pub aim_oct_x: i16,
+    pub aim_oct_y: i16,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -84,6 +87,10 @@ pub trait GenreCodec: Send + Sync {
     fn make_input_buffer(&self) -> Box<dyn InputBuffer>;
     fn is_fps(&self) -> bool {
         false
+    }
+    /// Whether the local player may treat `e` (one of its own entities) as its controllable ship.
+    fn is_controllable_own(&self, _e: &DecodedEntity) -> bool {
+        true
     }
     fn decode_moba_hud(&self, _payload: &[u8]) -> Option<PopgunMobaHud> {
         None
@@ -138,6 +145,8 @@ mod space {
             yaw: 0,
             roll: 0,
             buttons,
+            aim_oct_x: input.aim_oct_x,
+            aim_oct_y: input.aim_oct_y,
             client_tick,
         }
     }
@@ -175,21 +184,25 @@ mod space {
                 x: f.x,
                 y: f.y,
                 z: f.z,
-                yaw: 0.0,
+                yaw: f.yaw,
                 pitch: 0.0,
                 owner: f.owner,
-                team: 0,
+                team: f.team,
                 hp: f.hull,
                 shield: f.shield,
                 alive: f.alive,
                 shot_seq: 0,
                 weapon: 0,
-                character: 0,
+                character: f.kind,
             })
         }
 
         fn make_input_buffer(&self) -> Box<dyn InputBuffer> {
             Box::new(SpaceBuf(Vec::new()))
+        }
+
+        fn is_controllable_own(&self, e: &DecodedEntity) -> bool {
+            e.character <= rules_space::KIND_BOMBER
         }
     }
 

@@ -76,6 +76,7 @@ fn run_scenario(sc: &Scenario) {
                     roll: 10,
                     buttons,
                     client_tick: tick.saturating_sub(2),
+                    ..SpaceInput::default()
                 },
             );
         }

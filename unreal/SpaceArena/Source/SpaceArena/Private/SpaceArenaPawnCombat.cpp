@@ -97,7 +97,13 @@ namespace
 			&& FMath::Abs(Up) <= Depth * TanHalfVert;
 	}
 
-	bool EvaluateMissileLockGeometry(const FVector& LocalPosCm, const FVector& ShipFwd, const FVector& TargetPosCm)
+	bool EvaluateMissileLockGeometry(
+		const FVector& LocalPosCm,
+		const FVector& ShipFwd,
+		const FVector& TargetPosCm,
+		float MaxRangeCm = MissileLockMaxRangeCm,
+		float MinCos = MissileLockCos
+	)
 	{
 		if (!IsFiniteVector(LocalPosCm) || !IsFiniteVector(ShipFwd) || !IsFiniteVector(TargetPosCm))
 		{
@@ -112,21 +118,22 @@ namespace
 
 		const FVector ToTarget = TargetPosCm - LocalPosCm;
 		const float DistCm = ToTarget.Size();
-		if (!FMath::IsFinite(DistCm) || DistCm <= MissileLockMinRangeCm || DistCm > MissileLockMaxRangeCm)
+		if (!FMath::IsFinite(DistCm) || DistCm <= MissileLockMinRangeCm || DistCm > MaxRangeCm)
 		{
 			return false;
 		}
 
 		const FVector DirToTarget = ToTarget / DistCm;
 		const float Dot = FVector::DotProduct(UnitFwd, DirToTarget);
-		return FMath::IsFinite(Dot) && Dot >= MissileLockCos;
+		return FMath::IsFinite(Dot) && Dot >= MinCos;
 	}
 
 	EMissileLockStepResult StepMissileLockState(
 		FMissileLockState& State,
 		bool bEligible,
 		float AcquireDeltaSeconds,
-		float WindowDeltaSeconds = -1.0f
+		float WindowDeltaSeconds = -1.0f,
+		float LockTimeSec = MissileLockTimeSec
 	)
 	{
 		if (!bEligible)
@@ -155,7 +162,10 @@ namespace
 			return EMissileLockStepResult::Locked;
 		}
 
-		State.Progress += SafeAcquireDt / MissileLockTimeSec;
+		const float EffectiveLockTimeSec = (FMath::IsFinite(LockTimeSec) && LockTimeSec > KINDA_SMALL_NUMBER)
+			? LockTimeSec
+			: MissileLockTimeSec;
+		State.Progress += SafeAcquireDt / EffectiveLockTimeSec;
 		if (State.Progress >= 1.0f)
 		{
 			State.Progress = 1.0f;
@@ -651,6 +661,7 @@ void ASpaceArenaPawn::UpdateLaserBolts(float DeltaSeconds)
 {
 	UWorld* World = GetWorld();
 	const ASpaceArenaGameMode* GameMode = World ? Cast<ASpaceArenaGameMode>(World->GetAuthGameMode()) : nullptr;
+	const bool bCarriers = IsCarriersAssault();
 	const FVector LocalPos = GetActorLocation();
 
 	for (int32 Index = ActiveBolts.Num() - 1; Index >= 0; --Index)
@@ -672,14 +683,18 @@ void ASpaceArenaPawn::UpdateLaserBolts(float DeltaSeconds)
 
 		bool bHit = false;
 		FVector ObstacleHit = FVector::ZeroVector;
-		if (GameMode && GameMode->RaycastObstacle(PrevPos, NextPos, ObstacleHit) && !ObstacleHit.ContainsNaN())
+		if (bCarriers && Bolt.bFromPlayer)
+		{
+			UpdateCarrierLaserHits(Bolt, PrevPos, NextPos, bHit);
+		}
+		else if (GameMode && GameMode->RaycastObstacle(PrevPos, NextPos, ObstacleHit) && !ObstacleHit.ContainsNaN())
 		{
 			NextPos = ObstacleHit;
 			bHit = true;
 			SpawnHitSparks(ObstacleHit, Bolt.Color, 4);
 		}
 
-		if (!bHit)
+		if (!bHit && !bCarriers)
 		{
 			if (Bolt.bFromPlayer)
 			{
@@ -991,7 +1006,8 @@ void ASpaceArenaPawn::StepBotVisualFire(float DeltaSeconds)
 	for (TPair<int64, FRemoteShipState>& Entry : RemoteShips)
 	{
 		FRemoteShipState& Bot = Entry.Value;
-		if (!Bot.bIsBot || Bot.bIsFriendly || !Bot.bClientAlive || !Bot.Actor.IsValid())
+		if (!Bot.bIsBot || Bot.bIsFriendly || !Bot.bClientAlive || !Bot.Actor.IsValid()
+			|| Bot.EntityKind > SpaceArenaAssault::Bomber)
 		{
 			continue;
 		}
@@ -1185,14 +1201,35 @@ bool ASpaceArenaPawn::IsSelectedTargetMissileLockEligible() const
 	}
 
 	const FRemoteShipState* TargetState = RemoteShips.Find(LockedTargetId);
-	if (!TargetState || !TargetState->bClientAlive || TargetState->bIsFriendly || !TargetState->Actor.IsValid())
+	if (!TargetState || !TargetState->bClientAlive || TargetState->bIsFriendly || !TargetState->Actor.IsValid()
+		|| TargetState->EntityKind == SpaceArenaAssault::HullSurface)
 	{
 		return false;
 	}
 
 	const FVector LocalPos = GetActorLocation();
 	const FVector TargetPos = TargetState->Actor->GetActorLocation();
-	if (!EvaluateMissileLockGeometry(LocalPos, ShipQuat.GetForwardVector(), TargetPos))
+	const bool bCarriers = IsCarriersAssault();
+	const bool bSubsystem = SpaceArenaAssault::IsSubsystem(TargetState->EntityKind);
+	if (bSubsystem && (!bCarriers || SpaceArenaAssault::IsCoreGated(TargetState->EntityKind, IsEnemyStage1Alive())))
+	{
+		return false;
+	}
+
+	const bool bGeometryOk = bSubsystem
+		? EvaluateMissileLockGeometry(
+			LocalPos,
+			SafeUnitDir(GetGimbalAimDirWorld(), ShipQuat.GetForwardVector()),
+			TargetPos,
+			SpaceArenaAssault::TorpedoLockRangeCm,
+			SpaceArenaAssault::TorpedoLockCos)
+		: EvaluateMissileLockGeometry(
+			LocalPos,
+			ShipQuat.GetForwardVector(),
+			TargetPos,
+			bCarriers ? SpaceArenaAssault::CarriersMissileLockRangeCm : MissileLockMaxRangeCm,
+			MissileLockCos);
+	if (!bGeometryOk)
 	{
 		return false;
 	}
@@ -1202,12 +1239,17 @@ bool ASpaceArenaPawn::IsSelectedTargetMissileLockEligible() const
 		return false;
 	}
 
+	// Subsystem hitboxes are large: stop the line of sight at their surface so the hull they sit on does not block the lock
+	const FVector LosEnd = (bCarriers && SpaceArenaAssault::IsSubsystem(TargetState->EntityKind))
+		? TargetPos - (TargetPos - LocalPos).GetSafeNormal() * SpaceArenaAssault::HitRadiusCm(TargetState->EntityKind)
+		: TargetPos;
+
 	if (const UWorld* World = GetWorld())
 	{
 		if (const ASpaceArenaGameMode* GameMode = Cast<ASpaceArenaGameMode>(World->GetAuthGameMode()))
 		{
 			FVector DummyHit = FVector::ZeroVector;
-			if (GameMode->RaycastObstacle(LocalPos, TargetPos, DummyHit))
+			if (GameMode->RaycastObstacle(LocalPos, LosEnd, DummyHit))
 			{
 				return false;
 			}
@@ -1259,7 +1301,7 @@ void ASpaceArenaPawn::UpdateMissileLockAndRack(float DeltaSeconds)
 	LastMissileLockUpdateFrame = GFrameCounter;
 	LastMissileLockWorldTimeSec = (World && FMath::IsFinite(World->GetTimeSeconds())) ? World->GetTimeSeconds() : -1.0;
 
-	// Regenerate missile rack (8s per round up to 4)
+	// Regenerate regular homing missile rack on all maps; carrier torpedoes resupply separately in UpdateAssaultState
 	if (MissileAmmo < MaxMissiles)
 	{
 		MissileRegenTimer += SafeDt;
@@ -1313,7 +1355,7 @@ void ASpaceArenaPawn::UpdateMissileLockAndRack(float DeltaSeconds)
 		float BestFallbackDist = FLT_MAX;
 		for (const TPair<int64, FRemoteShipState>& Entry : RemoteShips)
 		{
-			if (!Entry.Value.bClientAlive || Entry.Value.bIsFriendly || !Entry.Value.Actor.IsValid())
+			if (!IsHostileTargetSelectable(Entry.Value) || (IsCarriersAssault() && SpaceArenaAssault::IsSubsystem(Entry.Value.EntityKind)))
 			{
 				continue;
 			}
@@ -1361,7 +1403,9 @@ void ASpaceArenaPawn::UpdateMissileLockAndRack(float DeltaSeconds)
 	LockState.RemainingSec = MissileLockRemainingSec;
 	LockState.bLockAcquired = (MissileLockProgress >= 1.0f && MissileLockRemainingSec > 0.0f);
 
-	const EMissileLockStepResult StepResult = StepMissileLockState(LockState, bEligible, SafeDt, WindowDt);
+	const bool bSubsystemTarget = IsCarriersAssault() && TargetState && SpaceArenaAssault::IsSubsystem(TargetState->EntityKind);
+	const float LockTimeSec = bSubsystemTarget ? 1.10f : MissileLockTimeSec;
+	const EMissileLockStepResult StepResult = StepMissileLockState(LockState, bEligible, SafeDt, WindowDt, LockTimeSec);
 	MissileLockProgress = LockState.Progress;
 	MissileLockRemainingSec = LockState.RemainingSec;
 
@@ -1440,26 +1484,47 @@ void ASpaceArenaPawn::TryFireHomingMissile()
 		}
 	}
 
-	if (MissileAmmo <= 0)
-	{
-		MissileWarningText = TEXT("MISSILES REARMING");
-		MissileWarningTimer = 1.2f;
-		if (Audio)
-		{
-			Audio->PlayLockDenied(World);
-		}
-		return;
-	}
+	const bool bCarriers = IsCarriersAssault();
+	const FRemoteShipState* Locked = RemoteShips.Find(LockedTargetId);
+	const bool bSubsystemTarget = bCarriers && Locked && SpaceArenaAssault::IsSubsystem(Locked->EntityKind);
 
-	if (MissileCooldown > 0.0f || !bHasValidLock)
+	if (bSubsystemTarget)
 	{
-		MissileWarningText = (MissileCooldown > 0.0f) ? TEXT("CYCLING TUBE") : TEXT("NO MISSILE LOCK");
-		MissileWarningTimer = 1.2f;
-		if (Audio)
+		if (!bHasValidLock)
 		{
-			Audio->PlayLockDenied(World);
+			const bool bGated = SpaceArenaAssault::IsCoreGated(Locked->EntityKind, IsEnemyStage1Alive());
+			ShowMissileDenied(bGated ? TEXT("CORE SHIELDED - DESTROY [1] FIRST") : TEXT("ACQUIRING TORPEDO LOCK"));
+			return;
 		}
-		return;
+		if (TorpedoCooldown > 0.0f)
+		{
+			ShowMissileDenied(TEXT("TORPEDO RELOADING"));
+			return;
+		}
+		if (TorpedoAmmo <= 0)
+		{
+			ShowMissileDenied(TEXT("NO TORPEDOES - RESUPPLY AT CARRIER"));
+			return;
+		}
+	}
+	else
+	{
+		if (!bHasValidLock)
+		{
+			const bool bGated = bCarriers && Locked && SpaceArenaAssault::IsCoreGated(Locked->EntityKind, IsEnemyStage1Alive());
+			ShowMissileDenied(bGated ? TEXT("CORE SHIELDED - DESTROY [1] FIRST") : TEXT("NO MISSILE LOCK"));
+			return;
+		}
+		if (MissileCooldown > 0.0f)
+		{
+			ShowMissileDenied(TEXT("CYCLING TUBE"));
+			return;
+		}
+		if (MissileAmmo <= 0)
+		{
+			ShowMissileDenied(TEXT("MISSILES REARMING"));
+			return;
+		}
 	}
 
 	const USpaceArenaVisualAssets* Assets = GetDefault<USpaceArenaVisualAssets>();
@@ -1480,8 +1545,21 @@ void ASpaceArenaPawn::TryFireHomingMissile()
 
 	EnsureCombatMaterials();
 
-	MissileAmmo = FMath::Max(0, MissileAmmo - 1);
-	MissileCooldown = MissileCooldownSec;
+	if (bSubsystemTarget)
+	{
+		TorpedoAmmo = FMath::Max(0, TorpedoAmmo - 1);
+		TorpedoCooldown = SpaceArenaAssault::TorpedoCooldownSec;
+		if (Locked && Locked->Actor.IsValid())
+		{
+			LatchedTorpedoAimWorld = Locked->Actor->GetActorLocation();
+			LatchedTorpedoAimTimerSec = SpaceArenaAssault::TorpedoAimLatchSec;
+		}
+	}
+	else
+	{
+		MissileAmmo = FMath::Max(0, MissileAmmo - 1);
+		MissileCooldown = MissileCooldownSec;
+	}
 	bMissileQueuedThisTick = true;
 
 	const FVector InitVel = LaunchDir * MissileSpeedCm;
@@ -1596,7 +1674,14 @@ void ASpaceArenaPawn::UpdateHomingMissiles(float DeltaSeconds)
 				{
 					NextPos = Closest;
 					bDetonate = true;
-					DamageRemoteShip(Entry.Key, Entry.Value, MissileDamage, Closest, true);
+					if (!IsCarriersAssault())
+					{
+						DamageRemoteShip(Entry.Key, Entry.Value, MissileDamage, Closest, true);
+					}
+					else if (Entry.Value.EntityKind <= SpaceArenaAssault::Bomber)
+					{
+						Entry.Value.bHitByPlayer = true;
+					}
 					break;
 				}
 			}

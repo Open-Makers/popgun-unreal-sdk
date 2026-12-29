@@ -614,6 +614,7 @@ pub struct HullContact {
     pub normal: Vec3,
     /// Distance along `normal` from the contact point to the nearest free space.
     pub depth: f32,
+    pub hull: Hull,
 }
 
 #[derive(Clone, Copy)]
@@ -684,7 +685,8 @@ fn contact_with_box(p0: Vec3, d: Vec3, b: &LocalBox, radius: f32) -> Option<Loca
     let mut normal = unit(axis, if dv[axis] > 0.0 { -1.0 } else { 1.0 });
     let mut depth = 0.0;
     // Shallow lateral penetration means the ship is skimming a seam, not hitting the end face.
-    let mut graze = GRAZE_DEPTH;
+    // A zero-radius ray must not read thin slabs as grazes, or normals flip by 90 degrees.
+    let mut graze = GRAZE_DEPTH.min(radius * 0.75);
     for i in (0..3).filter(|&i| i != axis) {
         let (below, above) = (q[i] - lo[i], hi[i] - q[i]);
         let (pen, sign) = if below < above {
@@ -708,8 +710,8 @@ fn contact_with_box(p0: Vec3, d: Vec3, b: &LocalBox, radius: f32) -> Option<Loca
 /// Closest contact of the `radius`-inflated segment `from -> to` (server axes) with either hull.
 /// A start inside a box reports `t = 0` with the ejection normal.
 pub fn sweep_hulls(from: Vec3, to: Vec3, radius: f32) -> Option<HullContact> {
-    let mut best: Option<(LocalContact, &HullData)> = None;
-    for hull in hulls() {
+    let mut best: Option<(LocalContact, &HullData, Hull)> = None;
+    for (hull, kind) in hulls().iter().zip([Hull::Aurora, Hull::Bastion]) {
         let (p0, p1) = (hull.to_local(from), hull.to_local(to));
         if contact_with_box(p0, p1 - p0, &hull.bound, radius).is_none() {
             continue;
@@ -718,17 +720,34 @@ pub fn sweep_hulls(from: Vec3, to: Vec3, radius: f32) -> Option<HullContact> {
             let Some(c) = contact_with_box(p0, p1 - p0, b, radius) else {
                 continue;
             };
-            let better = best.is_none_or(|(o, _)| (c.t, c.depth) < (o.t, o.depth));
+            let better = best.is_none_or(|(o, ..)| (c.t, c.depth) < (o.t, o.depth));
             if better {
-                best = Some((c, hull));
+                best = Some((c, hull, kind));
             }
         }
     }
-    best.map(|(c, hull)| HullContact {
+    best.map(|(c, hull, kind)| HullContact {
         t: c.t,
         normal: hull.dir_to_server(c.normal),
         depth: c.depth,
+        hull: kind,
     })
+}
+
+/// Zero-radius hull hit of the ray segment `from -> to` (server axes).
+pub fn raycast_hulls(from: [f32; 3], to: [f32; 3]) -> Option<HullContact> {
+    sweep_hulls(Vec3::from(from), Vec3::from(to), 0.0)
+}
+
+/// True inside the enclosed Aurora hangar or Bastion starboard launch bay, including the doorway
+/// aprons, where hull contact is harmless.
+pub fn is_in_hangar_zone(pos: [f32; 3]) -> bool {
+    let inside = |hull: Hull, lo: [f32; 3], hi: [f32; 3]| {
+        let l = hull_data(hull).to_local(Vec3::from(pos)).to_array();
+        (0..3).all(|i| (lo[i]..=hi[i]).contains(&l[i]))
+    };
+    inside(Hull::Aurora, [-148.0, -166.0, 58.0], [186.0, -34.0, 152.0])
+        || inside(Hull::Bastion, [-130.0, -250.0, -80.0], [410.0, -30.0, 90.0])
 }
 
 /// How far a `radius` ship at `pos` must move to clear the hull boxes (`0` when free).
@@ -819,11 +838,77 @@ pub fn parse_sdk_bot_name(name: &str) -> Option<(u32, u32)> {
     Some((canonical_number(slot, 2)?, canonical_number(serial, 1)?))
 }
 
-/// Spawn point for a joining player; SDK bots and humans use different carriers.
-pub fn spawn_for(player: u32, name: &str) -> Vec3 {
-    match parse_sdk_bot_name(name) {
-        Some(_) => bot_spawn(player),
-        None => human_spawn(player),
+/// Spawn point for `team` (`1` Aurora hangar, otherwise Bastion launch bay) keyed by `slot`.
+pub fn carrier_spawn(team: u8, slot: usize) -> [f32; 3] {
+    let slot = slot as u32;
+    match team {
+        1 => human_spawn(slot),
+        _ => bot_spawn(slot),
+    }
+    .to_array()
+}
+
+/// Minimum Euclidean distance from `pos` (server axes) to the hull's boxes; `0` when inside.
+pub fn distance_to_hull(hull: Hull, pos: Vec3) -> f32 {
+    let data = hull_data(hull);
+    let p = data.to_local(pos);
+    data.boxes
+        .iter()
+        .map(|b| {
+            let d = |i: usize| (b[i] - p[i]).max(p[i] - b[i + 3]).max(0.0);
+            Vec3::new(d(0), d(1), d(2)).length_squared()
+        })
+        .fold(f32::INFINITY, f32::min)
+        .sqrt()
+}
+
+/// Hull owned by `team` (`1` Aurora, otherwise Bastion).
+pub fn hull_of_team(team: u8) -> Hull {
+    if team == 1 {
+        Hull::Aurora
+    } else {
+        Hull::Bastion
+    }
+}
+
+/// Height above the hull surface at which subsystems are anchored.
+const ANCHOR_LIFT: f32 = 3.0;
+/// Hull-local `(x, y)` deck columns of `[shield generator, turret, turret, core]`.
+const AURORA_COLUMNS: [(f32, f32); 4] =
+    [(-520.0, 5.0), (-230.0, 65.0), (-230.0, -65.0), (350.0, 5.0)];
+const BASTION_COLUMNS: [(f32, f32); 4] =
+    [(600.0, 7.0), (-420.0, 70.0), (-420.0, -70.0), (-100.0, 3.0)];
+
+/// Subsystem anchor: server position just above the topmost deck surface of a hull column,
+/// plus the outward (server `+Y`, hull-local up) direction an attacker approaches along.
+pub fn subsystem_anchors(hull: Hull) -> [(Vec3, Vec3); 4] {
+    let data = hull_data(hull);
+    let columns = if hull == Hull::Aurora {
+        AURORA_COLUMNS
+    } else {
+        BASTION_COLUMNS
+    };
+    let up = data.dir_to_server(Vec3::Z);
+    columns.map(|(x, y)| {
+        let (top, bottom) = (3000.0, -3000.0);
+        let from = data.to_server(Vec3::new(x, y, top));
+        let to = data.to_server(Vec3::new(x, y, bottom));
+        let surface = raycast_hulls(from.to_array(), to.to_array())
+            .map_or(0.0, |c| top + (bottom - top) * c.t);
+        (data.to_server(Vec3::new(x, y, surface + ANCHOR_LIFT)), up)
+    })
+}
+
+/// Local `+X` of Aurora, out of its open hangar doorway (server `-Z`).
+pub fn aurora_launch_direction() -> [f32; 3] {
+    [0.0, 0.0, -1.0]
+}
+
+/// Unit launch direction out of the hangar of `team` (`0` falls back to Bastion's).
+pub fn launch_direction(team: u8) -> [f32; 3] {
+    match team {
+        1 => aurora_launch_direction(),
+        _ => bot_launch_direction(),
     }
 }
 
@@ -833,6 +918,11 @@ impl crate::SpaceConfig {
         Self {
             obstacles: carriers_obstacles(),
             carriers_spawns: true,
+            max_speed: 130.0,
+            boost_multiplier: 205.0 / 130.0,
+            shield_regen_delay: 5.5,
+            missile_speed: 320.0,
+            missile_lock_range: 700.0,
             ..Self::default()
         }
     }
@@ -1240,5 +1330,79 @@ mod tests {
         let p = at(Hull::Aurora, 1200.0, 100.0, -130.0);
         assert!(clearance(p, &carriers_obstacles()) < 0.0);
         assert!(sweep_hulls(p, p, R).is_none());
+    }
+    #[test]
+    fn every_spawn_slot_is_in_the_hangar_zone_with_a_clear_launch_ray() {
+        for (team, slots) in [(1u8, 256usize), (2, 156)] {
+            let dir = Vec3::from(launch_direction(team));
+            for slot in 0..slots {
+                let spawn = carrier_spawn(team, slot);
+                assert!(is_in_hangar_zone(spawn), "team {team} slot {slot}");
+                let end = (Vec3::from(spawn) + dir * 200.0).to_array();
+                assert!(
+                    raycast_hulls(spawn, end).is_none(),
+                    "team {team} slot {slot}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hangar_zone_covers_inner_surfaces_but_not_the_outer_hull() {
+        let a = Hull::Aurora;
+        let inside = at(a, 0.0, -100.0, 100.0);
+        for to in [
+            at(a, -400.0, -100.0, 100.0),
+            at(a, 0.0, -400.0, 100.0),
+            at(a, 0.0, 100.0, 100.0),
+            at(a, 0.0, -100.0, 400.0),
+            at(a, 0.0, -100.0, -100.0),
+        ] {
+            let hit = raycast_hulls(inside.to_array(), to.to_array()).expect("hangar surface");
+            assert_eq!(hit.hull, a);
+            let at_hit = inside + (to - inside) * hit.t;
+            assert!(is_in_hangar_zone(at_hit.to_array()), "{at_hit}");
+        }
+        for (hull, from, to) in [
+            (a, [300.0, 0.0, 300.0], [300.0, 0.0, -100.0]),
+            (a, [1500.0, 0.0, -20.0], [0.0, 0.0, -20.0]),
+            (a, [-1500.0, 0.0, -20.0], [0.0, 0.0, -20.0]),
+            (Hull::Bastion, [0.0, 0.0, 400.0], [0.0, 0.0, -100.0]),
+            (Hull::Bastion, [1500.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            (Hull::Bastion, [-1500.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+        ] {
+            let (f, t) = (
+                at(hull, from[0], from[1], from[2]),
+                at(hull, to[0], to[1], to[2]),
+            );
+            let hit = raycast_hulls(f.to_array(), t.to_array())
+                .unwrap_or_else(|| panic!("outer hull {hull:?} {from:?}"));
+            assert_eq!(hit.hull, hull);
+            assert!(
+                !is_in_hangar_zone((f + (t - f) * hit.t).to_array()),
+                "{hull:?} {from:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_radius_ray_keeps_exact_normals_on_thin_hangar_slabs() {
+        let a = Hull::Aurora;
+        let from = at(a, 0.0, -100.0, 100.0);
+        // Local normals of the 6 m outboard wall (y = -158), inboard wall, rear wall, floor and roof.
+        for (to, expected) in [
+            ((0.0, -300.0, 100.0), Vec3::Y),
+            ((0.0, 0.0, 100.0), -Vec3::Y),
+            ((-300.0, -100.0, 100.0), Vec3::X),
+            ((0.0, -100.0, 0.0), Vec3::Z),
+            ((0.0, -100.0, 300.0), -Vec3::Z),
+        ] {
+            let to = at(a, to.0, to.1, to.2);
+            let hit = raycast_hulls(from.to_array(), to.to_array()).expect("slab");
+            assert!(
+                local_normal(a, &hit).distance(expected) < 1e-4,
+                "{expected}"
+            );
+        }
     }
 }

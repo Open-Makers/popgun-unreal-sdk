@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Subsystems/EngineSubsystem.h"
 #include "UObject/Object.h"
 #include "SpaceArenaVisuals.generated.h"
 
@@ -45,7 +46,6 @@ class SPACEARENA_API USpaceArenaVisualAssets : public UObject
 
 public:
 	USpaceArenaVisualAssets();
-	virtual void BeginDestroy() override;
 
 	UPROPERTY()
 	TObjectPtr<UStaticMesh> ConeMesh;
@@ -162,6 +162,19 @@ public:
 	);
 
 private:
+	static UStaticMesh* LoadStaticMeshLazy(const FString& PackagePath, const FString& ObjectPath, UStaticMesh* Fallback);
+	static UMaterialInterface* LoadMaterialLazy(const FString& PackagePath, const FString& ObjectPath);
+};
+
+// Owns runtime-loaded assets: CDOs are DisregardForGC in Shipping, so caching on them leaves dangling pointers.
+UCLASS()
+class SPACEARENA_API USpaceArenaVisualSubsystem : public UEngineSubsystem
+{
+	GENERATED_BODY()
+
+public:
+	virtual void Deinitialize() override;
+
 	UPROPERTY(Transient)
 	TMap<FString, TObjectPtr<UStaticMesh>> MeshCache;
 
@@ -169,7 +182,4 @@ private:
 	TMap<FString, TObjectPtr<UMaterialInterface>> MaterialCache;
 
 	TSet<FString> MissingPackages;
-
-	static UStaticMesh* LoadStaticMeshLazy(const FString& PackagePath, const FString& ObjectPath, UStaticMesh* Fallback);
-	static UMaterialInterface* LoadMaterialLazy(const FString& PackagePath, const FString& ObjectPath);
 };
