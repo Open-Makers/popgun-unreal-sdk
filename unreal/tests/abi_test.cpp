@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #ifdef _WIN32
@@ -122,6 +123,8 @@ int main(int argc, char **argv) {
     auto fn_get_net_stats = bind_fn<popgun_client_get_net_stats_fn>(lib, "popgun_client_get_net_stats");
     auto fn_space_obstacles = bind_fn<popgun_space_obstacles_fn>(lib, "popgun_space_obstacles");
 
+    auto fn_carrier_contact = bind_fn<popgun_space_carrier_contact_fn>(lib, "popgun_space_carrier_contact");
+
     (void)fn_connect;
     (void)fn_clear_move;
     (void)fn_set_aim;
@@ -151,6 +154,34 @@ int main(int argc, char **argv) {
     const uint32_t filled = fn_space_obstacles(obstacles.data(), obstacle_count);
     require_cond(filled == obstacle_count, "space_obstacles filled == count");
     require_cond(obstacles[0].radius > 0.0f, "space_obstacles[0].radius > 0");
+
+    // Start inside the hangar and cross the v3 inboard wall (carrier-local y = -42), server metres.
+    float pos[3] = {-7.0f, -7.0f, -7.0f};
+    float normal[3] = {-7.0f, -7.0f, -7.0f};
+    require_cond(fn_carrier_contact(-100.0f, -350.0f, 950.0f, -30.0f, -350.0f, 950.0f, pos, normal) == 1u,
+                 "carrier_contact hits hangar side wall");
+    require_cond(approx(normal[0], -1.0) && approx(normal[1], 0.0) && approx(normal[2], 0.0), "side wall normal -X");
+    require_cond(std::fabs(pos[0] + 46.25f) < 1e-3f, "side wall position at x=-46.25");
+    float out_pos[3] = {};
+    float out_normal[3] = {};
+    require_cond(fn_carrier_contact(pos[0], pos[1], pos[2], pos[0], pos[1], pos[2], out_pos, out_normal) == 0u,
+                 "pushed-out position is free");
+    require_cond(fn_carrier_contact(0.0f, 0.0f, 0.0f, 10.0f, 0.0f, 0.0f, out_pos, out_normal) == 0u,
+                 "open space is a miss");
+    // Open hangar exit (+X local = -Z server) is not blocked.
+    require_cond(fn_carrier_contact(-100.0f, -350.0f, 900.0f, -100.0f, -350.0f, 400.0f, out_pos, out_normal) == 0u,
+                 "hangar exit is open");
+    // Zero-length step already embedded in the hull is ejected.
+    require_cond(fn_carrier_contact(-100.0f, -303.0f, 950.0f, -100.0f, -303.0f, 950.0f, pos, normal) == 1u,
+                 "embedded zero-length step resolves");
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    require_cond(fn_carrier_contact(-370.0f, -350.0f, 950.0f, -30.0f, -350.0f, 950.0f, nullptr, normal) == 0u,
+                 "null out_pos");
+    require_cond(fn_carrier_contact(-370.0f, -350.0f, 950.0f, -30.0f, -350.0f, 950.0f, pos, nullptr) == 0u,
+                 "null out_normal");
+    require_cond(fn_carrier_contact(nan, -350.0f, 950.0f, -30.0f, -350.0f, 950.0f, pos, normal) == 0u, "nan from");
+    require_cond(fn_carrier_contact(-370.0f, -350.0f, 950.0f, -30.0f, inf, 950.0f, pos, normal) == 0u, "inf to");
 
     PopgunClient *client = fn_create();
     require_cond(client != nullptr, "client_create");
@@ -183,6 +214,6 @@ int main(int argc, char **argv) {
     fn_destroy(client);
     close_lib(lib);
 
-    std::printf("PASS: abi_test (%u obstacles, 34 symbols, coords math)\n", obstacle_count);
+    std::printf("PASS: abi_test (%u obstacles, 35 symbols, coords math)\n", obstacle_count);
     return 0;
 }

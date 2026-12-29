@@ -137,6 +137,9 @@ typedef uint16_t (*popgun_client_get_map_epoch_fn)(const PopgunClient *client);
 typedef uint32_t (*popgun_client_get_entities_fn)(const PopgunClient *client, PopgunEntity *out_buf, uint32_t max_count);
 typedef uint8_t (*popgun_client_get_net_stats_fn)(const PopgunClient *client, PopgunNetStats *out_stats);
 typedef uint32_t (*popgun_space_obstacles_fn)(PopgunObstacle *out_buf, uint32_t max_count);
+typedef uint8_t (*popgun_space_carrier_contact_fn)(
+    float from_x, float from_y, float from_z, float to_x, float to_y, float to_z,
+    float *out_pos_xyz, float *out_normal_xyz);
 
 uint32_t popgun_abi_version(void);
 uint32_t popgun_entity_size(void);
@@ -181,6 +184,12 @@ uint16_t popgun_client_get_map_epoch(const PopgunClient *client);
 uint32_t popgun_client_get_entities(const PopgunClient *client, PopgunEntity *out_buf, uint32_t max_count);
 uint8_t popgun_client_get_net_stats(const PopgunClient *client, PopgunNetStats *out_stats);
 uint32_t popgun_space_obstacles(PopgunObstacle *out_buf, uint32_t max_count);
+/* Stateless carrier-hull contact for step from->to (server metres). Returns 1 on contact and fills
+ * out_pos_xyz (pushed-out position) and out_normal_xyz (unit normal), 3 floats each; else 0.
+ * Native targets only (absent on wasm32). */
+uint8_t popgun_space_carrier_contact(
+    float from_x, float from_y, float from_z, float to_x, float to_y, float to_z,
+    float *out_pos_xyz, float *out_normal_xyz);
 
 #ifdef __cplusplus
 }

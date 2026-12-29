@@ -1,4 +1,5 @@
 #include "SpaceArenaGameMode.h"
+#include "Components/PointLightComponent.h"
 #include "Components/SceneComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
@@ -21,8 +22,9 @@ DEFINE_LOG_CATEGORY_STATIC(LogSpaceArenaCarriers, Log, All);
 namespace SpaceArenaCarriers
 {
 	const TCHAR* const MapName = TEXT("carriers");
-	// FNV-1a 64 of "popgun-space/carriers/v2"; older servers send the name with hash 0 and stay on the legacy layout
-	constexpr uint64 MapHash = 0xcbdf0fd948f4cf18ULL;
+	// FNV-1a 64 of "popgun-space/carriers/v3"; older servers send the name with hash 0 and stay on the legacy layout
+	constexpr float HangarFillIntensity = 5.8f;
+	constexpr uint64 MapHash = 0xcbdf10d948f4d0cbULL;
 
 	FVector BlenderToLocalCm(double X, double Y, double Z)
 	{
@@ -40,9 +42,13 @@ namespace SpaceArenaCarriers
 		return FTransform(FRotator(0.0, -72.0, 0.0), FVector(112000.0, 16000.0, 48000.0));
 	}
 
-	FVector AuroraHumanSpawnWorldCm()
+	// Mirrors the server's hangar grid (hull-local metres, 4 x 8 x 8 slots); every slot faces out along +X
+	FVector AuroraHumanSpawnWorldCm(int32 PlayerId)
 	{
-		return AuroraTransform().TransformPosition(FVector(150.0, -100.0, 110.0) * 100.0);
+		const double X = -90.0 + 12.0 * ((PlayerId / 8) % 8);
+		const double Y = -135.0 + 10.0 * (PlayerId % 8);
+		const double Z = 100.0 + 10.0 * ((PlayerId / 64) % 4);
+		return AuroraTransform().TransformPosition(FVector(X, Y, Z) * 100.0);
 	}
 
 	FVector BastionBotSpawnWorldCm()
@@ -456,6 +462,31 @@ namespace SpaceArenaCarriers
 		return Actor;
 	}
 
+	// Soft shadowless overhead fill for the hangar bay (hull-local cm, roof at z144 m); the scene sun/sky barely reach inside
+	void AddHangarFillLights(AActor* Aurora)
+	{
+		if (!Aurora || !Aurora->GetRootComponent())
+		{
+			return;
+		}
+		constexpr double LightXMeters[] = { -100.0, -50.0, 0.0, 60.0, 120.0 };
+		for (const double X : LightXMeters)
+		{
+			UPointLightComponent* Light = NewObject<UPointLightComponent>(Aurora);
+			Light->SetMobility(EComponentMobility::Movable);
+			Light->SetLightColor(FLinearColor(1.0f, 0.88f, 0.74f));
+			Light->SetIntensity(HangarFillIntensity);
+			Light->SetAttenuationRadius(6500.0f);
+			Light->SetCastShadows(false);
+			Light->bUseInverseSquaredFalloff = false;
+			Light->LightFalloffExponent = 2.0f;
+			Light->SetSourceRadius(1500.0f);
+			Light->SetRelativeLocation(FVector(X, -112.0, 126.0) * 100.0);
+			Light->SetupAttachment(Aurora->GetRootComponent());
+			Light->RegisterComponent();
+		}
+	}
+
 	UStaticMeshComponent* CreateFxComponent(AActor* Owner, UStaticMesh* Mesh, UMaterialInstanceDynamic* Material)
 	{
 		UStaticMeshComponent* Comp = NewObject<UStaticMeshComponent>(Owner);
@@ -732,6 +763,7 @@ void ASpaceArenaGameMode::SpawnCarrierShips()
 	}
 	CarrierBattle = MakeShared<FCarrierBattleState>();
 	CarrierBattle->AuroraActor = SpaceArenaCarriers::SpawnCarrierActor(World, SpaceArenaCarriers::AuroraTransform(), TEXT("aurora"));
+	SpaceArenaCarriers::AddHangarFillLights(CarrierBattle->AuroraActor.Get());
 	CarrierBattle->BastionActor = SpaceArenaCarriers::SpawnCarrierActor(World, SpaceArenaCarriers::BastionTransform(), TEXT("bastion"));
 }
 
@@ -889,14 +921,43 @@ bool FSpaceArenaCarrierLayoutTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("No station or gate pylon (<=10 m) remains"), Composed.FilterByPredicate([](const FPopgunObstacle& O) { return O.RadiusCm <= 1000.0f && O.Kind != 0; }).IsEmpty());
 	TestTrue(TEXT("Legacy list is untouched"), Legacy.Num() > 16);
 
-	const FVector Start = AuroraHumanSpawnWorldCm();
-	TestTrue(TEXT("Human start is world (-800,-100,-340) m"), Start.Equals(FVector(-80000.0, -10000.0, -34000.0), 0.5));
-	TestFalse(TEXT("Human start is outside every carrier sphere"), SegmentHitsAny(Start, Start + FVector(1.0, 0.0, 0.0), Chains));
-	TestFalse(TEXT("World +X from the human start is clear over Aurora"), SegmentHitsAny(Start, Start + FVector(300000.0, 0.0, 0.0), Chains));
+	TestEqual(TEXT("Map hash is the v3 FNV-1a of popgun-space/carriers/v3"), MapHash, 0xcbdf10d948f4d0cbULL);
+	TestEqual(TEXT("Map name"), FString(MapName), FString(TEXT("carriers")));
+
+	// Server samples: ids 0, 8, 63, 64 and 255 in hull-local metres
+	const FTransform Aurora = AuroraTransform();
+	auto SpawnLocalM = [&Aurora](int32 Id) { return Aurora.InverseTransformPosition(AuroraHumanSpawnWorldCm(Id)) / 100.0; };
+	TestTrue(TEXT("Spawn 0"), SpawnLocalM(0).Equals(FVector(-90.0, -135.0, 100.0), 0.01));
+	TestTrue(TEXT("Spawn 8"), SpawnLocalM(8).Equals(FVector(-78.0, -135.0, 100.0), 0.01));
+	TestTrue(TEXT("Spawn 63"), SpawnLocalM(63).Equals(FVector(-6.0, -65.0, 100.0), 0.01));
+	TestTrue(TEXT("Spawn 64"), SpawnLocalM(64).Equals(FVector(-90.0, -135.0, 110.0), 0.01));
+	TestTrue(TEXT("Spawn 255"), SpawnLocalM(255).Equals(FVector(-6.0, -65.0, 130.0), 0.01));
+
+	// Hangar interior: x[-140,180], y[-158,-42], floor z65, roof z144
+	constexpr double Radius = 4.0;
+	constexpr double ExitX = 180.0;
+	TSet<FIntVector> Lanes;
+	for (int32 Id = 0; Id < 64; ++Id)
+	{
+		const FVector Local = SpawnLocalM(Id);
+		Lanes.Add(FIntVector(FMath::RoundToInt(Local.Y), FMath::RoundToInt(Local.Z), 0));
+		TestTrue(*FString::Printf(TEXT("Spawn %d keeps 4 m clearance inside the hangar"), Id),
+			Local.X - Radius > -140.0 && Local.X + Radius < ExitX
+			&& Local.Y - Radius > -158.0 && Local.Y + Radius < -42.0
+			&& Local.Z - Radius > 65.0 && Local.Z + Radius < 144.0);
+	}
+	TestEqual(TEXT("The 64 spawns share 8 distinct (y,z) +X lanes, one per row"), Lanes.Num(), 8);
+
+	// Sphere proxies top out at z59 m, below every spawn row (z>=100 m)
+	for (int32 Id = 0; Id < 256; ++Id)
+	{
+		const FVector Start = AuroraHumanSpawnWorldCm(Id);
+		TestFalse(*FString::Printf(TEXT("Spawn %d is outside every carrier sphere and its +X path is clear"), Id),
+			SegmentHitsAny(Start, Start + FVector(300000.0, 0.0, 0.0), Chains));
+	}
 
 	const FVector BotSpawn = BastionBotSpawnWorldCm();
 	TestFalse(TEXT("Bastion bot spawn is outside every carrier sphere"), SegmentHitsAny(BotSpawn, BotSpawn + FVector(1.0, 0.0, 0.0), Chains));
-	TestFalse(TEXT("Line of sight from the human start to the bot spawn is clear"), SegmentHitsAny(Start, BotSpawn, Chains));
 
 	const FVector BastionBow = BastionTransform().TransformVector(FVector::ForwardVector);
 	TestTrue(TEXT("Bastion local +X points toward world -Y"), BastionBow.Equals(FVector(FMath::Cos(FMath::DegreesToRadians(72.0)), -FMath::Sin(FMath::DegreesToRadians(72.0)), 0.0), 1e-4));

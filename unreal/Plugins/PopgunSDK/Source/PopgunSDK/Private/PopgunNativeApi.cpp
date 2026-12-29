@@ -174,6 +174,13 @@ bool FPopgunNativeApi::Load(const FString& PluginBaseDir)
 		return false;
 	}
 
+	space_carrier_contact = reinterpret_cast<popgun_space_carrier_contact_fn>(
+		FPlatformProcess::GetDllExport(DllHandle, TEXT("popgun_space_carrier_contact")));
+	if (space_carrier_contact == nullptr)
+	{
+		UE_LOG(LogPopgunSDK, Warning, TEXT("popgun_ffi has no popgun_space_carrier_contact export; carrier hull prediction disabled."));
+	}
+
 	bLoaded = true;
 	UE_LOG(LogPopgunSDK, Log, TEXT("Loaded popgun_ffi (ABI v%u) from %s"), NativeAbi, *LoadedPath);
 	return true;
@@ -280,4 +287,5 @@ void FPopgunNativeApi::ResetPointers()
 	client_get_entities = nullptr;
 	client_get_net_stats = nullptr;
 	space_obstacles = nullptr;
+	space_carrier_contact = nullptr;
 }

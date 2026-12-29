@@ -912,7 +912,7 @@ void ASpaceArenaPawn::TriggerLocalDeath(const FVector& ExplosionPosCm)
 	bLocalDead = true;
 	ClientPlayerHp = 0.0f;
 	ClientPlayerShield = 0.0f;
-	RespawnTimer = 3.5f;
+	RespawnTimer = LocalRespawnDelaySec;
 	++Deaths;
 	DamageFlashAlpha = 1.0f;
 	CameraShake = 1.0f;

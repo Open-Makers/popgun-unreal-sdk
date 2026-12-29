@@ -54,6 +54,8 @@ struct POPGUNSDK_API FPopgunNativeApi
 	popgun_client_get_entities_fn client_get_entities = nullptr;
 	popgun_client_get_net_stats_fn client_get_net_stats = nullptr;
 	popgun_space_obstacles_fn space_obstacles = nullptr;
+	// Optional: absent in older native libraries.
+	popgun_space_carrier_contact_fn space_carrier_contact = nullptr;
 
 private:
 	FPopgunNativeApi() = default;

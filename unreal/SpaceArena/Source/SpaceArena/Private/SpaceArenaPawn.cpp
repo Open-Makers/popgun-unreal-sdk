@@ -15,6 +15,7 @@
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/Parse.h"
 #include "PopgunClientComponent.h"
+#include "PopgunNativeApi.h"
 #include "PopgunTypes.h"
 #include "SpaceArenaAudio.h"
 #include "SpaceArenaCli.h"
@@ -22,6 +23,7 @@
 #include "SpaceArenaMenu.h"
 #include "SpaceArenaVisuals.h"
 #include "UnrealClient.h"
+#include "popgun_coords_math.h"
 #include "HAL/PlatformApplicationMisc.h"
 #if PLATFORM_MAC
 #include "GameFramework/PlayerInput.h"
@@ -310,6 +312,91 @@ uint64 ASpaceArenaPawn::GetMacMouseEventCount() const
 #else
 	return 0;
 #endif
+}
+
+namespace
+{
+	bool IsCarriersMode(const UWorld* World)
+	{
+		const ASpaceArenaGameMode* Mode = World ? Cast<ASpaceArenaGameMode>(World->GetAuthGameMode()) : nullptr;
+		return Mode && Mode->IsCarriersLayout();
+	}
+
+	// Server carrier-hull contact for the step FromCm -> ToCm; Out* are UE cm / unit normal.
+	bool SweepCarrierHull(const FVector& FromCm, const FVector& ToCm, FVector& OutPosCm, FVector& OutNormal)
+	{
+		const popgun_space_carrier_contact_fn Contact = FPopgunNativeApi::Get().space_carrier_contact;
+		if (Contact == nullptr)
+		{
+			return false;
+		}
+		const PopgunVec3f From = popgun_ue_to_server_pos_m(FromCm.X, FromCm.Y, FromCm.Z);
+		const PopgunVec3f To = popgun_ue_to_server_pos_m(ToCm.X, ToCm.Y, ToCm.Z);
+		float Pos[3] = {};
+		float Normal[3] = {};
+		if (Contact(From.x, From.y, From.z, To.x, To.y, To.z, Pos, Normal) == 0)
+		{
+			return false;
+		}
+		const PopgunVec3d PosUe = popgun_server_to_ue_pos_cm(Pos[0], Pos[1], Pos[2]);
+		const PopgunVec3d NormalUe = popgun_server_to_ue_dir(Normal[0], Normal[1], Normal[2]);
+		OutPosCm = FVector(PosUe.x, PosUe.y, PosUe.z);
+		OutNormal = FVector(NormalUe.x, NormalUe.y, NormalUe.z);
+		return true;
+	}
+
+	// Drops only the velocity component pointing into the surface; tangential and departing motion stay.
+	void RemoveInwardVelocity(FVector& VelocityCm, const FVector& Normal)
+	{
+		VelocityCm -= Normal * FMath::Min(0.0, FVector::DotProduct(VelocityCm, Normal));
+	}
+
+	void StepPredictedPosition(bool bCarriers, FVector& SimPositionCm, FVector& VelocityCm, const FVector& StepCm)
+	{
+		FVector HitPosCm, HitNormal;
+		if (bCarriers && !StepCm.IsNearlyZero() && SweepCarrierHull(SimPositionCm, SimPositionCm + StepCm, HitPosCm, HitNormal))
+		{
+			SimPositionCm = HitPosCm;
+			RemoveInwardVelocity(VelocityCm, HitNormal);
+			return;
+		}
+		SimPositionCm += StepCm;
+	}
+
+	// Only the correction step Sim -> Sim + Error is tested; the Auth -> Sim chord may legally bend around the hull.
+	// If that step hits, the authoritative side decides: sweep Auth -> target and clip there, or accept a free target.
+	// Returns the delta actually applied to SimPositionCm.
+	FVector ResolveSoftCorrection(
+		bool bCarriers, const FVector& AuthoritativeCm, const FVector& SimPositionCm, FVector& VelocityCm, const FVector& ErrorCm)
+	{
+		if (!bCarriers || ErrorCm.IsNearlyZero())
+		{
+			return ErrorCm;
+		}
+		const FVector CorrectedCm = SimPositionCm + ErrorCm;
+		FVector HitPosCm, HitNormal;
+		if (!SweepCarrierHull(SimPositionCm, CorrectedCm, HitPosCm, HitNormal))
+		{
+			return ErrorCm;
+		}
+		if (!(CorrectedCm - AuthoritativeCm).IsNearlyZero() &&
+			SweepCarrierHull(AuthoritativeCm, CorrectedCm, HitPosCm, HitNormal))
+		{
+			RemoveInwardVelocity(VelocityCm, HitNormal);
+			return HitPosCm - SimPositionCm;
+		}
+		return ErrorCm;
+	}
+
+	void ClampVisualOffsetToHull(bool bCarriers, const FVector& SimPositionCm, FVector& VisualOffsetCm)
+	{
+		FVector HitPosCm, HitNormal;
+		if (bCarriers && !VisualOffsetCm.IsNearlyZero() &&
+			SweepCarrierHull(SimPositionCm, SimPositionCm + VisualOffsetCm, HitPosCm, HitNormal))
+		{
+			VisualOffsetCm = HitPosCm - SimPositionCm;
+		}
+	}
 }
 
 void ASpaceArenaPawn::LoadUserPreferences()
@@ -2016,8 +2103,10 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 		LocalVelocityCm += (DesiredWorldVelCm - LocalVelocityCm) * FMath::Min(1.0f, Response * SafeDt);
 		LocalVelocityCm = LocalVelocityCm.GetClampedToMaxSize(MaxSpeedCm);
 
-		SimPositionCm += LocalVelocityCm * SafeDt;
+		const bool bCarriers = GameMode && GameMode->IsCarriersLayout();
+		StepPredictedPosition(bCarriers, SimPositionCm, LocalVelocityCm, LocalVelocityCm * SafeDt);
 		VisualCorrectionOffsetCm *= FMath::Exp(-SafeDt * 12.0f);
+		ClampVisualOffsetToHull(bCarriers, SimPositionCm, VisualCorrectionOffsetCm);
 
 		if (World)
 		{
@@ -2208,6 +2297,7 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 	const float ServerTickHz = (NetStats.ServerTickHz > 0) ? static_cast<float>(NetStats.ServerTickHz) : 30.0f;
 	const double NowSec = World ? World->GetTimeSeconds() : 0.0;
 	TSet<int64> SeenRemoteIds;
+	const bool bCarriers = IsCarriersMode(World);
 
 	// First pass: locate local player team/id
 	for (const FPopgunEntity& Entity : Entities)
@@ -2231,12 +2321,15 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 			}
 			else if (bLocalDead && RespawnTimer <= 0.0f && Entity.bAlive)
 			{
-				if (const ASpaceArenaGameMode* CarrierMode = GetWorld() ? Cast<ASpaceArenaGameMode>(GetWorld()->GetAuthGameMode()) : nullptr)
+				if (bCarriers)
 				{
-					if (CarrierMode->IsCarriersLayout())
-					{
-						ShipQuat = FQuat::Identity;
-					}
+					ShipQuat = FQuat::Identity;
+					// Respawn must not inherit pre-death motion or history; the next reconcile re-seeds it.
+					bHasLocalPosition = false;
+					LocalVelocityCm = FVector::ZeroVector;
+					VisualCorrectionOffsetCm = FVector::ZeroVector;
+					PredictionHistoryHead = 0;
+					PredictionHistoryCount = 0;
 				}
 				bLocalDead = false;
 				RespawnTimer = 0.0f;
@@ -2302,11 +2395,13 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 				}
 				else
 				{
-					SimPositionCm += ErrorCm;
-					ShiftPredictionHistory(ErrorCm);
-					VisualCorrectionOffsetCm -= ErrorCm;
+					const FVector AppliedCm = ResolveSoftCorrection(bCarriers, Entity.PositionCm, SimPositionCm, LocalVelocityCm, ErrorCm);
+					SimPositionCm += AppliedCm;
+					ShiftPredictionHistory(AppliedCm);
+					VisualCorrectionOffsetCm -= AppliedCm;
 				}
 
+				ClampVisualOffsetToHull(bCarriers, SimPositionCm, VisualCorrectionOffsetCm);
 				const FVector RenderPosCm = SimPositionCm + VisualCorrectionOffsetCm;
 				if (!RenderPosCm.ContainsNaN())
 				{
@@ -2861,6 +2956,88 @@ bool FSpaceArenaViperCockpitAndChaseRegressionTest::RunTest(const FString& Param
 			AperturePlane->GetRelativeLocation().Equals(InitLoc, 0.0001f));
 	}
 
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FSpaceArenaCarrierHullPredictionTest,
+	"SpaceArena.Carriers.HullPrediction",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter
+)
+
+bool FSpaceArenaCarrierHullPredictionTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	const FPopgunNativeApi& Api = FPopgunNativeApi::Get();
+	if (!TestTrue(TEXT("popgun_ffi is loaded with popgun_space_carrier_contact"), Api.IsLoaded() && Api.space_carrier_contact != nullptr))
+	{
+		return false;
+	}
+
+	// v3 Aurora hangar: carrier origin UE (-950, 0, -450) m, interior y -158..-42, inboard wall y -42..-36, open exit at +X.
+	auto Hangar = [](double X, double Y, double Z) { return FVector(-950.0 + X, Y, -450.0 + Z) * 100.0; };
+	const FVector Inside = Hangar(0.0, -100.0, 100.0);
+	constexpr float Dt = 1.0f / 60.0f;
+
+	FVector Sim = Inside;
+	FVector Vel(25000.0, 0.0, 0.0);
+	StepPredictedPosition(true, Sim, Vel, Hangar(200.0, -100.0, 100.0) - Inside);
+	TestTrue(TEXT("Open +X exit is not blocked"), Sim.Equals(Hangar(200.0, -100.0, 100.0), 0.01) && Vel.X == 25000.0);
+
+	Sim = Inside;
+	Vel = FVector(25000.0, 25000.0, 0.0);
+	StepPredictedPosition(true, Sim, Vel, Hangar(0.0, -20.0, 100.0) - Inside);
+	TestTrue(TEXT("Step across the whole inboard wall stays on the hangar side"), Sim.Y < Hangar(0.0, -42.0, 0.0).Y);
+	TestTrue(TEXT("Inward velocity is removed, tangential kept"), FMath::IsNearlyZero(Vel.Y, 0.01) && Vel.X == 25000.0);
+
+	Sim = Inside;
+	Vel = FVector(25000.0, -25000.0, 0.0);
+	StepPredictedPosition(true, Sim, Vel, Vel * Dt);
+	TestTrue(TEXT("Departing velocity is untouched"), Vel.Equals(FVector(25000.0, -25000.0, 0.0), 0.01));
+
+	FVector HitPos, HitNormal;
+	TestTrue(TEXT("Zero step inside the ejection radius reports contact"),
+		SweepCarrierHull(Hangar(0.0, -40.0, 100.0), Hangar(0.0, -40.0, 100.0), HitPos, HitNormal));
+
+	// A correction that points through the wall must stop on the server's side.
+	Vel = FVector(0.0, 25000.0, 0.0);
+	const FVector ThroughWall = Hangar(0.0, -20.0, 100.0) - Inside;
+	const FVector Applied = ResolveSoftCorrection(true, Inside, Inside, Vel, ThroughWall);
+	TestTrue(TEXT("Soft correction keeps the server's side of the wall"), (Inside + Applied).Y < Hangar(0.0, -42.0, 0.0).Y);
+
+	// Legal path around the exit: the Auth -> Sim chord clips the hull, but the correction step itself is free.
+	const FVector AroundAuth = Hangar(170.0, -150.0, 100.0);
+	const FVector AroundSim = Hangar(200.0, -175.0, 100.0);
+	FVector AroundVel(1000.0, 2000.0, 0.0);
+	const FVector ZeroApplied = ResolveSoftCorrection(true, AroundAuth, AroundSim, AroundVel, FVector::ZeroVector);
+	TestTrue(TEXT("Zero correction is untouched and keeps velocity"),
+		ZeroApplied.IsZero() && AroundVel.Equals(FVector(1000.0, 2000.0, 0.0), 0.01));
+	const FVector SmallError(100.0, 0.0, 0.0);
+	const FVector SmallApplied = ResolveSoftCorrection(true, AroundAuth, AroundSim, AroundVel, SmallError);
+	TestTrue(TEXT("1m +X correction past the exit is applied in full without velocity change"),
+		SmallApplied.Equals(SmallError, 0.01) && AroundVel.Equals(FVector(1000.0, 2000.0, 0.0), 0.01));
+
+	// Sim sits on the wrong side of the wall; a correction back to the server's free side must not be vetoed.
+	const FVector WrongSideSim = Hangar(0.0, -20.0, 100.0);
+	FVector WrongSideVel(0.0, 25000.0, 0.0);
+	const FVector BackToServer = Inside - WrongSideSim;
+	const FVector BackApplied = ResolveSoftCorrection(true, Inside, WrongSideSim, WrongSideVel, BackToServer);
+	TestTrue(TEXT("Correction across the wall to the server's free side is allowed"),
+		BackApplied.Equals(BackToServer, 0.01));
+
+	FVector Offset = ThroughWall;
+	ClampVisualOffsetToHull(true, Inside, Offset);
+	TestTrue(TEXT("Visual smoothing cannot tunnel through the wall"), (Inside + Offset).Y < Hangar(0.0, -42.0, 0.0).Y);
+
+	Sim = Inside;
+	Vel = FVector(0.0, 25000.0, 0.0);
+	const FVector LegacyStep = Hangar(0.0, -20.0, 100.0) - Inside;
+	StepPredictedPosition(false, Sim, Vel, LegacyStep);
+	Offset = LegacyStep;
+	ClampVisualOffsetToHull(false, Inside, Offset);
+	TestTrue(TEXT("Legacy layout ignores the hull"),
+		Sim.Equals(Inside + LegacyStep, 0.01) && Vel.Y == 25000.0 && Offset.Equals(LegacyStep, 0.01)
+		&& ResolveSoftCorrection(false, Inside, Inside, Vel, LegacyStep).Equals(LegacyStep, 0.01));
 	return true;
 }
 

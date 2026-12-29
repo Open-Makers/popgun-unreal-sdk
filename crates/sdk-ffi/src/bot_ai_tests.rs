@@ -1626,10 +1626,6 @@ fn carriers_bots_converge_on_human_without_entering_hulls() {
     }
     assert_eq!(bots[0].obstacles(), carriers_obstacles().as_slice());
 
-    let hulls: Vec<_> = carriers_obstacles()
-        .into_iter()
-        .filter(|o| o.is_station)
-        .collect();
     let entities = |sim: &Sim<SpaceRules>| -> Vec<DecodedEntity> {
         std::iter::once(&human)
             .chain(bot_ids.iter())
@@ -1671,10 +1667,10 @@ fn carriers_bots_converge_on_human_without_entering_hulls() {
                 [me.x, me.y, me.z],
                 [snap[0].x, snap[0].y, snap[0].z],
             )));
-            for h in &hulls {
-                let d = v_len(v_sub([me.x, me.y, me.z], h.center));
-                deepest_hull_overlap = deepest_hull_overlap.max(h.radius - d);
-            }
+            // Flight collides with exact hull boxes; the coarse spheres only steer the AI.
+            deepest_hull_overlap = deepest_hull_overlap.max(
+                rules_space::carriers::hull_penetration([me.x, me.y, me.z], 4.0),
+            );
         }
         sim.tick(inputs);
     }
@@ -1684,7 +1680,7 @@ fn carriers_bots_converge_on_human_without_entering_hulls() {
     );
     assert!(
         deepest_hull_overlap < 1.0,
-        "bots must not penetrate hull spheres, overlap {deepest_hull_overlap}"
+        "bots must not penetrate hull boxes, overlap {deepest_hull_overlap}"
     );
 }
 

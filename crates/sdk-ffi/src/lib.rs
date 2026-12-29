@@ -497,6 +497,73 @@ pub unsafe extern "C" fn popgun_space_obstacles(
     }
 }
 
+/// Resolves one ship step `from -> to` (server metres) against the carrier hulls with the same
+/// routine as the authoritative server step. Stateless: touches no client or world state.
+///
+/// Returns 1 on contact and writes the pushed-out position and the unit hull normal (server
+/// axes); returns 0 on a free step, null/non-finite input, panic, or without `genre-space`.
+///
+/// # Safety
+/// `out_pos_xyz` and `out_normal_xyz` must each be null or valid for writing 3 `f32`.
+#[cfg(not(target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn popgun_space_carrier_contact(
+    from_x: f32,
+    from_y: f32,
+    from_z: f32,
+    to_x: f32,
+    to_y: f32,
+    to_z: f32,
+    out_pos_xyz: *mut f32,
+    out_normal_xyz: *mut f32,
+) -> u8 {
+    #[cfg(feature = "genre-space")]
+    {
+        let coords = [from_x, from_y, from_z, to_x, to_y, to_z];
+        if out_pos_xyz.is_null()
+            || out_normal_xyz.is_null()
+            || !coords.iter().all(|c| c.is_finite())
+        {
+            return 0;
+        }
+        catch_unwind(AssertUnwindSafe(|| {
+            let from: [f32; 3] = [from_x, from_y, from_z];
+            let to: [f32; 3] = [to_x, to_y, to_z];
+            let Some(hit) = rules_space::resolve_carrier_contact(
+                from.into(),
+                to.into(),
+                rules_space::DEFAULT_SHIP_RADIUS,
+            ) else {
+                return 0;
+            };
+            unsafe {
+                out_pos_xyz
+                    .cast::<[f32; 3]>()
+                    .write_unaligned(hit.position.into());
+                out_normal_xyz
+                    .cast::<[f32; 3]>()
+                    .write_unaligned(hit.normal.into());
+            }
+            1
+        }))
+        .unwrap_or(0)
+    }
+    #[cfg(not(feature = "genre-space"))]
+    {
+        let _ = (
+            from_x,
+            from_y,
+            from_z,
+            to_x,
+            to_y,
+            to_z,
+            out_pos_xyz,
+            out_normal_xyz,
+        );
+        0
+    }
+}
+
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 unsafe fn ffi_connect_pump(client: *mut PopgunClient) -> u8 {
     if client.is_null() {

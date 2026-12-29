@@ -165,6 +165,29 @@ fn default_out_of_bounds_secs() -> f32 {
     15.0
 }
 
+/// Ship collision radius in metres used by `SpaceConfig::default()` and client prediction.
+pub const DEFAULT_SHIP_RADIUS: f32 = 4.0;
+
+/// Result of resolving one carrier-hull contact along a ship step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CarrierContact {
+    /// Unit hull surface normal in server axes, pointing out of the hull.
+    pub normal: Vec3,
+    /// Ship position after being pushed out of every hull, in server metres.
+    pub position: Vec3,
+}
+
+/// Resolves the first carrier-hull contact of segment `[from, to]` for a ship of `radius`.
+/// Shared by the authoritative step and client prediction so both stay bit-identical.
+pub fn resolve_carrier_contact(from: Vec3, to: Vec3, radius: f32) -> Option<CarrierContact> {
+    let hit = carriers::sweep_hulls(from, to, radius)?;
+    let contact = from + (to - from) * hit.t;
+    Some(CarrierContact {
+        normal: hit.normal,
+        position: carriers::separate_from_hulls(contact + hit.normal * (hit.depth + 0.25), radius),
+    })
+}
+
 impl Default for SpaceConfig {
     fn default() -> Self {
         Self {
@@ -173,7 +196,7 @@ impl Default for SpaceConfig {
             thrust_accel: 120.0,
             rot_speed: 2.2,
             damping: 2.5,
-            ship_radius: 4.0,
+            ship_radius: DEFAULT_SHIP_RADIUS,
             laser_damage: 25.0,
             laser_range: 400.0,
             laser_cooldown: 0.25,
@@ -576,6 +599,41 @@ fn sphere_sweep_hit(a: Vec3, b: Vec3, center: Vec3, radius: f32) -> Option<(f32,
     ))
 }
 
+const RESTITUTION: f32 = 0.72;
+const TANGENTIAL_FRICTION: f32 = 0.12;
+const MIN_BOUNCE_SPEED: f32 = 6.0;
+/// Normal impact speed (m/s) up to which hull contact is harmless.
+const CRASH_SAFE_SPEED: f32 = 25.0;
+/// Normal impact speed (m/s) that destroys a full-health ship.
+const CRASH_LETHAL_SPEED: f32 = 200.0;
+
+/// Velocity after bouncing off a surface with unit `normal`, and the normal impact speed.
+fn bounce_velocity(vel: Vec3, normal: Vec3) -> (Vec3, f32) {
+    let vn = vel.dot(normal);
+    let impact_speed = (-vn).max(0.0);
+    let vt = vel - normal * vn;
+    let out = (impact_speed * RESTITUTION).max(MIN_BOUNCE_SPEED);
+    (
+        vt * (1.0 - TANGENTIAL_FRICTION) + normal * out,
+        impact_speed,
+    )
+}
+
+/// Raw damage for a hull crash: zero up to the safe speed, quadratic to the full shield+hull
+/// capacity, lethal from `CRASH_LETHAL_SPEED`.
+fn crash_damage(impact_speed: f32, cfg: &SpaceConfig) -> f32 {
+    if impact_speed <= CRASH_SAFE_SPEED {
+        return 0.0;
+    }
+    let capacity = cfg.max_shield / cfg.shield_damage_mult.max(1e-4)
+        + cfg.max_hull / cfg.hull_damage_mult.max(1e-4);
+    if impact_speed >= CRASH_LETHAL_SPEED {
+        return capacity + 1.0;
+    }
+    let k = (impact_speed - CRASH_SAFE_SPEED) / (CRASH_LETHAL_SPEED - CRASH_SAFE_SPEED);
+    capacity * k * k
+}
+
 fn apply_damage(victim: &mut Ship, raw_damage: f32, cfg: &SpaceConfig) -> (f32, f32, bool, bool) {
     let shield_before = victim.shield;
     let mut remaining = raw_damage.max(0.0);
@@ -881,20 +939,46 @@ impl GameRules for SpaceRules {
             let next_pos = prev_pos + vel * dt;
 
             // Swept-segment CCD collision against asteroids/stations with physical angle & speed bounce.
-            const RESTITUTION: f32 = 0.72;
-            const TANGENTIAL_FRICTION: f32 = 0.12;
             let mut collided_pos = next_pos;
+            if cfg.carriers_spawns {
+                // Carrier hulls collide through exact boxes; one bounce per tick.
+                if let Some(hit) = resolve_carrier_contact(prev_pos, next_pos, cfg.ship_radius) {
+                    let (bounced, impact_speed) = bounce_velocity(vel, hit.normal);
+                    vel = bounced;
+                    collided_pos = hit.position;
+                    ship.collision_stun = ship
+                        .collision_stun
+                        .max(((impact_speed / cfg.max_speed) * 0.45).clamp(0.12, 0.55));
+                    ctx.events.push(SpaceEvent::Collision {
+                        player: id,
+                        impact_speed,
+                    });
+                    let raw = crash_damage(impact_speed, cfg);
+                    if raw > 0.0 && !in_safe_zone(collided_pos, &cfg.safe_zones) {
+                        let (_, _, broke, dead) = apply_damage(ship, raw, cfg);
+                        if broke {
+                            ctx.events.push(SpaceEvent::ShieldBroken { victim: id });
+                        }
+                        if dead {
+                            destroy_ship(id, None, ship, ctx.world, cfg, ctx.events);
+                        }
+                    }
+                }
+            }
+            if !ship.alive {
+                continue;
+            }
             for obs in &cfg.obstacles {
+                if cfg.carriers_spawns && obs.is_station {
+                    continue;
+                }
                 let center = Vec3::from(obs.center);
                 let min_r = obs.radius + cfg.ship_radius;
                 if let Some((t_hit, normal)) =
                     sphere_sweep_hit(prev_pos, collided_pos, center, min_r)
                 {
-                    let vn = vel.dot(normal);
-                    let impact_speed = (-vn).max(0.0);
-                    let vt = vel - normal * vn;
-                    let v_out_n = (impact_speed * RESTITUTION).max(6.0);
-                    vel = vt * (1.0 - TANGENTIAL_FRICTION) + normal * v_out_n;
+                    let (bounced, impact_speed) = bounce_velocity(vel, normal);
+                    vel = bounced;
 
                     let remaining_dt = (1.0 - t_hit) * dt;
                     let bounced = center + normal * (min_r + 0.25) + vel * remaining_dt;
@@ -1253,6 +1337,24 @@ pub fn read_entity(r: &mut sim::FieldReader<'_>) -> Option<EntityFields> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn carrier_contact_stops_ship_at_v3_hangar_side_wall() {
+        // Start inside the hangar and cross the v3 inboard wall (carrier-local y = -42), in server axes.
+        let from = Vec3::new(-100.0, -350.0, 950.0);
+        let to = Vec3::new(-30.0, -350.0, 950.0);
+        let hit = resolve_carrier_contact(from, to, DEFAULT_SHIP_RADIUS).expect("side wall");
+        assert!(hit.normal.distance(-Vec3::X) < 1e-4, "{:?}", hit.normal);
+        // Wall at x = -42 minus ship radius (4) and 0.25 skin.
+        assert!((hit.position.x + 46.25).abs() < 1e-3, "{:?}", hit.position);
+        assert!(resolve_carrier_contact(hit.position, hit.position, DEFAULT_SHIP_RADIUS).is_none());
+        // Zero-length step already embedded in a hull is still resolved and ejected.
+        let buried = Vec3::new(-100.0, -303.0, 950.0);
+        let out = resolve_carrier_contact(buried, buried, DEFAULT_SHIP_RADIUS).expect("embedded");
+        assert!(resolve_carrier_contact(out.position, out.position, DEFAULT_SHIP_RADIUS).is_none());
+        // Open air far from any hull.
+        assert!(resolve_carrier_contact(Vec3::ZERO, Vec3::X, DEFAULT_SHIP_RADIUS).is_none());
+    }
+
     use sim::Sim;
 
     use super::*;
@@ -1678,6 +1780,116 @@ mod tests {
             )));
             assert_eq!(sim.state.ship_of(p).unwrap().orientation, Quat::IDENTITY);
         }
+    }
+
+    /// Aurora-local point and heading as server position, velocity direction and orientation.
+    fn fly_at_hull(
+        sim: &mut Sim<SpaceRules>,
+        from_local: [f32; 3],
+        dir_local: [f32; 3],
+        speed: f32,
+    ) -> Vec<SpaceEvent> {
+        let dir_server = Vec3::new(dir_local[1], dir_local[2], -dir_local[0]).normalize();
+        let e = sim.state.ship_of(ALICE).unwrap().entity;
+        sim.world.get_mut(e).unwrap().position = carriers::aurora_to_server(from_local);
+        sim.world.get_mut(e).unwrap().velocity = dir_server * speed;
+        let ship = sim.state.ships.get_mut(&ALICE).unwrap();
+        ship.orientation = Quat::from_rotation_arc(-Vec3::Z, dir_server);
+        let input = SpaceInput {
+            thrust_z: 127,
+            ..SpaceInput::default()
+        };
+        let mut events = Vec::new();
+        for _ in 0..60 {
+            events.extend(sim.tick(BTreeMap::from([(ALICE, input)])));
+            if events
+                .iter()
+                .any(|ev| matches!(ev, SpaceEvent::Collision { .. }))
+            {
+                break;
+            }
+        }
+        events
+    }
+
+    #[test]
+    fn carriers_head_on_hull_ram_is_lethal_and_respawns_in_the_hangar() {
+        let mut sim = carriers_sim();
+        join_named(&mut sim, ALICE, "Pilot");
+        let events = fly_at_hull(&mut sim, [1700.0, 0.0, -10.0], [-1.0, 0.0, 0.0], 250.0);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, SpaceEvent::Destroyed { victim, .. } if *victim == ALICE))
+        );
+        let mut respawned = None;
+        for _ in 0..200 {
+            for ev in sim.tick(BTreeMap::new()) {
+                if let SpaceEvent::Respawned { player, position } = ev {
+                    respawned = Some((player, position));
+                }
+            }
+        }
+        assert_eq!(respawned, Some((ALICE, carriers::human_spawn(ALICE.0))));
+    }
+
+    #[test]
+    fn carriers_glancing_hull_contact_is_harmless_and_moderate_impact_hurts() {
+        let mut sim = carriers_sim();
+        join_named(&mut sim, ALICE, "Pilot");
+        // Flank at x=500, ~6 degrees off parallel: normal speed well under the safe limit.
+        let events = fly_at_hull(&mut sim, [300.0, 300.0, -20.0], [1.0, -0.09, 0.0], 200.0);
+        let impact = events
+            .iter()
+            .find_map(|e| match e {
+                SpaceEvent::Collision { impact_speed, .. } => Some(*impact_speed),
+                _ => None,
+            })
+            .expect("flank contact");
+        assert!(impact <= 25.0, "{impact}");
+        let ship = sim.state.ship_of(ALICE).unwrap();
+        assert!(ship.alive && ship.shield == 100.0 && ship.hull == 100.0);
+
+        let mut sim = carriers_sim();
+        join_named(&mut sim, ALICE, "Pilot");
+        let events = fly_at_hull(&mut sim, [500.0, 290.0, -20.0], [0.0, -1.0, 0.0], 100.0);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, SpaceEvent::Collision { .. }))
+        );
+        let ship = sim.state.ship_of(ALICE).unwrap();
+        assert!(ship.alive && ship.shield < 100.0, "{}", ship.shield);
+    }
+
+    #[test]
+    fn carriers_mode_hull_flight_ignores_sphere_proxies_but_keeps_asteroids() {
+        let mut sim = carriers_sim();
+        join_named(&mut sim, ALICE, "Pilot");
+        // Inside a coarse sphere but outside the real hull boxes: no contact.
+        let events = fly_at_hull(&mut sim, [1200.0, 100.0, -130.0], [0.0, 0.0, -1.0], 10.0);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, SpaceEvent::Collision { .. }))
+        );
+
+        let rock = carriers::carriers_obstacles()
+            .into_iter()
+            .find(|o| !o.is_station)
+            .unwrap();
+        let e = sim.state.ship_of(ALICE).unwrap().entity;
+        let c = Vec3::from(rock.center);
+        sim.world.get_mut(e).unwrap().position = c + Vec3::new(rock.radius + 12.0, 0.0, 0.0);
+        sim.world.get_mut(e).unwrap().velocity = Vec3::new(-150.0, 0.0, 0.0);
+        let mut hit = false;
+        for _ in 0..10 {
+            hit |= sim
+                .tick(BTreeMap::new())
+                .iter()
+                .any(|ev| matches!(ev, SpaceEvent::Collision { .. }));
+        }
+        assert!(hit);
     }
 
     #[test]

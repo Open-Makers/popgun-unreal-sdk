@@ -5,6 +5,10 @@
 #include "Engine/Font.h"
 #include "Engine/Texture2D.h"
 #include "Engine/World.h"
+#include "Fonts/FontMeasure.h"
+#include "Fonts/SlateFontInfo.h"
+#include "Framework/Application/SlateApplication.h"
+#include "Rendering/SlateRenderer.h"
 #include "GameFramework/PlayerController.h"
 #include "Misc/AutomationTest.h"
 #include "PopgunClientComponent.h"
@@ -253,6 +257,238 @@ namespace
 		bOutVisible = false;
 		return PreferredPos;
 	}
+
+	constexpr float DeathFadeInSec = 0.18f;
+	constexpr float DeathDimAlpha = 0.60f;
+	constexpr float DeathTitleHeightPx = 58.0f;
+	constexpr float DeathSubtitleHeightPx = 24.0f;
+	constexpr float DeathLineWidthPx = 324.0f;
+	constexpr float AlertHeightPx = 22.0f;
+	constexpr float AlertPitchPx = 36.0f;
+	constexpr float MissileAlertFadeOutSec = 0.30f;
+	constexpr float OverdriveFadeOutSec = 0.40f;
+
+	const FLinearColor AlertIceWhite(0.90f, 0.97f, 1.0f);
+	const FLinearColor IceCyan(0.62f, 0.95f, 1.0f);
+	const FLinearColor CoolCyan(0.30f, 0.86f, 1.0f);
+	const FLinearColor AlertAmber(1.0f, 0.76f, 0.28f);
+	const FLinearColor AlertWarning(1.0f, 0.52f, 0.26f);
+
+	struct FHudAlert
+	{
+		FString Text;
+		FLinearColor Color;
+		float Alpha = 1.0f;
+	};
+
+	struct FAlertStack
+	{
+		int32 VisibleCount = 0;
+		float FirstY = 0.0f;
+	};
+
+	struct FDeathLayout
+	{
+		float TitleY = 0.0f;
+		float SubtitleY = 0.0f;
+		float LineY = 0.0f;
+		float LineW = 0.0f;
+		float LineThickness = 0.0f;
+	};
+
+	float ComputeRespawnElapsedSec(float RespawnTimer)
+	{
+		return FMath::Clamp(ASpaceArenaPawn::LocalRespawnDelaySec - RespawnTimer, 0.0f, ASpaceArenaPawn::LocalRespawnDelaySec);
+	}
+
+	float ComputeDeathFadeAlpha(float RespawnTimer)
+	{
+		return FMath::Clamp(ComputeRespawnElapsedSec(RespawnTimer) / DeathFadeInSec, 0.0f, 1.0f);
+	}
+
+	// Full once the local timer ran out, while the HUD still waits for the server to confirm the respawn.
+	float ComputeRespawnProgress(float RespawnTimer)
+	{
+		return ComputeRespawnElapsedSec(RespawnTimer) / ASpaceArenaPawn::LocalRespawnDelaySec;
+	}
+
+	FString FormatRespawnLabel(float RespawnTimer)
+	{
+		if (RespawnTimer <= 0.0f)
+		{
+			return TEXT("RESPAWNING");
+		}
+		const float ShownSec = FMath::Max(0.1f, FMath::CeilToFloat(RespawnTimer * 10.0f) / 10.0f);
+		return FString::Printf(TEXT("RESPAWN IN %.1fs"), ShownSec);
+	}
+
+	FDeathLayout ComputeDeathLayout(float CanvasW, float CanvasH, float S, float TitleH, float SubtitleH)
+	{
+		const float TitleGap = 14.0f * S;
+		const float LineGap = 18.0f * S;
+		FDeathLayout Out;
+		Out.LineThickness = FMath::Max(1.0f, FMath::RoundToFloat(2.0f * S));
+		Out.LineW = FMath::Min(DeathLineWidthPx * S, CanvasW * 0.8f);
+		const float GroupH = TitleH + TitleGap + SubtitleH + LineGap + Out.LineThickness;
+		Out.TitleY = FMath::RoundToFloat(CanvasH * 0.48f - GroupH * 0.5f);
+		Out.SubtitleY = Out.TitleY + TitleH + TitleGap;
+		Out.LineY = Out.SubtitleY + SubtitleH + LineGap;
+		return Out;
+	}
+
+	// Active alerts stack downward from Top; lowest-priority ones are dropped unless the last one's full box ends above Bottom.
+	FAlertStack ComputeAlertStack(float Top, float Bottom, float Height, float Pitch, int32 Count)
+	{
+		FAlertStack Out;
+		Out.FirstY = Top;
+		if (Count <= 0 || Pitch <= 0.0f || Bottom - Top < Height)
+		{
+			return Out;
+		}
+		Out.VisibleCount = FMath::Min(FMath::FloorToInt((Bottom - Top - Height) / Pitch) + 1, Count);
+		return Out;
+	}
+
+	float ComputeAlertMaxWidth(float CanvasW, const FViperOpticalLayout& Optical, float S)
+	{
+		float MaxW = CanvasW * 0.8f;
+		if (Optical.bValid)
+		{
+			const float Cx = CanvasW * 0.5f;
+			const float HalfFree = FMath::Min(Cx - Optical.LeftPanel.MaxX, Optical.RightPanel.MinX - Cx);
+			MaxW = FMath::Min(MaxW, FMath::Max(120.0f * S, 2.0f * HalfFree - 16.0f * S));
+		}
+		return MaxW;
+	}
+
+	float ComputeAlertCorridorBottom(float CanvasH)
+	{
+		const float RingRadius = FMath::Clamp(CanvasH * 0.185f, 96.0f, 220.0f);
+		return CanvasH * 0.5f - RingRadius - 12.0f;
+	}
+
+	// Clear of the top bar and the target marker labels above the reticle ring.
+	float ComputeAlertCorridorTop(float S)
+	{
+		return 120.0f * S;
+	}
+
+	void DrawCenteredShadowedText(AHUD& Hud, UCanvas* Canvas, UFont* Font, const FString& Str, float CenterX, float Y, float Scale, const FLinearColor& Color, float ShadowPx)
+	{
+		float W = 0.0f;
+		float H = 0.0f;
+		Canvas->StrLen(Font, Str, W, H);
+		const float X = FMath::RoundToFloat(CenterX - W * Scale * 0.5f);
+		Y = FMath::RoundToFloat(Y);
+		Hud.DrawText(Str, FLinearColor(0.0f, 0.0f, 0.0f, 0.85f * Color.A), X + ShadowPx, Y + ShadowPx, Font, Scale);
+		Hud.DrawText(Str, Color, X, Y, Font, Scale);
+	}
+
+	// Plain engine-font path so critical text stays visible when the runtime Roboto or Slate is unavailable.
+	float DrawFallbackCenteredText(UCanvas* Canvas, const FString& Str, bool bBold, float HeightPx, float MaxWidth, float CenterX, float Y, const FLinearColor& Color)
+	{
+		UFont* Font = (bBold || HeightPx >= 28.0f) ? GEngine->GetLargeFont() : GEngine->GetSmallFont();
+		if (Font == nullptr)
+		{
+			return 0.0f;
+		}
+		float W = 0.0f;
+		float H = 0.0f;
+		Canvas->StrLen(Font, Str, W, H);
+		if (W <= 0.0f || H <= 0.0f)
+		{
+			return 0.0f;
+		}
+		float Scale = HeightPx / H;
+		if (W * Scale > MaxWidth)
+		{
+			Scale = MaxWidth / W;
+		}
+		const float Width = W * Scale;
+		FCanvasTextItem Item(FVector2D(FMath::RoundToFloat(CenterX - Width * 0.5f), FMath::RoundToFloat(Y)), FText::FromString(Str), Font, Color);
+		Item.Scale = FVector2D(Scale, Scale);
+		Item.EnableShadow(FLinearColor(0.0f, 0.0f, 0.0f, 0.85f * Color.A), FVector2D(1.0f, 1.0f));
+		Canvas->DrawItem(Item);
+		return Width;
+	}
+
+	// Draws one whole tracked string centered on CenterX with a dark outline; shrinks it to fit MaxWidth. Returns the drawn width.
+	float DrawTrackedCenteredText(UCanvas* Canvas, const FString& Str, bool bBold, float HeightPx, float TrackingEm, float MaxWidth, float CenterX, float Y, const FLinearColor& Color)
+	{
+		// Canvas text only renders UFont-backed Slate fonts; the engine's runtime Roboto is loaded once (a failed load is not retried per frame).
+		static TWeakObjectPtr<UFont> RuntimeFont;
+		static bool bRuntimeFontLoadAttempted = false;
+		if (!RuntimeFont.IsValid() && !bRuntimeFontLoadAttempted)
+		{
+			bRuntimeFontLoadAttempted = true;
+			RuntimeFont = LoadObject<UFont>(nullptr, TEXT("/Engine/EngineFonts/Roboto.Roboto"));
+		}
+		if (!RuntimeFont.IsValid() || !FSlateApplication::IsInitialized() || FSlateApplication::Get().GetRenderer() == nullptr)
+		{
+			return DrawFallbackCenteredText(Canvas, Str, bBold, HeightPx, MaxWidth, CenterX, Y, Color);
+		}
+		const TSharedRef<FSlateFontMeasure> Measure = FSlateApplication::Get().GetRenderer()->GetFontMeasureService();
+		FSlateFontInfo Font(RuntimeFont.Get(), FMath::Max(6, FMath::RoundToInt(HeightPx * 0.75f)), bBold ? "Bold" : "Regular");
+		// FCanvasTextItem ignores FSlateFontInfo::LetterSpacing, so tracking goes through HorizSpacingAdjust (pixels, added after every glyph).
+		const auto MeasureTracked = [&](float& OutTrackingPx)
+		{
+			OutTrackingPx = Font.Size * (96.0f / 72.0f) * TrackingEm;
+			return Measure->Measure(Str, Font).X + OutTrackingPx * (Str.Len() - 1);
+		};
+		float TrackingPx = 0.0f;
+		float Width = MeasureTracked(TrackingPx);
+		if (Width > MaxWidth && Width > 0.0f)
+		{
+			Font.Size = FMath::Max(6, FMath::FloorToInt(Font.Size * MaxWidth / Width));
+			Width = MeasureTracked(TrackingPx);
+		}
+
+		FCanvasTextItem Item(FVector2D(FMath::RoundToFloat(CenterX - Width * 0.5f), FMath::RoundToFloat(Y)), FText::FromString(Str), Font, Color);
+		Item.bCentreX = false;
+		Item.bCentreY = false;
+		Item.HorizSpacingAdjust = TrackingPx;
+		Item.bOutlined = true;
+		Item.OutlineColor = FLinearColor(0.0f, 0.0f, 0.0f, 0.85f * Color.A);
+		Canvas->DrawItem(Item);
+		return Width;
+	}
+
+	// Cinematic death card: dim over the live scene, tracked title, countdown and a thin progress line.
+	void DrawDeathScreen(AHUD& Hud, UCanvas* Canvas, float S, float RespawnTimer)
+	{
+		const float W = Canvas->SizeX;
+		const float H = Canvas->SizeY;
+		const float Fade = ComputeDeathFadeAlpha(RespawnTimer);
+		Hud.DrawRect(FLinearColor(0.012f, 0.030f, 0.070f, DeathDimAlpha * Fade), 0.0f, 0.0f, W, H);
+
+		const FDeathLayout Layout = ComputeDeathLayout(W, H, S, DeathTitleHeightPx * S, DeathSubtitleHeightPx * S);
+		const float Cx = W * 0.5f;
+		DrawTrackedCenteredText(Canvas, TEXT("SHIP DESTROYED"), true, DeathTitleHeightPx * S, 0.16f, W * 0.9f, Cx, Layout.TitleY, FLinearColor(AlertIceWhite.R, AlertIceWhite.G, AlertIceWhite.B, Fade));
+		DrawTrackedCenteredText(Canvas, FormatRespawnLabel(RespawnTimer), false, DeathSubtitleHeightPx * S, 0.14f, W * 0.9f, Cx, Layout.SubtitleY, FLinearColor(IceCyan.R, IceCyan.G, IceCyan.B, 0.92f * Fade));
+
+		const float LineX = FMath::RoundToFloat(Cx - Layout.LineW * 0.5f);
+		const float Progress = ComputeRespawnProgress(RespawnTimer);
+		Hud.DrawRect(FLinearColor(CoolCyan.R, CoolCyan.G, CoolCyan.B, 0.18f * Fade), LineX, Layout.LineY, Layout.LineW, Layout.LineThickness);
+		Hud.DrawRect(FLinearColor(CoolCyan.R, CoolCyan.G, CoolCyan.B, 0.95f * Fade), LineX, Layout.LineY, Layout.LineW * Progress, Layout.LineThickness);
+	}
+
+	void DrawAlertStack(AHUD& Hud, UCanvas* Canvas, float S, const FViperOpticalLayout& Optical, const TArray<FHudAlert>& Alerts)
+	{
+		const float Pitch = AlertPitchPx * S;
+		const FAlertStack Stack = ComputeAlertStack(ComputeAlertCorridorTop(S), ComputeAlertCorridorBottom(Canvas->SizeY), AlertHeightPx * S, Pitch, Alerts.Num());
+		const float MaxW = ComputeAlertMaxWidth(Canvas->SizeX, Optical, S);
+		const float Cx = Canvas->SizeX * 0.5f;
+
+		for (int32 i = 0; i < Stack.VisibleCount; ++i)
+		{
+			const FHudAlert& Alert = Alerts[i];
+			const float Y = Stack.FirstY + Pitch * i;
+			const FLinearColor Col(Alert.Color.R, Alert.Color.G, Alert.Color.B, Alert.Alpha);
+			const float TextW = DrawTrackedCenteredText(Canvas, Alert.Text, true, AlertHeightPx * S, 0.06f, MaxW, Cx, Y, Col);
+			const float DetailW = FMath::Min(TextW, 160.0f * S) * 0.6f;
+			Hud.DrawRect(FLinearColor(Col.R, Col.G, Col.B, 0.45f * Alert.Alpha), FMath::RoundToFloat(Cx - DetailW * 0.5f), FMath::RoundToFloat(Y + AlertHeightPx * S + 4.0f * S), DetailW, FMath::Max(1.0f, FMath::RoundToFloat(S)));
+		}
+	}
 }
 
 void ASpaceArenaHud::DrawHUD()
@@ -277,6 +513,16 @@ void ASpaceArenaHud::DrawHUD()
 
 	if (Pawn->IsMenuVisible())
 	{
+		if (Pawn->IsTelemetryVisible())
+		{
+			DrawTelemetry(Pawn, Client, SmallFont, S);
+		}
+		return;
+	}
+
+	if (Pawn->IsLocalDead())
+	{
+		DrawDeathScreen(*this, Canvas, S, Pawn->GetRespawnTimer());
 		if (Pawn->IsTelemetryVisible())
 		{
 			DrawTelemetry(Pawn, Client, SmallFont, S);
@@ -578,8 +824,7 @@ void ASpaceArenaHud::DrawTargetBracketsAndLeadPip(
 				if (!bUsing3DCockpit)
 				{
 					const FString TargetLabel = FString::Printf(TEXT("[TGT] %s  %.0fm"), *Pawn->GetRemoteShipDisplayName(Entity.Id), DistM);
-					DrawText(TargetLabel, TextShadowColor, X - HalfBox + 1.0f, Y - HalfBox - 29.0f * S + 1.0f, Font, 0.90f * S);
-					DrawText(TargetLabel, TargetAccent, X - HalfBox, Y - HalfBox - 29.0f * S, Font, 0.90f * S);
+					DrawCenteredShadowedText(*this, Canvas, Font, TargetLabel, X, Y - HalfBox - 29.0f * S, 0.90f * S, TargetAccent, 1.0f);
 
 					const float TargetSpdMps = Disp.VelocityCm.ContainsNaN() ? 0.0f : (Disp.VelocityCm.Size() * 0.01f);
 					const bool bMatched = Pawn->IsMatchingTargetSpeed();
@@ -587,8 +832,7 @@ void ASpaceArenaHud::DrawTargetBracketsAndLeadPip(
 						? FString::Printf(TEXT("%.0f m/s [MATCH]"), TargetSpdMps)
 						: FString::Printf(TEXT("%.0f m/s"), TargetSpdMps);
 					const FLinearColor SpdCol = bMatched ? MatchCyan : TargetAccent;
-					DrawText(SpdLabel, TextShadowColor, X - HalfBox + 1.0f, Y + HalfBox + 7.0f * S + 1.0f, Font, 0.88f * S);
-					DrawText(SpdLabel, SpdCol, X - HalfBox, Y + HalfBox + 7.0f * S, Font, 0.88f * S);
+					DrawCenteredShadowedText(*this, Canvas, Font, SpdLabel, X, Y + HalfBox + 7.0f * S, 0.88f * S, SpdCol, 1.0f);
 				}
 			}
 			else if (!bBracketHitsPanel)
@@ -668,7 +912,7 @@ void ASpaceArenaHud::DrawTargetBracketsAndLeadPip(
 						DrawDiamond(X, Y, (HalfBox + 17.0f * S) * Pulse, FLinearColor(1.0f, 0.40f, 0.20f, 0.85f), 1.6f * S);
 						if (!bUsing3DCockpit)
 						{
-							DrawText(TEXT("MISSILE LOCK"), LockRed, X - 44.0f * S, Y - HalfBox - 46.0f * S, Font, 0.95f * S);
+							DrawCenteredShadowedText(*this, Canvas, Font, TEXT("MISSILE LOCK"), X, Y - HalfBox - 46.0f * S, 0.95f * S, LockRed, 1.0f);
 						}
 					}
 					else
@@ -678,9 +922,9 @@ void ASpaceArenaHud::DrawTargetBracketsAndLeadPip(
 						DrawDiamond(X, Y, LockR, LockOrange, 2.0f * S);
 						if (!bUsing3DCockpit)
 						{
-							DrawText(
-								FString::Printf(TEXT("LOCK %.0f%%"), LockProg * 100.0f),
-								LockOrange, X - 30.0f * S, Y - HalfBox - 46.0f * S, Font, 0.85f * S
+							DrawCenteredShadowedText(
+								*this, Canvas, Font, FString::Printf(TEXT("LOCK %.0f%%"), LockProg * 100.0f),
+								X, Y - HalfBox - 46.0f * S, 0.85f * S, LockOrange, 1.0f
 							);
 						}
 					}
@@ -2232,49 +2476,25 @@ void ASpaceArenaHud::DrawStatusBanners(
 	float S
 )
 {
-	const float CenterX = Canvas->SizeX * 0.5f;
+	(void)Client;
+	TArray<FHudAlert> Alerts;
 
-	if (Pawn->IsLocalDead())
+	if (Pawn->IsOutOfBounds())
 	{
-		const float W = 380.0f * S;
-		const float H = 44.0f * S;
-		const float Y = Canvas->SizeY * 0.34f;
-		DrawRect(FLinearColor(0.38f, 0.04f, 0.06f, 0.90f), CenterX - W * 0.5f, Y, W, H);
-		DrawBoxOutline(CenterX - W * 0.5f, Y, W, H, FLinearColor(1.0f, 0.30f, 0.28f), 1.6f * S);
-		DrawText(
-			FString::Printf(TEXT("HULL DESTROYED  —  RESPAWN IN %.1fs"), Pawn->GetRespawnTimer()),
-			FLinearColor(1.0f, 0.82f, 0.82f), CenterX - W * 0.5f + 36.0f * S, Y + 12.0f * S, Font, 1.10f * S
-		);
+		Alerts.Add(FHudAlert{ TEXT("RETURN TO ARENA"), AlertWarning, 1.0f });
 	}
-	else if (Pawn->IsOutOfBounds())
-	{
-		const float W = 440.0f * S;
-		const float H = 36.0f * S;
-		const float Y = 58.0f * S;
-		DrawRect(FLinearColor(0.38f, 0.20f, 0.02f, 0.88f), CenterX - W * 0.5f, Y, W, H);
-		DrawText(TEXT("WARNING: LEAVING ARENA BOUNDARY — TURN BACK"), FLinearColor(1.0f, 0.86f, 0.35f), CenterX - W * 0.5f + 26.0f * S, Y + 9.0f * S, Font, 1.00f * S);
-	}
-
-	if (Pawn->GetOverdriveTimer() > 0.0f)
-	{
-		const float W = 280.0f * S;
-		const float H = 28.0f * S;
-		const float Y = 102.0f * S;
-		DrawRect(FLinearColor(0.06f, 0.20f, 0.34f, 0.84f), CenterX - W * 0.5f, Y, W, H);
-		DrawText(
-			FString::Printf(TEXT("GATE OVERDRIVE  %.1fs"), Pawn->GetOverdriveTimer()),
-			FLinearColor(1.0f, 0.90f, 0.32f), CenterX - W * 0.5f + 56.0f * S, Y + 6.0f * S, Font, 0.95f * S
-		);
-	}
-
 	if (Pawn->GetMissileWarningTimer() > 0.0f)
 	{
-		const float W = 240.0f * S;
-		const float H = 28.0f * S;
-		const float Y = Canvas->SizeY * 0.62f;
-		DrawRect(FLinearColor(0.34f, 0.10f, 0.04f, 0.85f), CenterX - W * 0.5f, Y, W, H);
-		DrawText(Pawn->GetMissileWarningText(), FLinearColor(1.0f, 0.72f, 0.28f), CenterX - W * 0.5f + 46.0f * S, Y + 6.0f * S, Font, 0.95f * S);
+		const float Fade = FMath::Clamp(Pawn->GetMissileWarningTimer() / MissileAlertFadeOutSec, 0.0f, 1.0f);
+		Alerts.Add(FHudAlert{ Pawn->GetMissileWarningText(), AlertAmber, Fade });
 	}
+	if (Pawn->GetOverdriveTimer() > 0.0f)
+	{
+		const float Fade = FMath::Clamp(Pawn->GetOverdriveTimer() / OverdriveFadeOutSec, 0.0f, 1.0f);
+		Alerts.Add(FHudAlert{ FString::Printf(TEXT("GATE OVERDRIVE  %.1fs"), Pawn->GetOverdriveTimer()), IceCyan, Fade });
+	}
+
+	DrawAlertStack(*this, Canvas, S, ComputeCurrentViperOpticalLayout(Canvas, Pawn, S), Alerts);
 }
 
 void ASpaceArenaHud::DrawTelemetry(
@@ -2463,6 +2683,59 @@ bool FSpaceArenaHudViperPanelBoundsTest::RunTest(const FString& Parameters)
 		);
 		TestFalse(TEXT("Label trapped deep inside panel is suppressed"), bDeepVisible);
 	}
+
+	return true;
+}
+
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FSpaceArenaHudDeathAndAlertLayoutTest,
+	"SpaceArena.Hud.DeathScreenAndAlertLayout",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter
+)
+
+bool FSpaceArenaHudDeathAndAlertLayoutTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	const float Delay = ASpaceArenaPawn::LocalRespawnDelaySec;
+
+	// Respawn countdown: normalized over the shared delay, never shows 0.0s, full bar while awaiting the server
+	TestEqual(TEXT("Fresh death label"), FormatRespawnLabel(Delay), FString(TEXT("RESPAWN IN 3.5s")));
+	TestEqual(TEXT("Sub-tenth remainder rounds up"), FormatRespawnLabel(0.04f), FString(TEXT("RESPAWN IN 0.1s")));
+	TestEqual(TEXT("Expired timer waits for server"), FormatRespawnLabel(0.0f), FString(TEXT("RESPAWNING")));
+	TestEqual(TEXT("Progress starts empty"), ComputeRespawnProgress(Delay), 0.0f);
+	TestEqual(TEXT("Progress is full when timer expired"), ComputeRespawnProgress(0.0f), 1.0f);
+	TestEqual(TEXT("Fade starts transparent"), ComputeDeathFadeAlpha(Delay), 0.0f);
+	TestEqual(TEXT("Fade completes after 180ms"), ComputeDeathFadeAlpha(Delay - 0.2f), 1.0f);
+
+	const FVector2D Viewports[] = { FVector2D(1920.0f, 1080.0f), FVector2D(1280.0f, 720.0f), FVector2D(1440.0f, 900.0f) };
+	for (const FVector2D& Vp : Viewports)
+	{
+		const float S = FMath::Clamp(Vp.Y / 1080.0f, 0.75f, 2.4f);
+
+		const FDeathLayout Death = ComputeDeathLayout(Vp.X, Vp.Y, S, 58.0f * S, 24.0f * S);
+		TestTrue(TEXT("Death group stays centered near 48%"), FMath::Abs((Death.TitleY + Death.LineY) * 0.5f - Vp.Y * 0.48f) < Vp.Y * 0.1f);
+		TestTrue(TEXT("Death progress line is 324px at scale"), FMath::IsNearlyEqual(Death.LineW, 324.0f * S, 0.5f));
+
+		// Three simultaneous alerts must fit, with the last box clear of the steering ring
+		const float Top = ComputeAlertCorridorTop(S);
+		const float Bottom = ComputeAlertCorridorBottom(Vp.Y);
+		const float Height = AlertHeightPx * S;
+		const float Pitch = AlertPitchPx * S;
+		const FAlertStack Stack = ComputeAlertStack(Top, Bottom, Height, Pitch, 3);
+		TestEqual(TEXT("All three alerts fit"), Stack.VisibleCount, 3);
+		TestTrue(TEXT("Stack ends above the reticle ring"), Top + Pitch * (Stack.VisibleCount - 1) + Height <= Bottom);
+		TestTrue(TEXT("Stack starts below the target marker labels"), Top >= 100.0f * S);
+
+		const FViperOpticalLayout Optical = ComputeViperOpticalLayoutFromAnchors(
+			Vp.X, Vp.Y, S, FVector2D(Vp.X * 0.18f, Vp.Y * 0.28f), FVector2D(Vp.X * 0.82f, Vp.Y * 0.28f));
+		TestTrue(TEXT("Alert width fits between optical panels"),
+			ComputeAlertMaxWidth(Vp.X, Optical, S) <= Optical.RightPanel.MinX - Optical.LeftPanel.MaxX);
+	}
+
+	const FAlertStack Clipped = ComputeAlertStack(100.0f, 150.0f, 22.0f, 36.0f, 3);
+	TestEqual(TEXT("Cramped corridor drops lowest priority alerts"), Clipped.VisibleCount, 1);
+	TestEqual(TEXT("No alerts yields empty stack"), ComputeAlertStack(100.0f, 400.0f, 22.0f, 36.0f, 0).VisibleCount, 0);
 
 	return true;
 }

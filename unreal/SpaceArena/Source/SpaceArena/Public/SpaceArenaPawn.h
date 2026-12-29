@@ -73,6 +73,7 @@ public:
 	static constexpr float GimbalConeDeg = 24.0f;
 	static constexpr float MinMouseSensitivity = 0.20f;
 	static constexpr float MaxMouseSensitivity = 3.00f;
+	static constexpr float LocalRespawnDelaySec = 3.5f;
 	static FVector SafeUnitDir(const FVector& V, const FVector& Fallback = FVector::ForwardVector);
 
 	float GetMouseSensitivity() const { return MouseSensitivity; }
