@@ -1,0 +1,592 @@
+#include "MobaArenaGameMode.h"
+#include "Engine/Engine.h"
+#include "Engine/GameViewportClient.h"
+#include "Engine/World.h"
+#include "GameFramework/PlayerController.h"
+#include "HAL/PlatformMisc.h"
+#include "Kismet/KismetSystemLibrary.h"
+#include "Misc/CommandLine.h"
+#include "MobaArenaHud.h"
+#include "MobaArenaMapActor.h"
+#include "MobaArenaMenu.h"
+#include "MobaArenaModule.h"
+#include "MobaArenaPawn.h"
+#include "MobaArenaVisuals.h"
+#include "PopgunClientComponent.h"
+#include "UnrealClient.h"
+#include "Widgets/SWeakWidget.h"
+
+namespace
+{
+	constexpr int32 MobaFlagTowerAggro = 8;
+
+	float GetVisionRadiusMeters(EPopgunMobaUnitKind Kind)
+	{
+		switch (Kind)
+		{
+		case EPopgunMobaUnitKind::Hero:   return 18.0f;
+		case EPopgunMobaUnitKind::Tower:  return 16.0f;
+		case EPopgunMobaUnitKind::Minion: return 10.0f;
+		case EPopgunMobaUnitKind::Core:   return 18.0f;
+		default:                          return 10.0f;
+		}
+	}
+
+	FLinearColor GetAbilityColor(int32 Slot)
+	{
+		switch (Slot)
+		{
+		case 0: return FLinearColor(0.24f, 0.85f, 1.0f);
+		case 1: return FLinearColor(0.96f, 0.78f, 0.22f);
+		case 2: return FLinearColor(0.68f, 0.36f, 1.0f);
+		case 3: return FLinearColor(1.0f,  0.34f, 0.18f);
+		default: return FLinearColor::White;
+		}
+	}
+
+	float GetAbilityRadiusCm(int32 Slot)
+	{
+		switch (Slot)
+		{
+		case 0: return 350.0f;
+		case 1: return 500.0f;
+		case 2: return 160.0f;
+		case 3: return 650.0f;
+		default: return 220.0f;
+		}
+	}
+}
+
+AMobaArenaGameMode::AMobaArenaGameMode()
+{
+	PrimaryActorTick.bCanEverTick = true;
+
+	DefaultPawnClass = AMobaArenaPawn::StaticClass();
+	HUDClass = AMobaArenaHud::StaticClass();
+
+	PopgunClient = CreateDefaultSubobject<UPopgunClientComponent>(TEXT("PopgunClient"));
+	PopgunClient->RulesName = TEXT("moba");
+	PopgunClient->bAutoConnect = false;
+}
+
+void AMobaArenaGameMode::BeginPlay()
+{
+	Super::BeginPlay();
+
+	LaunchConfig = ParseMobaArenaCommandLine(FCommandLine::Get());
+	DesiredBotCount = LaunchConfig.InitialBots;
+
+	if (UWorld* World = GetWorld())
+	{
+		FActorSpawnParameters SpawnParams;
+		SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		MapActor = World->SpawnActor<AMobaArenaMapActor>(AMobaArenaMapActor::StaticClass(), FVector::ZeroVector, FRotator::ZeroRotator, SpawnParams);
+	}
+
+	if (!LaunchConfig.ScreenshotPath.IsEmpty())
+	{
+		bScreenshotPending = true;
+		ScreenshotCountdown = LaunchConfig.ScreenshotDelaySec;
+	}
+
+	if (LaunchConfig.bAutoConnect)
+	{
+		ConnectToServer(LaunchConfig.ServerAddress, LaunchConfig.PlayerName, LaunchConfig.InitialBots);
+	}
+	else
+	{
+		OpenMenu();
+	}
+}
+
+void AMobaArenaGameMode::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	CloseMenu();
+	WipeUnitActors();
+	Super::EndPlay(EndPlayReason);
+}
+
+void AMobaArenaGameMode::OpenMenu()
+{
+	if (bMenuOpen || !GEngine || !GEngine->GameViewport)
+	{
+		return;
+	}
+
+	const bool bConnected = PopgunClient && PopgunClient->IsConnected();
+	SAssignNew(MenuWidget, SMobaArenaMenu)
+		.InitialServerAddress(LaunchConfig.ServerAddress)
+		.InitialPlayerName(LaunchConfig.PlayerName)
+		.InitialBotCount(DesiredBotCount)
+		.bIsConnected(bConnected)
+		.OnConnect_UObject(this, &AMobaArenaGameMode::ConnectToServer)
+		.OnResume_UObject(this, &AMobaArenaGameMode::CloseMenu)
+		.OnDisconnect_UObject(this, &AMobaArenaGameMode::DisconnectFromServer)
+		.OnQuit_Lambda([this]()
+		{
+			if (APlayerController* PC = GetWorld() ? GetWorld()->GetFirstPlayerController() : nullptr)
+			{
+				UKismetSystemLibrary::QuitGame(GetWorld(), PC, EQuitPreference::Quit, false);
+			}
+			else
+			{
+				FGenericPlatformMisc::RequestExit(false);
+			}
+		});
+
+	MenuViewportContainer = SNew(SWeakWidget).PossiblyNullContent(MenuWidget.ToSharedRef());
+	GEngine->GameViewport->AddViewportWidgetContent(MenuViewportContainer.ToSharedRef(), 100);
+	bMenuOpen = true;
+}
+
+void AMobaArenaGameMode::CloseMenu()
+{
+	if (!bMenuOpen)
+	{
+		return;
+	}
+
+	if (GEngine && GEngine->GameViewport && MenuViewportContainer.IsValid())
+	{
+		GEngine->GameViewport->RemoveViewportWidgetContent(MenuViewportContainer.ToSharedRef());
+	}
+	MenuViewportContainer.Reset();
+	MenuWidget.Reset();
+	bMenuOpen = false;
+}
+
+void AMobaArenaGameMode::ToggleMenu()
+{
+	if (bMenuOpen)
+	{
+		CloseMenu();
+	}
+	else
+	{
+		OpenMenu();
+	}
+}
+
+void AMobaArenaGameMode::ConnectToServer(const FString& ServerAddress, const FString& PlayerName, int32 BotCount)
+{
+	if (!PopgunClient)
+	{
+		return;
+	}
+
+	LaunchConfig.ServerAddress = ServerAddress;
+	LaunchConfig.PlayerName = PlayerName;
+	DesiredBotCount = FMath::Clamp(BotCount, 0, 10);
+	bBotsConfiguredForSession = false;
+
+	WipeUnitActors();
+	PopgunClient->SetRules(TEXT("moba"));
+	PopgunClient->SetPlayerDisplayName(PlayerName);
+
+	const bool bStarted = PopgunClient->Connect(ServerAddress);
+	if (bStarted)
+	{
+		UE_LOG(LogMobaArena, Log, TEXT("Connecting to MOBA server %s as %s (bots=%d)"), *ServerAddress, *PlayerName, DesiredBotCount);
+		CloseMenu();
+	}
+	else if (MenuWidget.IsValid())
+	{
+		MenuWidget->SetStatusText(FString::Printf(TEXT("Failed to connect to %s"), *ServerAddress), true);
+	}
+}
+
+void AMobaArenaGameMode::DisconnectFromServer()
+{
+	if (PopgunClient)
+	{
+		PopgunClient->Disconnect();
+	}
+	WipeUnitActors();
+	bWasConnected = false;
+	bBotsConfiguredForSession = false;
+	LastMatchEpoch = -1;
+
+	if (MenuWidget.IsValid())
+	{
+		MenuWidget->SetConnectedState(false);
+		MenuWidget->SetStatusText(TEXT("Disconnected from server."));
+	}
+}
+
+void AMobaArenaGameMode::WipeUnitActors()
+{
+	for (auto& Pair : UnitActors)
+	{
+		if (AMobaUnitActor* Actor = Pair.Value.Get())
+		{
+			Actor->Destroy();
+		}
+	}
+	UnitActors.Empty();
+	LatestEntities.Empty();
+	VisibleEntityIds.Empty();
+}
+
+bool AMobaArenaGameMode::GetMobaHudData(FPopgunMobaHud& OutHud) const
+{
+	if (bHasLatestHud)
+	{
+		OutHud = LatestHud;
+		return true;
+	}
+	return false;
+}
+
+bool AMobaArenaGameMode::GetLocalHeroPositionCm(FVector& OutPosCm) const
+{
+	for (const FPopgunEntity& E : LatestEntities)
+	{
+		if (E.bIsOwn)
+		{
+			OutPosCm = E.PositionCm;
+			return true;
+		}
+	}
+	return false;
+}
+
+bool AMobaArenaGameMode::IsEntityVisibleInFog(int64 EntityId) const
+{
+	return VisibleEntityIds.Contains(EntityId);
+}
+
+void AMobaArenaGameMode::SpawnMoveClickVfx(const FVector& TargetWorldCm)
+{
+	if (UWorld* World = GetWorld())
+	{
+		FActorSpawnParameters Params;
+		Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		if (AMobaVfxActor* Vfx = World->SpawnActor<AMobaVfxActor>(AMobaVfxActor::StaticClass(), TargetWorldCm, FRotator::ZeroRotator, Params))
+		{
+			Vfx->InitClickRing(TargetWorldCm, FLinearColor(0.24f, 0.95f, 0.45f));
+		}
+	}
+}
+
+void AMobaArenaGameMode::SpawnAbilityCastVfx(int32 AbilitySlot, const FVector& TargetWorldCm)
+{
+	if (UWorld* World = GetWorld())
+	{
+		FActorSpawnParameters Params;
+		Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		if (AMobaVfxActor* Vfx = World->SpawnActor<AMobaVfxActor>(AMobaVfxActor::StaticClass(), TargetWorldCm, FRotator::ZeroRotator, Params))
+		{
+			Vfx->InitSpellBurst(TargetWorldCm, GetAbilityRadiusCm(AbilitySlot), GetAbilityColor(AbilitySlot), 0.55f);
+		}
+	}
+}
+
+void AMobaArenaGameMode::Tick(float DeltaSeconds)
+{
+	Super::Tick(DeltaSeconds);
+
+	if (!PopgunClient)
+	{
+		return;
+	}
+
+	const bool bConnected = PopgunClient->IsConnected();
+	if (bConnected && !bWasConnected)
+	{
+		bWasConnected = true;
+		if (!bBotsConfiguredForSession)
+		{
+			PopgunClient->ConfigureBots(DesiredBotCount, EPopgunBotDifficulty::Medium);
+			bBotsConfiguredForSession = true;
+		}
+		if (MenuWidget.IsValid())
+		{
+			MenuWidget->SetConnectedState(true);
+		}
+	}
+	else if (!bConnected && bWasConnected)
+	{
+		bWasConnected = false;
+		bBotsConfiguredForSession = false;
+		LastMatchEpoch = -1;
+		WipeUnitActors();
+		if (MenuWidget.IsValid())
+		{
+			MenuWidget->SetConnectedState(false);
+		}
+	}
+
+	if (bConnected)
+	{
+		bHasLatestHud = PopgunClient->GetMobaHud(LatestHud);
+		if (bHasLatestHud && LastMatchEpoch >= 0 && LatestHud.MatchEpoch != LastMatchEpoch)
+		{
+			WipeUnitActors();
+		}
+		if (bHasLatestHud)
+		{
+			LastMatchEpoch = LatestHud.MatchEpoch;
+		}
+		ReconcileEntities(DeltaSeconds);
+	}
+
+	TickScreenshotCapture(DeltaSeconds);
+}
+
+void AMobaArenaGameMode::ReconcileEntities(float DeltaSeconds)
+{
+	UWorld* World = GetWorld();
+	if (!World || !PopgunClient)
+	{
+		return;
+	}
+
+	LatestEntities = PopgunClient->GetEntities();
+
+	int32 LocalTeam = (bHasLatestHud && LatestHud.LocalTeam != 0) ? LatestHud.LocalTeam : 1;
+	for (const FPopgunEntity& E : LatestEntities)
+	{
+		if (E.bIsOwn && E.Team != 0)
+		{
+			LocalTeam = E.Team;
+			break;
+		}
+	}
+
+	ComputeFogOfWar(LatestEntities, LocalTeam);
+
+	TSet<int64> SeenIds;
+	SeenIds.Reserve(LatestEntities.Num());
+
+	for (const FPopgunEntity& E : LatestEntities)
+	{
+		SeenIds.Add(E.Id);
+		const EPopgunMobaUnitKind Kind = UPopgunClientComponent::UnpackMobaUnitKind(E.Character);
+		const bool bVisibleInFog = VisibleEntityIds.Contains(E.Id);
+		const bool bIsStructure = (Kind == EPopgunMobaUnitKind::Tower || Kind == EPopgunMobaUnitKind::Core);
+
+		AMobaUnitActor* Unit = nullptr;
+		bool bNewActor = false;
+		if (TObjectPtr<AMobaUnitActor>* Found = UnitActors.Find(E.Id))
+		{
+			Unit = Found->Get();
+		}
+
+		if (!Unit)
+		{
+			FActorSpawnParameters Params;
+			Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+			Unit = World->SpawnActor<AMobaUnitActor>(AMobaUnitActor::StaticClass(), E.PositionCm, FRotator::ZeroRotator, Params);
+			if (Unit)
+			{
+				Unit->Configure(static_cast<int32>(Kind), E.Team, E.bIsOwn);
+				UnitActors.Add(E.Id, Unit);
+				bNewActor = true;
+			}
+		}
+
+		if (!Unit)
+		{
+			continue;
+		}
+
+		const uint32 PrevShotSeq = Unit->GetLastShotSeq();
+		Unit->ApplySnapshot(E, E.PositionCm, bNewActor);
+
+		// Fog-of-war visibility & structure dimming
+		if (E.Team == LocalTeam)
+		{
+			Unit->SetActorHiddenInGame(false);
+			Unit->SetFogDimmed(false);
+		}
+		else if (bIsStructure)
+		{
+			Unit->SetActorHiddenInGame(false);
+			Unit->SetFogDimmed(!bVisibleInFog);
+		}
+		else
+		{
+			Unit->SetActorHiddenInGame(!bVisibleInFog);
+			Unit->SetFogDimmed(false);
+		}
+
+		// Trigger pulse + spell burst VFX when ShotSeq advances on a visible unit
+		const uint32 CurShotSeq = static_cast<uint32>(FMath::Max(0, E.ShotSeq));
+		if (!bNewActor && CurShotSeq != PrevShotSeq && bVisibleInFog && E.bAlive)
+		{
+			const FLinearColor PulseCol = (E.Team == 1)
+				? FLinearColor(0.28f, 0.88f, 1.0f)
+				: FLinearColor(1.0f, 0.42f, 0.20f);
+			Unit->TriggerActionPulse(PulseCol);
+
+			if (Kind == EPopgunMobaUnitKind::Hero)
+			{
+				FActorSpawnParameters VfxParams;
+				VfxParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+				if (AMobaVfxActor* Burst = World->SpawnActor<AMobaVfxActor>(AMobaVfxActor::StaticClass(), E.PositionCm, FRotator::ZeroRotator, VfxParams))
+				{
+					Burst->InitSpellBurst(E.PositionCm, 220.0f, PulseCol, 0.32f);
+				}
+			}
+		}
+	}
+
+	// Remove actors no longer present in snapshot
+	TArray<int64> StaleIds;
+	for (const auto& Pair : UnitActors)
+	{
+		if (!SeenIds.Contains(Pair.Key))
+		{
+			StaleIds.Add(Pair.Key);
+		}
+	}
+	for (int64 Id : StaleIds)
+	{
+		if (AMobaUnitActor* Actor = UnitActors[Id].Get())
+		{
+			Actor->Destroy();
+		}
+		UnitActors.Remove(Id);
+	}
+
+	UpdateTowerAggroBeams(LatestEntities, DeltaSeconds);
+}
+
+void AMobaArenaGameMode::ComputeFogOfWar(const TArray<FPopgunEntity>& Entities, int32 LocalTeam)
+{
+	VisibleEntityIds.Reset();
+
+	struct FVisionCircle
+	{
+		float SimX;
+		float SimZ;
+		float RadiusSq;
+	};
+
+	TArray<FVisionCircle> Circles;
+	Circles.Reserve(Entities.Num());
+
+	for (const FPopgunEntity& E : Entities)
+	{
+		if (E.bAlive && E.Hp > 0.0f && E.Team == LocalTeam)
+		{
+			const EPopgunMobaUnitKind Kind = UPopgunClientComponent::UnpackMobaUnitKind(E.Character);
+			const float R = GetVisionRadiusMeters(Kind);
+			Circles.Add({ static_cast<float>(E.RawServerPositionM.X), static_cast<float>(E.RawServerPositionM.Z), R * R });
+		}
+	}
+
+	for (const FPopgunEntity& E : Entities)
+	{
+		const EPopgunMobaUnitKind Kind = UPopgunClientComponent::UnpackMobaUnitKind(E.Character);
+		if (E.Team == LocalTeam || Kind == EPopgunMobaUnitKind::Tower || Kind == EPopgunMobaUnitKind::Core)
+		{
+			VisibleEntityIds.Add(E.Id);
+			continue;
+		}
+
+		for (const FVisionCircle& C : Circles)
+		{
+			const float Dx = static_cast<float>(E.RawServerPositionM.X) - C.SimX;
+			const float Dz = static_cast<float>(E.RawServerPositionM.Z) - C.SimZ;
+			if (Dx * Dx + Dz * Dz <= C.RadiusSq)
+			{
+				VisibleEntityIds.Add(E.Id);
+				break;
+			}
+		}
+	}
+}
+
+void AMobaArenaGameMode::UpdateTowerAggroBeams(const TArray<FPopgunEntity>& Entities, float DeltaSeconds)
+{
+	TowerBeamCooldown -= DeltaSeconds;
+	if (TowerBeamCooldown > 0.0f)
+	{
+		return;
+	}
+	TowerBeamCooldown = 0.22f;
+
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+
+	for (const FPopgunEntity& Target : Entities)
+	{
+		if (!Target.bAlive || (Target.Weapon & MobaFlagTowerAggro) == 0 || !VisibleEntityIds.Contains(Target.Id))
+		{
+			continue;
+		}
+
+		// Match authoritative tower attack range (12.0m + 0.6m hero radius = 1260cm, plus interpolation slack)
+		const AMobaUnitActor* BestTower = nullptr;
+		float BestDistSq = 1350.0f * 1350.0f;
+		for (const FPopgunEntity& Cand : Entities)
+		{
+			if (!Cand.bAlive || Cand.Team == Target.Team)
+			{
+				continue;
+			}
+			if (UPopgunClientComponent::UnpackMobaUnitKind(Cand.Character) != EPopgunMobaUnitKind::Tower)
+			{
+				continue;
+			}
+			const float DistSq = FVector::DistSquared2D(Cand.PositionCm, Target.PositionCm);
+			if (DistSq < BestDistSq)
+			{
+				if (const TObjectPtr<AMobaUnitActor>* Found = UnitActors.Find(Cand.Id))
+				{
+					BestDistSq = DistSq;
+					BestTower = Found->Get();
+				}
+			}
+		}
+
+		if (BestTower)
+		{
+			FActorSpawnParameters Params;
+			Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+			if (AMobaVfxActor* Beam = World->SpawnActor<AMobaVfxActor>(AMobaVfxActor::StaticClass(), BestTower->GetCrystalWorldLocation(), FRotator::ZeroRotator, Params))
+			{
+				const FLinearColor BeamCol = (BestTower->GetTeam() == 1)
+					? FLinearColor(0.28f, 0.90f, 1.0f)
+					: FLinearColor(1.0f, 0.30f, 0.16f);
+				Beam->InitBeam(BestTower->GetCrystalWorldLocation(), Target.PositionCm + FVector(0.0f, 0.0f, 120.0f), BeamCol, 18.0f, 0.24f);
+			}
+		}
+	}
+}
+
+void AMobaArenaGameMode::TickScreenshotCapture(float DeltaSeconds)
+{
+	if (!bScreenshotPending)
+	{
+		return;
+	}
+
+	if (!bScreenshotRequested)
+	{
+		if (PopgunClient && PopgunClient->IsConnected() && LatestEntities.Num() > 0)
+		{
+			ScreenshotCountdown -= DeltaSeconds;
+			if (ScreenshotCountdown <= 0.0f)
+			{
+				bScreenshotRequested = true;
+				PostScreenshotExitCountdown = 0.65f;
+				UE_LOG(LogMobaArena, Log, TEXT("Requesting verification screenshot -> %s"), *LaunchConfig.ScreenshotPath);
+				FScreenshotRequest::RequestScreenshot(LaunchConfig.ScreenshotPath, /*bInShowUI=*/true, /*bAddFilenameSuffix=*/false);
+			}
+		}
+	}
+	else
+	{
+		PostScreenshotExitCountdown -= DeltaSeconds;
+		if (PostScreenshotExitCountdown <= 0.0f)
+		{
+			bScreenshotPending = false;
+			FGenericPlatformMisc::RequestExit(false);
+		}
+	}
+}

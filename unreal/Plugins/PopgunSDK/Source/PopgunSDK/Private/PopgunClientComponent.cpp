@@ -313,6 +313,86 @@ void UPopgunClientComponent::ClearFpsInput()
 	Api.client_clear_fps_input(Client);
 }
 
+bool UPopgunClientComponent::SendMobaMoveTo(FVector TargetWorldCm)
+{
+	const FPopgunNativeApi& Api = FPopgunNativeApi::Get();
+	if (Client == nullptr || !Api.IsLoaded() || Api.client_send_moba_command == nullptr)
+	{
+		return false;
+	}
+	const PopgunVec3f SimM = popgun_ue_to_server_pos_m(TargetWorldCm.X, TargetWorldCm.Y, TargetWorldCm.Z);
+	const int32 Xdm = FMath::RoundToInt(SimM.x * 10.0f);
+	const int32 Zdm = FMath::RoundToInt(SimM.z * 10.0f);
+	return Api.client_send_moba_command(Client, POPGUN_MOBA_CMD_MOVE_TO, Xdm, Zdm, 0) != 0;
+}
+
+bool UPopgunClientComponent::SendMobaCastAbility(int32 AbilitySlot, FVector TargetWorldCm)
+{
+	const FPopgunNativeApi& Api = FPopgunNativeApi::Get();
+	if (Client == nullptr || !Api.IsLoaded() || Api.client_send_moba_command == nullptr)
+	{
+		return false;
+	}
+	const PopgunVec3f SimM = popgun_ue_to_server_pos_m(TargetWorldCm.X, TargetWorldCm.Y, TargetWorldCm.Z);
+	const int32 Xdm = FMath::RoundToInt(SimM.x * 10.0f);
+	const int32 Zdm = FMath::RoundToInt(SimM.z * 10.0f);
+	return Api.client_send_moba_command(Client, POPGUN_MOBA_CMD_CAST_ABILITY, AbilitySlot, Xdm, Zdm) != 0;
+}
+
+bool UPopgunClientComponent::SendMobaBuyItem(int32 ItemId)
+{
+	const FPopgunNativeApi& Api = FPopgunNativeApi::Get();
+	if (Client == nullptr || !Api.IsLoaded() || Api.client_send_moba_command == nullptr)
+	{
+		return false;
+	}
+	return Api.client_send_moba_command(Client, POPGUN_MOBA_CMD_BUY_ITEM, ItemId, 0, 0) != 0;
+}
+
+bool UPopgunClientComponent::GetMobaHud(FPopgunMobaHud& OutHud) const
+{
+	const FPopgunNativeApi& Api = FPopgunNativeApi::Get();
+	if (Client == nullptr || !Api.IsLoaded() || Api.client_get_moba_hud == nullptr)
+	{
+		return false;
+	}
+	PopgunMobaHud Raw = {};
+	if (Api.client_get_moba_hud(Client, &Raw, static_cast<uint32>(sizeof(PopgunMobaHud))) == 0)
+	{
+		return false;
+	}
+
+	OutHud.Gold = static_cast<int32>(Raw.gold);
+	OutHud.Xp = static_cast<int32>(Raw.xp);
+	OutHud.Level = static_cast<int32>(Raw.level);
+	OutHud.MaxHp = Raw.max_hp;
+	OutHud.MaxMana = Raw.max_mana;
+	OutHud.AttackDamage = static_cast<int32>(Raw.attack_damage);
+	OutHud.MoveSpeed = static_cast<float>(Raw.move_speed_dm) * 0.1f;
+	OutHud.CooldownQ = Raw.cooldown_remaining[0];
+	OutHud.CooldownW = Raw.cooldown_remaining[1];
+	OutHud.CooldownE = Raw.cooldown_remaining[2];
+	OutHud.CooldownR = Raw.cooldown_remaining[3];
+	OutHud.Items.SetNum(6);
+	for (int32 i = 0; i < 6; ++i)
+	{
+		OutHud.Items[i] = static_cast<int32>(Raw.items[i]);
+	}
+	OutHud.StatusFlags = static_cast<int32>(Raw.status_flags);
+	OutHud.RespawnTimerSecs = Raw.respawn_timer_secs;
+	OutHud.LocalTeam = static_cast<int32>(Raw.local_team);
+	OutHud.Team1Kills = static_cast<int32>(Raw.team1_kills);
+	OutHud.Team2Kills = static_cast<int32>(Raw.team2_kills);
+	OutHud.Team1CoreHpPct = static_cast<int32>(Raw.team1_core_hp_pct);
+	OutHud.Team2CoreHpPct = static_cast<int32>(Raw.team2_core_hp_pct);
+	OutHud.WaveNumber = static_cast<int32>(Raw.wave_number);
+	OutHud.WaveTimerSecs = Raw.wave_timer_secs;
+	OutHud.WinnerTeam = static_cast<int32>(Raw.winner_team);
+	OutHud.RematchTimerSecs = Raw.rematch_timer_secs;
+	OutHud.MatchEpoch = static_cast<int32>(Raw.match_epoch);
+	return true;
+}
+
 void UPopgunClientComponent::ConfigureBots(int32 Count, EPopgunBotDifficulty Difficulty)
 {
 	const FPopgunNativeApi& Api = FPopgunNativeApi::Get();

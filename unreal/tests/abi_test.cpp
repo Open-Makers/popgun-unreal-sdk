@@ -122,6 +122,8 @@ int main(int argc, char **argv) {
     auto fn_get_entities = bind_fn<popgun_client_get_entities_fn>(lib, "popgun_client_get_entities");
     auto fn_get_net_stats = bind_fn<popgun_client_get_net_stats_fn>(lib, "popgun_client_get_net_stats");
     auto fn_space_obstacles = bind_fn<popgun_space_obstacles_fn>(lib, "popgun_space_obstacles");
+    auto fn_send_moba_cmd = bind_fn<popgun_client_send_moba_command_fn>(lib, "popgun_client_send_moba_command");
+    auto fn_get_moba_hud = bind_fn<popgun_client_get_moba_hud_fn>(lib, "popgun_client_get_moba_hud");
 
     auto fn_carrier_contact = bind_fn<popgun_space_carrier_contact_fn>(lib, "popgun_space_carrier_contact");
 
@@ -144,9 +146,14 @@ int main(int argc, char **argv) {
     require_cond(fn_entity_size() == 48u, "popgun_entity_size == 48");
     require_cond(fn_net_stats_size() == 64u, "popgun_net_stats_size == 64");
     require_cond(fn_obstacle_size() == 20u, "popgun_obstacle_size == 20");
+    require_cond(sizeof(PopgunMobaHud) == POPGUN_MOBA_HUD_SIZE, "sizeof(PopgunMobaHud) == 80");
 
     require_cond(fn_is_connected(nullptr) == 0u, "is_connected(nullptr) == 0");
     require_cond(fn_get_player_id(nullptr) == 0u, "get_player_id(nullptr) == 0");
+
+    PopgunMobaHud hud = {};
+    require_cond(fn_send_moba_cmd(nullptr, POPGUN_MOBA_CMD_MOVE_TO, 0, 0, 0) == 0u, "send_moba_cmd(nullptr) == 0");
+    require_cond(fn_get_moba_hud(nullptr, &hud, sizeof(PopgunMobaHud)) == 0u, "get_moba_hud(nullptr) == 0");
 
     const uint32_t obstacle_count = fn_space_obstacles(nullptr, 0);
     require_cond(obstacle_count > 0u, "space_obstacles count > 0");
@@ -205,6 +212,11 @@ int main(int argc, char **argv) {
     require_cond(fn_get_net_stats(client, &stats) == 1u, "get_net_stats");
     require_cond(stats.connected == 0u, "stats.connected == 0");
 
+    require_cond(fn_send_moba_cmd(client, POPGUN_MOBA_CMD_MOVE_TO, 10, 20, 0) == 0u, "send_moba_cmd disconnected == 0");
+    require_cond(fn_get_moba_hud(client, nullptr, sizeof(PopgunMobaHud)) == 0u, "get_moba_hud(nullptr out) == 0");
+    require_cond(fn_get_moba_hud(client, &hud, sizeof(PopgunMobaHud) - 1u) == 0u, "get_moba_hud(bad size) == 0");
+    require_cond(fn_get_moba_hud(client, &hud, sizeof(PopgunMobaHud)) == 0u, "get_moba_hud disconnected == 0");
+
     require_cond(fn_connect(client, "127.0.0.1:49999") == 1u, "connect");
     fn_config_bots(client, 2u, 1u);
     require_cond(fn_get_bot_count(client) == 2u, "get_bot_count == 2 after connect + configure_bots");
@@ -214,6 +226,6 @@ int main(int argc, char **argv) {
     fn_destroy(client);
     close_lib(lib);
 
-    std::printf("PASS: abi_test (%u obstacles, 35 symbols, coords math)\n", obstacle_count);
+    std::printf("PASS: abi_test (%u obstacles, 37 symbols, coords math)\n", obstacle_count);
     return 0;
 }

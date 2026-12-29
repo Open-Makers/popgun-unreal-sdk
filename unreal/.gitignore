@@ -8,4 +8,6 @@
 Plugins/PopgunSDK/Source/ThirdParty/popgun_ffi/lib/
 SpaceArena/Build/
 SpaceArena/Content/
+MobaArena/Build/
+MobaArena/Content/
 tests/build/

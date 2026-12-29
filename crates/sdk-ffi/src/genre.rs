@@ -1,3 +1,4 @@
+use crate::abi::PopgunMobaHud;
 #[cfg(any(
     feature = "genre-space",
     feature = "genre-fps",
@@ -70,6 +71,10 @@ pub trait InputBuffer: Send {
     fn push_fps(&mut self, _tick: Tick, _ack: Tick, _input: FpsControlInput) -> Option<Vec<u8>> {
         None
     }
+
+    fn queue_moba_command(&mut self, _cmd_kind: u8, _arg0: i32, _arg1: i32, _arg2: i32) -> bool {
+        false
+    }
 }
 
 pub trait GenreCodec: Send + Sync {
@@ -79,6 +84,9 @@ pub trait GenreCodec: Send + Sync {
     fn make_input_buffer(&self) -> Box<dyn InputBuffer>;
     fn is_fps(&self) -> bool {
         false
+    }
+    fn decode_moba_hud(&self, _payload: &[u8]) -> Option<PopgunMobaHud> {
+        None
     }
 }
 
@@ -326,11 +334,95 @@ mod fps {
 
 #[cfg(feature = "genre-moba")]
 mod moba {
+    use std::collections::VecDeque;
+
     use super::*;
-    use rules_moba::{MobaCommand, MobaInput};
+    use crate::abi::{
+        POPGUN_MOBA_CMD_BUY_ITEM, POPGUN_MOBA_CMD_CAST_ABILITY, POPGUN_MOBA_CMD_MOVE_TO,
+    };
+    use rules_moba::{MobaCommand, MobaHudSnapshot, MobaInput};
+
+    const MOBA_QUEUE_CAP: usize = 16;
+    const MOBA_BURST_TICKS: u8 = 8;
+    const MOBA_PREEMPT_REMAINING: u8 = 6;
 
     pub struct MobaCodec;
-    struct MobaBuf(Vec<MobaInput>);
+
+    struct MobaBuf {
+        recent: Vec<MobaInput>,
+        queue: VecDeque<MobaInput>,
+        active_cmd: Option<(MobaInput, u8)>,
+        next_cmd_seq: u16,
+        used_command_api: bool,
+    }
+
+    impl MobaBuf {
+        fn new() -> Self {
+            Self {
+                recent: Vec::new(),
+                queue: VecDeque::new(),
+                active_cmd: None,
+                next_cmd_seq: 1,
+                used_command_api: false,
+            }
+        }
+
+        fn alloc_seq(&mut self) -> u16 {
+            let seq = self.next_cmd_seq;
+            self.next_cmd_seq = if seq == u16::MAX { 1 } else { seq + 1 };
+            seq
+        }
+
+        fn clamp_dm(v: i32) -> i32 {
+            i32::from(v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16)
+        }
+
+        fn encode_frame(&mut self, tick: Tick, ack: Tick) -> Vec<u8> {
+            let can_advance = self.active_cmd.is_none()
+                || matches!(
+                    self.active_cmd,
+                    Some((
+                        MobaInput {
+                            command: MobaCommand::MoveTo { .. },
+                            ..
+                        },
+                        _
+                    ))
+                )
+                || self
+                    .active_cmd
+                    .as_ref()
+                    .is_some_and(|(_, rem)| *rem <= MOBA_PREEMPT_REMAINING);
+
+            if !self.queue.is_empty()
+                && can_advance
+                && let Some(cmd) = self.queue.pop_front()
+            {
+                self.active_cmd = Some((cmd, MOBA_BURST_TICKS));
+            }
+
+            let emitted = if let Some((cmd, rem)) = self.active_cmd.as_mut() {
+                let out = *cmd;
+                *rem = rem.saturating_sub(1);
+                if *rem == 0 {
+                    self.active_cmd = None;
+                }
+                out
+            } else {
+                MobaInput {
+                    cmd_seq: 0,
+                    command: MobaCommand::Idle,
+                }
+            };
+
+            push_capped(&mut self.recent, emitted);
+            protocol::encode(&protocol::Input {
+                tick,
+                ack_snapshot_tick: ack,
+                inputs: self.recent.clone(),
+            })
+        }
+    }
 
     impl InputBuffer for MobaBuf {
         fn push_basic(
@@ -340,6 +432,9 @@ mod moba {
             input: BasicInput,
             _vertical: i8,
         ) -> Vec<u8> {
+            if self.used_command_api {
+                return self.encode_frame(tick, ack);
+            }
             let command = if input.move_x == 0 && input.move_y == 0 {
                 MobaCommand::Idle
             } else {
@@ -348,12 +443,72 @@ mod moba {
                     z_dm: -i32::from(input.move_y),
                 }
             };
-            push_capped(&mut self.0, MobaInput { command });
+            push_capped(
+                &mut self.recent,
+                MobaInput {
+                    cmd_seq: 0,
+                    command,
+                },
+            );
             protocol::encode(&protocol::Input {
                 tick,
                 ack_snapshot_tick: ack,
-                inputs: self.0.clone(),
+                inputs: self.recent.clone(),
             })
+        }
+
+        fn queue_moba_command(&mut self, cmd_kind: u8, arg0: i32, arg1: i32, arg2: i32) -> bool {
+            let command = match cmd_kind {
+                POPGUN_MOBA_CMD_MOVE_TO => MobaCommand::MoveTo {
+                    x_dm: Self::clamp_dm(arg0),
+                    z_dm: Self::clamp_dm(arg1),
+                },
+                POPGUN_MOBA_CMD_CAST_ABILITY => {
+                    if !(0..4).contains(&arg0) {
+                        return false;
+                    }
+                    MobaCommand::CastAbility {
+                        slot: arg0 as u8,
+                        x_dm: Self::clamp_dm(arg1),
+                        z_dm: Self::clamp_dm(arg2),
+                    }
+                }
+                POPGUN_MOBA_CMD_BUY_ITEM => {
+                    if arg0 <= 0 || arg0 > i32::from(u16::MAX) {
+                        return false;
+                    }
+                    MobaCommand::BuyItem {
+                        item_id: arg0 as u16,
+                    }
+                }
+                _ => return false,
+            };
+
+            self.used_command_api = true;
+            let cmd_seq = self.alloc_seq();
+            let item = MobaInput { cmd_seq, command };
+
+            if matches!(command, MobaCommand::MoveTo { .. })
+                && let Some(back) = self.queue.back_mut()
+                && matches!(back.command, MobaCommand::MoveTo { .. })
+            {
+                *back = item;
+                return true;
+            }
+
+            if self.queue.len() >= MOBA_QUEUE_CAP {
+                if let Some(pos) = self
+                    .queue
+                    .iter()
+                    .position(|m| matches!(m.command, MobaCommand::MoveTo { .. }))
+                {
+                    self.queue.remove(pos);
+                } else {
+                    self.queue.pop_front();
+                }
+            }
+            self.queue.push_back(item);
+            true
         }
     }
 
@@ -373,21 +528,146 @@ mod moba {
                 x: f.x,
                 y: 0.0,
                 z: f.z,
-                yaw: 0.0,
+                yaw: f.yaw,
                 pitch: 0.0,
-                owner: 0,
+                owner: f.owner,
                 team: f.team,
                 hp: f.hp as f32,
-                shield: 0.0,
+                shield: f.mana,
                 alive: f.hp > 0,
-                shot_seq: 0,
-                weapon: 0,
-                character: 0,
+                shot_seq: f.cast_seq,
+                weapon: f.status_flags,
+                character: (f.kind & 0x03) | (f.level.min(63) << 2),
             })
         }
 
         fn make_input_buffer(&self) -> Box<dyn InputBuffer> {
-            Box::new(MobaBuf(Vec::new()))
+            Box::new(MobaBuf::new())
+        }
+
+        fn decode_moba_hud(&self, payload: &[u8]) -> Option<PopgunMobaHud> {
+            let s = protocol::decode::<MobaHudSnapshot>(payload).ok()?;
+            Some(PopgunMobaHud {
+                gold: s.gold,
+                xp: s.xp,
+                team1_kills: s.team1_kills,
+                team2_kills: s.team2_kills,
+                wave_number: s.wave_number,
+                max_hp: s.max_hp,
+                max_mana: s.max_mana,
+                wave_timer_secs: s.wave_timer_secs,
+                respawn_timer_secs: s.respawn_timer_secs,
+                rematch_timer_secs: s.rematch_timer_secs,
+                cooldown_remaining: s.cooldown_remaining,
+                items: s.items,
+                match_epoch: s.match_epoch,
+                attack_damage: s.attack_damage,
+                move_speed_dm: s.move_speed_dm,
+                local_team: s.local_team,
+                winner_team: s.winner_team,
+                level: s.level,
+                status_flags: s.status_flags,
+                team1_core_hp_pct: s.team1_core_hp_pct,
+                team2_core_hp_pct: s.team2_core_hp_pct,
+            })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn decode_frame(bytes: &[u8]) -> protocol::Input<MobaInput> {
+            protocol::decode::<protocol::Input<MobaInput>>(bytes).expect("decode MobaInput frame")
+        }
+
+        #[test]
+        fn moba_buf_coalesces_move_to_and_suppresses_basic_input() {
+            let mut buf = MobaBuf::new();
+            assert!(buf.queue_moba_command(POPGUN_MOBA_CMD_MOVE_TO, 100, 200, 0));
+            assert!(buf.queue_moba_command(POPGUN_MOBA_CMD_MOVE_TO, 300, -400, 0));
+            assert_eq!(buf.queue.len(), 1);
+            assert_eq!(
+                buf.queue[0],
+                MobaInput {
+                    cmd_seq: 2,
+                    command: MobaCommand::MoveTo {
+                        x_dm: 300,
+                        z_dm: -400
+                    },
+                }
+            );
+
+            // BasicInput with non-zero movement must be ignored once command API was used.
+            let non_zero_basic = BasicInput {
+                move_x: 127,
+                move_y: 127,
+                ..BasicInput::default()
+            };
+            let frame = decode_frame(&buf.push_basic(1, 0, non_zero_basic, 0));
+            assert_eq!(frame.inputs.len(), 1);
+            assert_eq!(
+                frame.inputs[0],
+                MobaInput {
+                    cmd_seq: 2,
+                    command: MobaCommand::MoveTo {
+                        x_dm: 300,
+                        z_dm: -400
+                    },
+                }
+            );
+        }
+
+        #[test]
+        fn moba_buf_burst_repeats_and_preserves_input_redundancy() {
+            let mut buf = MobaBuf::new();
+            assert!(buf.queue_moba_command(POPGUN_MOBA_CMD_BUY_ITEM, 1, 0, 0));
+            assert!(buf.queue_moba_command(POPGUN_MOBA_CMD_CAST_ABILITY, 0, 50, -50));
+
+            let mut emitted_cmds = Vec::new();
+            for tick in 1..=12 {
+                let frame = decode_frame(&buf.push_basic(tick, 0, BasicInput::default(), 0));
+                assert!(frame.inputs.len() <= INPUT_REDUNDANCY);
+                assert_eq!(frame.inputs.len(), (tick as usize).min(INPUT_REDUNDANCY));
+                emitted_cmds.push(*frame.inputs.last().expect("last input"));
+            }
+
+            // BuyItem stays active for 2 ticks (rem 8->7, 7->6), then CastAbility takes over for 8 ticks, then Idle.
+            assert_eq!(emitted_cmds[0].command, MobaCommand::BuyItem { item_id: 1 });
+            assert_eq!(emitted_cmds[1].command, MobaCommand::BuyItem { item_id: 1 });
+            for item in &emitted_cmds[2..10] {
+                assert_eq!(
+                    item.command,
+                    MobaCommand::CastAbility {
+                        slot: 0,
+                        x_dm: 50,
+                        z_dm: -50
+                    }
+                );
+            }
+            assert_eq!(emitted_cmds[10].command, MobaCommand::Idle);
+            assert_eq!(emitted_cmds[10].cmd_seq, 0);
+            assert_eq!(emitted_cmds[11].command, MobaCommand::Idle);
+        }
+
+        #[test]
+        fn moba_buf_validates_args_and_clamps_coordinates() {
+            let mut buf = MobaBuf::new();
+            assert!(!buf.queue_moba_command(99, 0, 0, 0));
+            assert!(!buf.queue_moba_command(POPGUN_MOBA_CMD_CAST_ABILITY, -1, 0, 0));
+            assert!(!buf.queue_moba_command(POPGUN_MOBA_CMD_CAST_ABILITY, 4, 0, 0));
+            assert!(!buf.queue_moba_command(POPGUN_MOBA_CMD_BUY_ITEM, 0, 0, 0));
+            assert!(!buf.queue_moba_command(POPGUN_MOBA_CMD_BUY_ITEM, 70_000, 0, 0));
+            assert!(!buf.used_command_api);
+
+            assert!(buf.queue_moba_command(POPGUN_MOBA_CMD_MOVE_TO, 999_999, -999_999, 0));
+            assert_eq!(
+                buf.queue[0].command,
+                MobaCommand::MoveTo {
+                    x_dm: i32::from(i16::MAX),
+                    z_dm: i32::from(i16::MIN),
+                }
+            );
         }
     }
 }

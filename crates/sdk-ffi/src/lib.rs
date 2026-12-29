@@ -5,6 +5,8 @@ pub mod abi;
 mod bot_ai;
 #[cfg(all(test, feature = "genre-space", not(target_arch = "wasm32")))]
 mod bot_ai_tests;
+#[cfg(all(feature = "genre-moba", not(target_arch = "wasm32")))]
+mod bot_moba;
 #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
 mod bot_steering;
 mod client;
@@ -455,6 +457,44 @@ pub unsafe extern "C" fn popgun_client_get_net_stats(
         };
         unsafe {
             out_stats.write(stats);
+        }
+        1
+    }))
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn popgun_client_send_moba_command(
+    client: *mut PopgunClient,
+    cmd_kind: u8,
+    arg0: i32,
+    arg1: i32,
+    arg2: i32,
+) -> u8 {
+    if client.is_null() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        u8::from(unsafe { &mut *client }.send_moba_command(cmd_kind, arg0, arg1, arg2))
+    }))
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn popgun_client_get_moba_hud(
+    client: *const PopgunClient,
+    out_hud: *mut PopgunMobaHud,
+    out_size: u32,
+) -> u8 {
+    if client.is_null() || out_hud.is_null() || out_size as usize != size_of::<PopgunMobaHud>() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(hud) = unsafe { &*client }.moba_hud() else {
+            return 0;
+        };
+        unsafe {
+            out_hud.write(*hud);
         }
         1
     }))

@@ -95,6 +95,30 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "PopGun")
 	void ClearFpsInput();
 
+	UFUNCTION(BlueprintCallable, Category = "Popgun|MOBA")
+	bool SendMobaMoveTo(FVector TargetWorldCm);
+
+	UFUNCTION(BlueprintCallable, Category = "Popgun|MOBA")
+	bool SendMobaCastAbility(int32 AbilitySlot, FVector TargetWorldCm);
+
+	UFUNCTION(BlueprintCallable, Category = "Popgun|MOBA")
+	bool SendMobaBuyItem(int32 ItemId);
+
+	UFUNCTION(BlueprintCallable, Category = "Popgun|MOBA")
+	bool GetMobaHud(FPopgunMobaHud& OutHud) const;
+
+	UFUNCTION(BlueprintPure, Category = "Popgun|MOBA")
+	static EPopgunMobaUnitKind UnpackMobaUnitKind(int32 CharacterByte)
+	{
+		return static_cast<EPopgunMobaUnitKind>(CharacterByte & 0x03);
+	}
+
+	UFUNCTION(BlueprintPure, Category = "Popgun|MOBA")
+	static int32 UnpackMobaUnitLevel(int32 CharacterByte)
+	{
+		return (CharacterByte >> 2) & 0x3F;
+	}
+
 	UFUNCTION(BlueprintCallable, Category = "PopGun")
 	void ConfigureBots(int32 Count, EPopgunBotDifficulty Difficulty);
 

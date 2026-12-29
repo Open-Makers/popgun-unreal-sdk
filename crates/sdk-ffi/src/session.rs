@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
+use crate::abi::PopgunMobaHud;
 use crate::genre::{BasicInput, FpsControlInput, GenreCodec, InputBuffer, lookup_genre};
 #[cfg(not(target_arch = "wasm32"))]
 use net::{Channel, DEV_PRIVATE_KEY, DEV_PROTOCOL_ID, LinkStats, NetClient};
@@ -456,6 +457,7 @@ pub(crate) struct Session {
     pub(crate) map_hash: u64,
     pub(crate) map_epoch: u16,
     recent_inputs: Box<dyn InputBuffer>,
+    pub(crate) latest_moba_hud: Option<PopgunMobaHud>,
     pub(crate) send_accumulator: f64,
     pub(crate) telemetry: NetTelemetry,
 }
@@ -493,6 +495,7 @@ impl Session {
             map_hash: 0,
             map_epoch: 0,
             recent_inputs: codec.make_input_buffer(),
+            latest_moba_hud: None,
             send_accumulator: 0.0,
             telemetry: NetTelemetry::new(),
         })
@@ -522,6 +525,7 @@ impl Session {
             map_hash: 0,
             map_epoch: 0,
             recent_inputs: codec.make_input_buffer(),
+            latest_moba_hud: None,
             send_accumulator: 0.0,
             telemetry: NetTelemetry::new(),
         })
@@ -602,9 +606,29 @@ impl Session {
                 Ok(Control::Reject { reason }) => {
                     self.rejected = Some(format!("{reason:?}"));
                 }
+                Ok(Control::RulesData(payload)) => {
+                    if let Some(hud) = self.codec.decode_moba_hud(&payload) {
+                        self.latest_moba_hud = Some(hud);
+                    }
+                }
                 _ => {}
             }
         }
+    }
+
+    pub(crate) fn queue_moba_command(
+        &mut self,
+        cmd_kind: u8,
+        arg0: i32,
+        arg1: i32,
+        arg2: i32,
+    ) -> bool {
+        self.recent_inputs
+            .queue_moba_command(cmd_kind, arg0, arg1, arg2)
+    }
+
+    pub(crate) fn latest_moba_hud(&self) -> Option<&PopgunMobaHud> {
+        self.latest_moba_hud.as_ref()
     }
 
     pub(crate) fn drain_latest_snapshot(&mut self) -> (Option<FullSnapshot>, u32) {

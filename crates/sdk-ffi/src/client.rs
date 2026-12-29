@@ -1,10 +1,16 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::net::SocketAddr;
-#[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
+#[cfg(all(
+    any(feature = "genre-space", feature = "genre-moba"),
+    not(target_arch = "wasm32")
+))]
 use std::time::{Duration, Instant};
 
+use crate::abi::PopgunMobaHud;
 #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
 use crate::bot_ai::SpaceBotAi;
+#[cfg(all(feature = "genre-moba", not(target_arch = "wasm32")))]
+use crate::bot_moba::MobaBotAi;
 #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
 use crate::bot_steering::BotDifficulty;
 use crate::genre::{
@@ -17,13 +23,32 @@ use protocol::Control;
 
 const MAX_LOCAL_BOTS: usize = 24;
 const MAX_DT_SECS: f64 = 0.25;
-#[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
+#[cfg(all(
+    any(feature = "genre-space", feature = "genre-moba"),
+    not(target_arch = "wasm32")
+))]
 const BOT_RETRY_COOLDOWN: Duration = Duration::from_secs(2);
 
-#[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
+#[cfg(all(
+    any(feature = "genre-space", feature = "genre-moba"),
+    not(target_arch = "wasm32")
+))]
+enum BotBrain {
+    #[cfg(feature = "genre-space")]
+    Space(Box<SpaceBotAi>),
+    #[cfg(feature = "genre-moba")]
+    Moba(MobaBotAi),
+}
+
+#[cfg(all(
+    any(feature = "genre-space", feature = "genre-moba"),
+    not(target_arch = "wasm32")
+))]
 struct LocalBot {
     session: Session,
-    ai: SpaceBotAi,
+    brain: BotBrain,
+    #[cfg(feature = "genre-moba")]
+    entities: Vec<DecodedEntity>,
 }
 
 pub struct PopgunClient {
@@ -35,6 +60,7 @@ pub struct PopgunClient {
     server_addr: Option<SocketAddr>,
     orphan_leave_tx: Option<Vec<u8>>,
     entities: Vec<DecodedEntity>,
+    latest_moba_hud: Option<PopgunMobaHud>,
     move_override: Option<(f32, f32, f32)>,
     aim_override: Option<(f32, f32)>,
     fire_input: bool,
@@ -43,15 +69,30 @@ pub struct PopgunClient {
     missile_input: bool,
     missile_latched: bool,
     fps_input: Option<FpsControlInput>,
-    #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        any(feature = "genre-space", feature = "genre-moba"),
+        not(target_arch = "wasm32")
+    ))]
     bots: Vec<LocalBot>,
-    #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
-    bot_difficulty: BotDifficulty,
-    #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        any(feature = "genre-space", feature = "genre-moba"),
+        not(target_arch = "wasm32")
+    ))]
+    bot_difficulty: u8,
+    #[cfg(all(
+        any(feature = "genre-space", feature = "genre-moba"),
+        not(target_arch = "wasm32")
+    ))]
     desired_bot_count: usize,
-    #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        any(feature = "genre-space", feature = "genre-moba"),
+        not(target_arch = "wasm32")
+    ))]
     bot_retry_at: Option<Instant>,
-    #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        any(feature = "genre-space", feature = "genre-moba"),
+        not(target_arch = "wasm32")
+    ))]
     next_bot_serial: u32,
 }
 
@@ -72,6 +113,7 @@ impl PopgunClient {
             server_addr: None,
             orphan_leave_tx: None,
             entities: Vec::new(),
+            latest_moba_hud: None,
             move_override: None,
             aim_override: None,
             fire_input: false,
@@ -80,15 +122,30 @@ impl PopgunClient {
             missile_input: false,
             missile_latched: false,
             fps_input: None,
-            #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
+            #[cfg(all(
+                any(feature = "genre-space", feature = "genre-moba"),
+                not(target_arch = "wasm32")
+            ))]
             bots: Vec::new(),
-            #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
-            bot_difficulty: BotDifficulty::Normal,
-            #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
+            #[cfg(all(
+                any(feature = "genre-space", feature = "genre-moba"),
+                not(target_arch = "wasm32")
+            ))]
+            bot_difficulty: 1,
+            #[cfg(all(
+                any(feature = "genre-space", feature = "genre-moba"),
+                not(target_arch = "wasm32")
+            ))]
             desired_bot_count: 0,
-            #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
+            #[cfg(all(
+                any(feature = "genre-space", feature = "genre-moba"),
+                not(target_arch = "wasm32")
+            ))]
             bot_retry_at: None,
-            #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
+            #[cfg(all(
+                any(feature = "genre-space", feature = "genre-moba"),
+                not(target_arch = "wasm32")
+            ))]
             next_bot_serial: 0,
         }
     }
@@ -209,7 +266,10 @@ impl PopgunClient {
     }
 
     pub fn disconnect(&mut self) {
-        #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
+        #[cfg(all(
+            any(feature = "genre-space", feature = "genre-moba"),
+            not(target_arch = "wasm32")
+        ))]
         {
             for mut bot in self.bots.drain(..) {
                 bot.session.disconnect();
@@ -230,6 +290,7 @@ impl PopgunClient {
             self.server_addr = None;
         }
         self.entities.clear();
+        self.latest_moba_hud = None;
         self.missile_input = false;
         self.missile_latched = false;
         self.status_text = "disconnected".to_owned();
@@ -312,36 +373,72 @@ impl PopgunClient {
         self.fps_input = None;
     }
 
+    pub fn send_moba_command(&mut self, cmd_kind: u8, arg0: i32, arg1: i32, arg2: i32) -> bool {
+        let Some(session) = &mut self.session else {
+            return false;
+        };
+        if !session.welcomed {
+            return false;
+        }
+        session.queue_moba_command(cmd_kind, arg0, arg1, arg2)
+    }
+
+    pub fn moba_hud(&self) -> Option<&PopgunMobaHud> {
+        self.latest_moba_hud.as_ref()
+    }
+
     pub fn configure_bots(&mut self, count: u32, difficulty: u8) {
-        #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
+        #[cfg(all(
+            any(feature = "genre-space", feature = "genre-moba"),
+            not(target_arch = "wasm32")
+        ))]
         {
             self.desired_bot_count = (count as usize).min(MAX_LOCAL_BOTS);
-            self.bot_difficulty = BotDifficulty::from_u8(difficulty);
+            self.bot_difficulty = difficulty;
             self.reconcile_bots();
         }
-        #[cfg(not(all(feature = "genre-space", not(target_arch = "wasm32"))))]
+        #[cfg(not(all(
+            any(feature = "genre-space", feature = "genre-moba"),
+            not(target_arch = "wasm32")
+        )))]
         {
             let _ = (count, difficulty, MAX_LOCAL_BOTS);
         }
     }
 
     pub fn bot_count(&self) -> u32 {
-        #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
+        #[cfg(all(
+            any(feature = "genre-space", feature = "genre-moba"),
+            not(target_arch = "wasm32")
+        ))]
         {
             self.bots.len() as u32
         }
-        #[cfg(not(all(feature = "genre-space", not(target_arch = "wasm32"))))]
+        #[cfg(not(all(
+            any(feature = "genre-space", feature = "genre-moba"),
+            not(target_arch = "wasm32")
+        )))]
         {
             0
         }
     }
 
-    #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
+    #[cfg(all(
+        any(feature = "genre-space", feature = "genre-moba"),
+        not(target_arch = "wasm32")
+    ))]
     fn reconcile_bots(&mut self) {
         let Some(addr) = self.server_addr else {
             return;
         };
-        if self.rules_name != "space" {
+        let supports_bots = match self.rules_name.as_str() {
+            #[cfg(feature = "genre-space")]
+            "space" => true,
+            #[cfg(feature = "genre-moba")]
+            "moba" => true,
+            _ => false,
+        };
+        if !supports_bots {
             return;
         }
         while self.bots.len() > self.desired_bot_count {
@@ -358,12 +455,22 @@ impl PopgunClient {
         while self.bots.len() < self.desired_bot_count {
             self.next_bot_serial = self.next_bot_serial.wrapping_add(1).max(1);
             let serial = self.next_bot_serial;
-            let slot = self.bots.len() as u32 + 1;
+            let bot_index = self.bots.len();
+            let slot = bot_index as u32 + 1;
             let name = format!("BOT-{slot:02}-{serial}");
+            let brain = match self.rules_name.as_str() {
+                #[cfg(feature = "genre-space")]
+                "space" => BotBrain::Space(Box::new(SpaceBotAi::new(serial))),
+                #[cfg(feature = "genre-moba")]
+                "moba" => BotBrain::Moba(MobaBotAi::new(bot_index)),
+                _ => break,
+            };
             match Session::connect(addr, &self.rules_name, &name) {
                 Ok(session) => self.bots.push(LocalBot {
                     session,
-                    ai: SpaceBotAi::new(serial),
+                    brain,
+                    #[cfg(feature = "genre-moba")]
+                    entities: Vec::new(),
                 }),
                 Err(_) => {
                     self.bot_retry_at = Some(Instant::now() + BOT_RETRY_COOLDOWN);
@@ -395,6 +502,9 @@ impl PopgunClient {
                 }
 
                 session.handle_controls();
+                if let Some(hud) = session.latest_moba_hud() {
+                    self.latest_moba_hud = Some(*hud);
+                }
                 if let Some(reason) = session.rejected.take() {
                     self.status_text = format!("rejected: {reason}");
                     drop_session = true;
@@ -456,7 +566,10 @@ impl PopgunClient {
         if drop_session {
             self.disconnect();
         } else {
-            #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
+            #[cfg(all(
+                any(feature = "genre-space", feature = "genre-moba"),
+                not(target_arch = "wasm32")
+            ))]
             {
                 let mut pruned_any = false;
                 self.bots.retain_mut(|bot| {
@@ -485,32 +598,70 @@ impl PopgunClient {
                 if self.is_connected() && self.bots.len() != self.desired_bot_count {
                     self.reconcile_bots();
                 }
-                let difficulty = self.bot_difficulty;
+                #[cfg(feature = "genre-space")]
+                let difficulty = BotDifficulty::from_u8(self.bot_difficulty);
+                #[cfg(feature = "genre-space")]
                 let own_player_id = self.session.as_ref().and_then(|s| s.player_id);
+                #[cfg(feature = "genre-space")]
                 let snapshot_tick = self.session.as_ref().map_or(0, |s| s.last_snapshot_tick);
+                #[cfg(feature = "genre-space")]
                 let world_snapshot = &self.entities;
                 for bot in &mut self.bots {
-                    let _ = bot.session.drain_latest_snapshot();
+                    let (latest, _) = bot.session.drain_latest_snapshot();
+                    #[cfg(feature = "genre-moba")]
+                    if matches!(bot.brain, BotBrain::Moba(_))
+                        && let Some(snap) = latest
+                    {
+                        bot.entities.clear();
+                        for ent in &snap.entities {
+                            if let Some(decoded) =
+                                bot.session.codec.decode_entity(ent.id, &ent.data)
+                            {
+                                bot.entities.push(decoded);
+                            }
+                        }
+                    }
+                    #[cfg(not(feature = "genre-moba"))]
+                    let _ = latest;
+
                     if bot.session.welcomed {
-                        bot.ai.sync_map(&bot.session.map_name, bot.session.map_hash);
+                        #[cfg(feature = "genre-space")]
+                        if let BotBrain::Space(ai) = &mut bot.brain {
+                            ai.sync_map(&bot.session.map_name, bot.session.map_hash);
+                        }
                         let step_dt = 1.0 / f64::from(bot.session.tick_hz.max(1));
                         bot.session.send_accumulator += clamped_dt;
                         let mut steps = 0u32;
                         while bot.session.send_accumulator >= step_dt && steps < 4 {
                             bot.session.send_accumulator -= step_dt;
                             steps += 1;
-                            let owner = bot.session.player_id.unwrap_or(0);
-                            let (input, vertical) = bot.ai.step(
-                                step_dt as f32,
-                                owner,
-                                own_player_id,
-                                difficulty,
-                                snapshot_tick,
-                                bot.session.tick_hz,
-                                bot.session.tick,
-                                world_snapshot,
-                            );
-                            bot.session.send_basic_input(input, vertical);
+                            match &mut bot.brain {
+                                #[cfg(feature = "genre-space")]
+                                BotBrain::Space(ai) => {
+                                    let owner = bot.session.player_id.unwrap_or(0);
+                                    let (input, vertical) = ai.step(
+                                        step_dt as f32,
+                                        owner,
+                                        own_player_id,
+                                        difficulty,
+                                        snapshot_tick,
+                                        bot.session.tick_hz,
+                                        bot.session.tick,
+                                        world_snapshot,
+                                    );
+                                    bot.session.send_basic_input(input, vertical);
+                                }
+                                #[cfg(feature = "genre-moba")]
+                                BotBrain::Moba(ai) => {
+                                    ai.step(
+                                        step_dt as f32,
+                                        &mut bot.session,
+                                        &bot.entities,
+                                        self.bot_difficulty,
+                                    );
+                                    bot.session.send_basic_input(BasicInput::default(), 0);
+                                }
+                            }
                         }
                         if bot.session.send_accumulator >= step_dt {
                             bot.session.send_accumulator %= step_dt;
@@ -559,11 +710,17 @@ impl PopgunClient {
     }
 
     pub fn is_local_bot_owner(&self, owner: u32) -> bool {
-        #[cfg(all(feature = "genre-space", not(target_arch = "wasm32")))]
+        #[cfg(all(
+            any(feature = "genre-space", feature = "genre-moba"),
+            not(target_arch = "wasm32")
+        ))]
         {
             self.bots.iter().any(|b| b.session.player_id == Some(owner))
         }
-        #[cfg(not(all(feature = "genre-space", not(target_arch = "wasm32"))))]
+        #[cfg(not(all(
+            any(feature = "genre-space", feature = "genre-moba"),
+            not(target_arch = "wasm32")
+        )))]
         {
             let _ = owner;
             false

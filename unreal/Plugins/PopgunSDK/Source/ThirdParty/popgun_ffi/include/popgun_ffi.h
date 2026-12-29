@@ -5,6 +5,17 @@
 #include <stdint.h>
 
 #define POPGUN_ABI_VERSION 2u
+#define POPGUN_MOBA_HUD_SIZE 80u
+
+#define POPGUN_MOBA_CMD_MOVE_TO 1u
+#define POPGUN_MOBA_CMD_CAST_ABILITY 2u
+#define POPGUN_MOBA_CMD_BUY_ITEM 3u
+
+#define POPGUN_MOBA_STATUS_STUNNED (1u << 0)
+#define POPGUN_MOBA_STATUS_SLOWED (1u << 1)
+#define POPGUN_MOBA_STATUS_CASTING (1u << 2)
+#define POPGUN_MOBA_STATUS_TOWER_AGGRO (1u << 3)
+#define POPGUN_MOBA_STATUS_DEAD (1u << 4)
 
 #ifdef __cplusplus
 extern "C" {
@@ -54,6 +65,30 @@ typedef struct PopgunObstacle {
     uint32_t kind;
 } PopgunObstacle;
 
+typedef struct PopgunMobaHud {
+    uint32_t gold;
+    uint32_t xp;
+    uint32_t team1_kills;
+    uint32_t team2_kills;
+    uint32_t wave_number;
+    float max_hp;
+    float max_mana;
+    float wave_timer_secs;
+    float respawn_timer_secs;
+    float rematch_timer_secs;
+    float cooldown_remaining[4];
+    uint16_t items[6];
+    uint16_t match_epoch;
+    uint16_t attack_damage;
+    uint16_t move_speed_dm;
+    uint8_t local_team;
+    uint8_t winner_team;
+    uint8_t level;
+    uint8_t status_flags;
+    uint8_t team1_core_hp_pct;
+    uint8_t team2_core_hp_pct;
+} PopgunMobaHud;
+
 #ifdef __cplusplus
 static_assert(sizeof(PopgunEntity) == 48, "PopgunEntity size mismatch");
 static_assert(alignof(PopgunEntity) == 8, "PopgunEntity align mismatch");
@@ -73,6 +108,15 @@ static_assert(sizeof(PopgunObstacle) == 20, "PopgunObstacle size mismatch");
 static_assert(alignof(PopgunObstacle) == 4, "PopgunObstacle align mismatch");
 static_assert(offsetof(PopgunObstacle, radius) == 12, "PopgunObstacle.radius offset mismatch");
 static_assert(offsetof(PopgunObstacle, kind) == 16, "PopgunObstacle.kind offset mismatch");
+
+static_assert(sizeof(PopgunMobaHud) == 80, "PopgunMobaHud size mismatch");
+static_assert(alignof(PopgunMobaHud) == 4, "PopgunMobaHud align mismatch");
+static_assert(offsetof(PopgunMobaHud, max_hp) == 20, "PopgunMobaHud.max_hp offset mismatch");
+static_assert(offsetof(PopgunMobaHud, cooldown_remaining) == 40, "PopgunMobaHud.cooldown_remaining offset mismatch");
+static_assert(offsetof(PopgunMobaHud, items) == 56, "PopgunMobaHud.items offset mismatch");
+static_assert(offsetof(PopgunMobaHud, match_epoch) == 68, "PopgunMobaHud.match_epoch offset mismatch");
+static_assert(offsetof(PopgunMobaHud, local_team) == 74, "PopgunMobaHud.local_team offset mismatch");
+static_assert(offsetof(PopgunMobaHud, team2_core_hp_pct) == 79, "PopgunMobaHud.team2_core_hp_pct offset mismatch");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(PopgunEntity) == 48, "PopgunEntity size mismatch");
 _Static_assert(_Alignof(PopgunEntity) == 8, "PopgunEntity align mismatch");
@@ -92,6 +136,15 @@ _Static_assert(sizeof(PopgunObstacle) == 20, "PopgunObstacle size mismatch");
 _Static_assert(_Alignof(PopgunObstacle) == 4, "PopgunObstacle align mismatch");
 _Static_assert(offsetof(PopgunObstacle, radius) == 12, "PopgunObstacle.radius offset mismatch");
 _Static_assert(offsetof(PopgunObstacle, kind) == 16, "PopgunObstacle.kind offset mismatch");
+
+_Static_assert(sizeof(PopgunMobaHud) == 80, "PopgunMobaHud size mismatch");
+_Static_assert(_Alignof(PopgunMobaHud) == 4, "PopgunMobaHud align mismatch");
+_Static_assert(offsetof(PopgunMobaHud, max_hp) == 20, "PopgunMobaHud.max_hp offset mismatch");
+_Static_assert(offsetof(PopgunMobaHud, cooldown_remaining) == 40, "PopgunMobaHud.cooldown_remaining offset mismatch");
+_Static_assert(offsetof(PopgunMobaHud, items) == 56, "PopgunMobaHud.items offset mismatch");
+_Static_assert(offsetof(PopgunMobaHud, match_epoch) == 68, "PopgunMobaHud.match_epoch offset mismatch");
+_Static_assert(offsetof(PopgunMobaHud, local_team) == 74, "PopgunMobaHud.local_team offset mismatch");
+_Static_assert(offsetof(PopgunMobaHud, team2_core_hp_pct) == 79, "PopgunMobaHud.team2_core_hp_pct offset mismatch");
 #endif
 
 typedef uint32_t (*popgun_abi_version_fn)(void);
@@ -140,6 +193,18 @@ typedef uint32_t (*popgun_space_obstacles_fn)(PopgunObstacle *out_buf, uint32_t 
 typedef uint8_t (*popgun_space_carrier_contact_fn)(
     float from_x, float from_y, float from_z, float to_x, float to_y, float to_z,
     float *out_pos_xyz, float *out_normal_xyz);
+typedef uint8_t (*popgun_client_send_moba_command_fn)(
+    PopgunClient *client,
+    uint8_t cmd_kind,
+    int32_t arg0,
+    int32_t arg1,
+    int32_t arg2
+);
+typedef uint8_t (*popgun_client_get_moba_hud_fn)(
+    const PopgunClient *client,
+    PopgunMobaHud *out_hud,
+    uint32_t out_size
+);
 
 uint32_t popgun_abi_version(void);
 uint32_t popgun_entity_size(void);
@@ -190,6 +255,18 @@ uint32_t popgun_space_obstacles(PopgunObstacle *out_buf, uint32_t max_count);
 uint8_t popgun_space_carrier_contact(
     float from_x, float from_y, float from_z, float to_x, float to_y, float to_z,
     float *out_pos_xyz, float *out_normal_xyz);
+uint8_t popgun_client_send_moba_command(
+    PopgunClient *client,
+    uint8_t cmd_kind,
+    int32_t arg0,
+    int32_t arg1,
+    int32_t arg2
+);
+uint8_t popgun_client_get_moba_hud(
+    const PopgunClient *client,
+    PopgunMobaHud *out_hud,
+    uint32_t out_size
+);
 
 #ifdef __cplusplus
 }

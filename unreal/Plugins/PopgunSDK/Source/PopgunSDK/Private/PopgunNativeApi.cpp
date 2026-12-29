@@ -145,6 +145,16 @@ bool FPopgunNativeApi::Load(const FString& PluginBaseDir)
 		return false;
 	}
 
+	// Optional additive v2 symbols (MOBA commands & HUD).
+	if (void* Raw = FPlatformProcess::GetDllExport(DllHandle, TEXT("popgun_client_send_moba_command")))
+	{
+		client_send_moba_command = reinterpret_cast<popgun_client_send_moba_command_fn>(Raw);
+	}
+	if (void* Raw = FPlatformProcess::GetDllExport(DllHandle, TEXT("popgun_client_get_moba_hud")))
+	{
+		client_get_moba_hud = reinterpret_cast<popgun_client_get_moba_hud_fn>(Raw);
+	}
+
 	const uint32 NativeAbi = abi_version();
 	const uint32 NativeEntitySize = entity_size();
 	const uint32 NativeNetStatsSize = net_stats_size();
@@ -288,4 +298,6 @@ void FPopgunNativeApi::ResetPointers()
 	client_get_net_stats = nullptr;
 	space_obstacles = nullptr;
 	space_carrier_contact = nullptr;
+	client_send_moba_command = nullptr;
+	client_get_moba_hud = nullptr;
 }

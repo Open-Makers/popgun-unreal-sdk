@@ -11,6 +11,15 @@ enum class EPopgunBotDifficulty : uint8
 	Hard = 2
 };
 
+UENUM(BlueprintType)
+enum class EPopgunMobaUnitKind : uint8
+{
+	Hero = 0,
+	Minion = 1,
+	Tower = 2,
+	Core = 3
+};
+
 USTRUCT(BlueprintType)
 struct POPGUNSDK_API FPopgunEntity
 {
@@ -108,4 +117,82 @@ struct POPGUNSDK_API FPopgunObstacle
 
 	UPROPERTY(BlueprintReadWrite, Category = "PopGun")
 	int32 Kind = 0;
+};
+
+USTRUCT(BlueprintType)
+struct POPGUNSDK_API FPopgunMobaHud
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "Popgun|MOBA")
+	int32 Gold = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Popgun|MOBA")
+	int32 Xp = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Popgun|MOBA")
+	int32 Level = 1;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Popgun|MOBA")
+	float MaxHp = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Popgun|MOBA")
+	float MaxMana = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Popgun|MOBA")
+	int32 AttackDamage = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Popgun|MOBA")
+	float MoveSpeed = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Popgun|MOBA")
+	float CooldownQ = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Popgun|MOBA")
+	float CooldownW = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Popgun|MOBA")
+	float CooldownE = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Popgun|MOBA")
+	float CooldownR = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Popgun|MOBA")
+	TArray<int32> Items;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Popgun|MOBA")
+	int32 StatusFlags = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Popgun|MOBA")
+	float RespawnTimerSecs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Popgun|MOBA")
+	int32 LocalTeam = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Popgun|MOBA")
+	int32 Team1Kills = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Popgun|MOBA")
+	int32 Team2Kills = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Popgun|MOBA")
+	int32 Team1CoreHpPct = 100;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Popgun|MOBA")
+	int32 Team2CoreHpPct = 100;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Popgun|MOBA")
+	int32 WaveNumber = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Popgun|MOBA")
+	float WaveTimerSecs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Popgun|MOBA")
+	int32 WinnerTeam = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Popgun|MOBA")
+	float RematchTimerSecs = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Popgun|MOBA")
+	int32 MatchEpoch = 0;
 };

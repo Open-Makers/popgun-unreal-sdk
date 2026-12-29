@@ -212,3 +212,158 @@ fn loopback_handshake_and_snapshot_decode() {
         popgun_client_destroy(client);
     }
 }
+
+#[test]
+fn moba_hud_layout_and_null_guards() {
+    assert_eq!(size_of::<PopgunMobaHud>(), POPGUN_MOBA_HUD_SIZE);
+    assert_eq!(align_of::<PopgunMobaHud>(), 4);
+    assert_eq!(core::mem::offset_of!(PopgunMobaHud, gold), 0);
+    assert_eq!(core::mem::offset_of!(PopgunMobaHud, max_hp), 20);
+    assert_eq!(core::mem::offset_of!(PopgunMobaHud, cooldown_remaining), 40);
+    assert_eq!(core::mem::offset_of!(PopgunMobaHud, items), 56);
+    assert_eq!(core::mem::offset_of!(PopgunMobaHud, match_epoch), 68);
+    assert_eq!(core::mem::offset_of!(PopgunMobaHud, attack_damage), 70);
+    assert_eq!(core::mem::offset_of!(PopgunMobaHud, move_speed_dm), 72);
+    assert_eq!(core::mem::offset_of!(PopgunMobaHud, local_team), 74);
+    assert_eq!(core::mem::offset_of!(PopgunMobaHud, winner_team), 75);
+    assert_eq!(core::mem::offset_of!(PopgunMobaHud, level), 76);
+    assert_eq!(core::mem::offset_of!(PopgunMobaHud, status_flags), 77);
+    assert_eq!(core::mem::offset_of!(PopgunMobaHud, team1_core_hp_pct), 78);
+    assert_eq!(core::mem::offset_of!(PopgunMobaHud, team2_core_hp_pct), 79);
+
+    unsafe {
+        let mut hud = PopgunMobaHud::default();
+        assert_eq!(
+            popgun_client_send_moba_command(ptr::null_mut(), POPGUN_MOBA_CMD_MOVE_TO, 0, 0, 0),
+            0
+        );
+        assert_eq!(
+            popgun_client_get_moba_hud(ptr::null(), &mut hud, POPGUN_MOBA_HUD_SIZE as u32),
+            0
+        );
+
+        let client = popgun_client_create();
+        assert!(!client.is_null());
+        assert_eq!(
+            popgun_client_send_moba_command(client, POPGUN_MOBA_CMD_MOVE_TO, 10, 20, 0),
+            0
+        );
+        assert_eq!(
+            popgun_client_get_moba_hud(client, ptr::null_mut(), POPGUN_MOBA_HUD_SIZE as u32),
+            0
+        );
+        assert_eq!(
+            popgun_client_get_moba_hud(client, &mut hud, (POPGUN_MOBA_HUD_SIZE - 1) as u32),
+            0
+        );
+        assert_eq!(
+            popgun_client_get_moba_hud(client, &mut hud, POPGUN_MOBA_HUD_SIZE as u32),
+            0
+        );
+        popgun_client_destroy(client);
+    }
+}
+
+#[cfg(feature = "genre-moba")]
+#[test]
+fn moba_pump_sim_roundtrip_buy_cast_and_hud() {
+    let mut sim = sim::Sim::<rules_moba::MobaRules>::new(
+        &sim::MapData::default(),
+        rules_moba::MobaConfig::default(),
+        1,
+        30,
+    );
+    let p1 = sim::PlayerId(1);
+    sim.join(p1, &sim::JoinData::default());
+
+    unsafe {
+        let client = popgun_client_create();
+        assert!(!client.is_null());
+        popgun_client_set_rules_name(client, c"moba".as_ptr());
+        assert_eq!(ffi_connect_pump(client), 1);
+
+        // Drain Hello and inject Welcome.
+        popgun_client_poll(client, 0.016);
+        let mut ch = 0u8;
+        let mut tx = [0u8; 4096];
+        let _ = ffi_pop_packet(client, &raw mut ch, tx.as_mut_ptr(), tx.len() as u32);
+
+        let welcome = protocol::encode(&protocol::Control::Welcome(protocol::Welcome {
+            player_id: p1.0,
+            tick_hz: 30,
+            server_tick: 0,
+            map_name: "rift".to_owned(),
+            map_hash: 0,
+            map_epoch: 0,
+        }));
+        assert_eq!(
+            ffi_push_packet(client, 0, welcome.as_ptr(), welcome.len() as u32),
+            1
+        );
+        popgun_client_poll(client, 0.016);
+        assert_eq!(popgun_client_is_connected(client), 1);
+
+        // Queue BuyItem(1 = Iron Blade, cost 350) and CastAbility(0 = Arcane Bolt, near Team 1 spawn).
+        assert_eq!(
+            popgun_client_send_moba_command(client, POPGUN_MOBA_CMD_BUY_ITEM, 1, 0, 0),
+            1
+        );
+        assert_eq!(
+            popgun_client_send_moba_command(client, POPGUN_MOBA_CMD_CAST_ABILITY, 0, -450, -450),
+            1
+        );
+
+        let dt = 1.0 / 30.0;
+        for _ in 0..15 {
+            popgun_client_poll(client, dt);
+            let mut latest_input: Option<rules_moba::MobaInput> = None;
+            loop {
+                let n = ffi_pop_packet(client, &raw mut ch, tx.as_mut_ptr(), tx.len() as u32);
+                if n <= 0 {
+                    break;
+                }
+                if ch == 1
+                    && let Ok(frame) = protocol::decode::<protocol::Input<rules_moba::MobaInput>>(
+                        &tx[..n as usize],
+                    )
+                    && let Some(last) = frame.inputs.last()
+                {
+                    latest_input = Some(*last);
+                }
+            }
+            let mut inputs = std::collections::BTreeMap::new();
+            if let Some(inp) = latest_input {
+                inputs.insert(p1, inp);
+            }
+            let _ = sim.tick(inputs);
+            for payload in sim.drain_client_payloads(p1) {
+                let msg = protocol::encode(&protocol::Control::RulesData(payload));
+                assert_eq!(
+                    ffi_push_packet(client, 0, msg.as_ptr(), msg.len() as u32),
+                    1
+                );
+            }
+        }
+        popgun_client_poll(client, dt);
+
+        let mut hud = PopgunMobaHud::default();
+        assert_eq!(
+            popgun_client_get_moba_hud(client, &raw mut hud, POPGUN_MOBA_HUD_SIZE as u32),
+            1
+        );
+        assert_eq!(hud.items[0], 1);
+        assert!(
+            hud.gold < 500,
+            "expected gold to drop after buying item 1, got {}",
+            hud.gold
+        );
+        assert!(
+            hud.cooldown_remaining[0] > 0.0,
+            "expected slot 0 cooldown > 0 after casting Q, got {}",
+            hud.cooldown_remaining[0]
+        );
+        assert_eq!(hud.team1_core_hp_pct, 100);
+
+        popgun_client_destroy(client);
+    }
+}
