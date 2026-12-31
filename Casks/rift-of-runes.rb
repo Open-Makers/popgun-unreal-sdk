@@ -1,6 +1,6 @@
 cask "rift-of-runes" do
-  version "0.27.16"
-  sha256 "c95c61c8b4911b14014140375e8148b1ad0ef0a45905daacf519742dfe57e4fe"
+  version "0.27.4"
+  sha256 "e2ff36803d7e9bae701e2a68b514145396ba7d6bb12711c2fb26ce3204cc913a"
 
   url "https://github.com/Open-Makers/popgun-unreal-sdk/releases/download/v#{version}/rift-of-runes-v#{version}-macos.zip"
   name "Rift of Runes"
