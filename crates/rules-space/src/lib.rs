@@ -3446,11 +3446,36 @@ mod tests {
     }
 
     #[test]
+    fn carriers_fighter_survives_two_frontal_missiles() {
+        let mut sim = carriers_sim();
+        join_named(&mut sim, ALICE, "Alice");
+        let cfg = sim.state.cfg.clone();
+        let victim = sim.state.ships.get_mut(&ALICE).unwrap();
+        victim.aim_dir = Vec3::X;
+        let front = Some(Vec3::new(100.0, 0.0, 0.0));
+        for _ in 0..2 {
+            let (_, _, _, destroyed) = apply_damage(
+                victim,
+                Vec3::ZERO,
+                Vec3::ZERO,
+                front,
+                cfg.missile_damage,
+                &cfg,
+            );
+            assert!(!destroyed);
+        }
+    }
+
+    #[test]
     fn carriers_shield_quadrants_take_directional_damage_equalize_and_transfer() {
         let mut sim = carriers_sim();
         join_named(&mut sim, ALICE, "Alice");
         join_named(&mut sim, BOB, "Bob");
-        let cfg = sim.state.cfg.clone();
+        let cfg = SpaceConfig {
+            shield_damage_mult: 1.0,
+            hull_damage_mult: 1.0,
+            ..sim.state.cfg.clone()
+        };
         let qmax = cfg.max_shield * 0.25;
         let victim = sim.state.ships.get_mut(&ALICE).unwrap();
         victim.aim_dir = Vec3::X;

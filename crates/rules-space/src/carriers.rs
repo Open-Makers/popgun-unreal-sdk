@@ -1280,6 +1280,9 @@ impl crate::SpaceConfig {
             boost_multiplier: 205.0 / 130.0,
             shield_regen_delay: 8.5,
             shield_regen_per_sec: 14.0,
+            // Fighters soak ~1.8x more fire so a few hits do not end a sortie.
+            shield_damage_mult: 0.5,
+            hull_damage_mult: 0.6,
             laser_range: 800.0,
             missile_speed: 320.0,
             missile_lock_range: 700.0,

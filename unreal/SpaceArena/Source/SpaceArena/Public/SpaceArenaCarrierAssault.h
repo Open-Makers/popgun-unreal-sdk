@@ -38,7 +38,7 @@ namespace SpaceArenaAssault
 	constexpr float MatchSecs = 540.0f;
 	constexpr int32 MaxTorpedoes = 6;
 	constexpr float TorpedoCooldownSec = 4.0f;
-	constexpr float TorpedoLockRangeCm = 70000.0f;
+	constexpr float TorpedoLockRangeCm = 90000.0f;
 	constexpr float TorpedoLockCos = 0.80f;
 	constexpr float CarriersMissileLockRangeCm = 70000.0f;
 	constexpr float ResupplyRangeCm = 18000.0f;

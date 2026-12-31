@@ -1649,8 +1649,8 @@ void ASpaceArenaPawn::StepLandingCinematic(float DeltaSeconds)
 	{
 		return;
 	}
-	constexpr float HoldAfterTouchdownSec = 2.6f;
-	constexpr float MaxDurationSec = 25.0f;
+	constexpr float HoldAfterTouchdownSec = 1.8f;
+	constexpr float MaxDurationSec = 15.0f;
 	LandingCinematicSec += DeltaSeconds;
 	if (OwnDockPhase == SpaceArenaDock::DockPhaseLanded)
 	{
@@ -1677,7 +1677,7 @@ void ASpaceArenaPawn::StepLandingCinematic(float DeltaSeconds)
 	}
 }
 
-// Pulls the camera out and orbits the ship while autoland flies it onto the pad.
+// Pulls the camera out above the ship while autoland sets it down on the pad.
 void ASpaceArenaPawn::ApplyLandingCinematicCamera(float SafeDt)
 {
 	HullRoot->SetVisibility(true, true);
@@ -1689,21 +1689,21 @@ void ASpaceArenaPawn::ApplyLandingCinematicCamera(float SafeDt)
 	ApplyLandingGearVisual(OwnLandingGearRoot.Get(), OwnGearAlpha, true);
 	UpdateCockpitMeshVisibility();
 
-	const float T = LandingCinematicSec;
-	const float Ease = FMath::SmoothStep(0.0f, 7.0f, T);
+	// High rear three-quarter view looking down on the deck with a slow 20-degree drift.
+	const float Ease = FMath::SmoothStep(0.0f, 6.0f, LandingCinematicSec);
 	const float ShipYaw = ShipQuat.Rotator().Yaw;
-	const FQuat TargetQuat = FRotator(-FMath::Lerp(8.0f, 22.0f, Ease), ShipYaw + 155.0f + T * 13.0f, 0.0f).Quaternion();
-	ChaseCamQuat = FQuat::Slerp(ChaseCamQuat, TargetQuat, 1.0f - FMath::Exp(-SafeDt * 2.0f)).GetNormalized();
+	const FQuat TargetQuat = FRotator(-FMath::Lerp(18.0f, 26.0f, Ease), ShipYaw + FMath::Lerp(28.0f, 48.0f, Ease), 0.0f).Quaternion();
+	ChaseCamQuat = FQuat::Slerp(ChaseCamQuat, TargetQuat, 1.0f - FMath::Exp(-SafeDt * 1.6f)).GetNormalized();
 	if (!ChaseCamQuat.ContainsNaN())
 	{
 		CameraBoom->SetRelativeRotation(ChaseCamQuat);
 	}
-	CameraBoom->TargetArmLength = FMath::FInterpTo(CameraBoom->TargetArmLength, 1900.0f, SafeDt, 1.1f);
+	CameraBoom->TargetArmLength = FMath::FInterpTo(CameraBoom->TargetArmLength, 1150.0f, SafeDt, 1.2f);
 	CameraBoom->SocketOffset = FMath::VInterpTo(CameraBoom->SocketOffset, FVector::ZeroVector, SafeDt, 2.0f);
 	CameraBoom->TargetOffset = FMath::VInterpTo(CameraBoom->TargetOffset, FVector(0.0f, 0.0f, -OwnGearSettleCm * 0.8f), SafeDt, 2.0f);
 	Camera->SetRelativeLocation(FVector::ZeroVector);
 	Camera->SetRelativeRotation(FRotator::ZeroRotator);
-	Camera->SetFieldOfView(FMath::FInterpTo(Camera->FieldOfView, 58.0f, SafeDt, 1.4f));
+	Camera->SetFieldOfView(FMath::FInterpTo(Camera->FieldOfView, 66.0f, SafeDt, 1.4f));
 }
 
 void ASpaceArenaPawn::ApplyCameraMode(float DeltaSeconds)
@@ -2475,7 +2475,8 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 		if (bMatchTargetSpeed)
 		{
 			const FRemoteShipState* TargetState = (LockedTargetId >= 0) ? RemoteShips.Find(LockedTargetId) : nullptr;
-			if (!TargetState || TargetState->bIsFriendly || !TargetState->bClientAlive)
+			// Re-targeting onto a static subsystem must not bleed the ship down to a standstill.
+			if (!TargetState || TargetState->bIsFriendly || !TargetState->bClientAlive || SpaceArenaAssault::IsSubsystem(TargetState->EntityKind))
 			{
 				bMatchTargetSpeed = false;
 			}
@@ -2523,6 +2524,12 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 			{
 				ForwardCmd = -0.60f;
 			}
+		}
+
+		// FS2 afterburner: full thrust while held, independent of the cruise throttle setting.
+		if (bBoosting)
+		{
+			ForwardCmd = 1.0f;
 		}
 
 		if (bOwnDocked)
@@ -3513,7 +3520,15 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 				const uint8 NewDockPhase = bCarriers
 					? SpaceArenaDock::DecodeDockPhase(Entity.Aux)
 					: SpaceArenaDock::DockPhaseNone;
+				const bool bPrevExteriorDockApproach = bOwnExteriorDockApproach;
 				bOwnExteriorDockApproach = bCarriers && ((Entity.Aux & 0x04u) != 0);
+				// Only frame the final in-bay descent; the long exterior run-in reads badly as a cinematic.
+				if (NewDockPhase == SpaceArenaDock::DockPhaseApproach && !bOwnExteriorDockApproach
+					&& (PrevDockPhase != SpaceArenaDock::DockPhaseApproach || bPrevExteriorDockApproach))
+				{
+					LandingCinematicSec = 0.0f;
+					LandingCinematicLandedSec = 0.0f;
+				}
 
 				if (NewDockPhase != SpaceArenaDock::DockPhaseNone)
 				{
@@ -3541,8 +3556,6 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 					}
 					else if (NewDockPhase == SpaceArenaDock::DockPhaseApproach && PrevDockPhase != SpaceArenaDock::DockPhaseApproach)
 					{
-						LandingCinematicSec = 0.0f;
-						LandingCinematicLandedSec = 0.0f;
 						CruiseThrottle = 0.0f;
 						EffectiveThrottle = 0.0f;
 						bMatchTargetSpeed = false;

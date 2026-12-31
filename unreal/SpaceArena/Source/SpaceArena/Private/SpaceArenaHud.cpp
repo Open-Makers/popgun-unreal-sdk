@@ -1136,16 +1136,13 @@ void ASpaceArenaHud::DrawHUD()
 	{
 		const float SizeX = Canvas->SizeX;
 		const float SizeY = Canvas->SizeY;
-		const float BarH = SizeY * 0.10f * FMath::Clamp(Pawn->GetLandingCinematicSec() / 0.8f, 0.0f, 1.0f);
-		DrawRect(FLinearColor(0.0f, 0.0f, 0.0f, 0.94f), 0.0f, 0.0f, SizeX, BarH);
-		DrawRect(FLinearColor(0.0f, 0.0f, 0.0f, 0.94f), 0.0f, SizeY - BarH, SizeX, BarH);
 		const FString Caption = Pawn->GetDockPhase() == SpaceArenaDock::DockPhaseLanded
 			? TEXT("TOUCHDOWN  //  REARMING")
 			: TEXT("AUTOLAND  //  DOCKING SEQUENCE");
 		float TextW = 0.0f;
 		float TextH = 0.0f;
 		GetTextSize(Caption, TextW, TextH, SmallFont, 1.1f * S);
-		DrawText(Caption, FLinearColor(0.72f, 0.96f, 0.88f, 0.92f), (SizeX - TextW) * 0.5f, SizeY - BarH * 0.5f - TextH * 0.5f, SmallFont, 1.1f * S);
+		DrawText(Caption, FLinearColor(0.72f, 0.96f, 0.88f, 0.85f), (SizeX - TextW) * 0.5f, SizeY * 0.92f - TextH * 0.5f, SmallFont, 1.1f * S);
 		return;
 	}
 
