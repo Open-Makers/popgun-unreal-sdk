@@ -26,10 +26,15 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<UTexture2D> AuroraHoloTexture;
 
+	UPROPERTY(Transient)
+	TObjectPtr<UFont> CondensedFont;
+
 	bool bTriedLoadBastionHolo = false;
 	bool bTriedLoadAuroraHolo = false;
+	bool bTriedLoadCondensedFont = false;
 
 	UTexture2D* GetCarrierHoloTexture(bool bBastion);
+	UFont* GetCondensedFont();
 
 	void DrawScreenVignettes(const ASpaceArenaPawn* Pawn, float S);
 	void DrawTargetBracketsAndLeadPip(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float S);
@@ -41,6 +46,7 @@ private:
 	void DrawTopBar(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float S);
 	void DrawGravidar(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float CenterX, float CenterY, float S);
 	void DrawCarrierAssaultHud(const ASpaceArenaPawn* Pawn, UFont* Font, float S);
+	void DrawCarrierAssaultFlightHud(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float S);
 	void DrawCarrierGhostHologram(const ASpaceArenaPawn* Pawn, const FDisplayedRemoteShip& LockedSubsystem, const FVector2D& HoloOrigin, const FVector2D& HoloSize, UFont* Font, float S);
 	void DrawStatusBanners(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float S);
 	void DrawTelemetry(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float S);

@@ -393,6 +393,26 @@ bool UPopgunClientComponent::GetMobaHud(FPopgunMobaHud& OutHud) const
 	return true;
 }
 
+void UPopgunClientComponent::SetSpaceShieldCommand(uint8 Cmd)
+{
+	const FPopgunNativeApi& Api = FPopgunNativeApi::Get();
+	if (Client == nullptr || !Api.IsLoaded() || Api.client_set_space_shield_cmd == nullptr)
+	{
+		return;
+	}
+	Api.client_set_space_shield_cmd(Client, Cmd);
+}
+
+void UPopgunClientComponent::SetSpaceRoll(float RollRad)
+{
+	const FPopgunNativeApi& Api = FPopgunNativeApi::Get();
+	if (Client == nullptr || !Api.IsLoaded() || Api.client_set_space_roll == nullptr)
+	{
+		return;
+	}
+	Api.client_set_space_roll(Client, RollRad);
+}
+
 void UPopgunClientComponent::ConfigureBots(int32 Count, EPopgunBotDifficulty Difficulty)
 {
 	const FPopgunNativeApi& Api = FPopgunNativeApi::Get();

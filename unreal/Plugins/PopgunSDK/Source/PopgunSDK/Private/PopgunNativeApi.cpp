@@ -198,6 +198,20 @@ bool FPopgunNativeApi::Load(const FString& PluginBaseDir)
 		UE_LOG(LogPopgunSDK, Warning, TEXT("popgun_ffi has no popgun_space_carrier_raycast export; carrier hull raycasts disabled."));
 	}
 
+	client_set_space_shield_cmd = reinterpret_cast<popgun_client_set_space_shield_cmd_fn>(
+		FPlatformProcess::GetDllExport(DllHandle, TEXT("popgun_client_set_space_shield_cmd")));
+	if (client_set_space_shield_cmd == nullptr)
+	{
+		UE_LOG(LogPopgunSDK, Warning, TEXT("popgun_ffi has no popgun_client_set_space_shield_cmd export; shield commands disabled."));
+	}
+
+	client_set_space_roll = reinterpret_cast<popgun_client_set_space_roll_fn>(
+		FPlatformProcess::GetDllExport(DllHandle, TEXT("popgun_client_set_space_roll")));
+	if (client_set_space_roll == nullptr)
+	{
+		UE_LOG(LogPopgunSDK, Warning, TEXT("popgun_ffi has no popgun_client_set_space_roll export; roll replication disabled."));
+	}
+
 	bLoaded = true;
 	UE_LOG(LogPopgunSDK, Log, TEXT("Loaded popgun_ffi (ABI v%u) from %s"), NativeAbi, *LoadedPath);
 	return true;
@@ -308,4 +322,6 @@ void FPopgunNativeApi::ResetPointers()
 	space_carrier_raycast = nullptr;
 	client_send_moba_command = nullptr;
 	client_get_moba_hud = nullptr;
+	client_set_space_shield_cmd = nullptr;
+	client_set_space_roll = nullptr;
 }

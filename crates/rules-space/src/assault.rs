@@ -9,9 +9,9 @@ use glam::{Quat, Vec3};
 use sim::{Entity, EntityId, PlayerId, Replication, World};
 
 use crate::{
-    KIND_BOMBER, KIND_CARRIER_CORE, KIND_CARRIER_TURRET, KIND_SHIELD_GEN, KIND_TORPEDO, Ship,
-    SpaceConfig, SpaceEvent, SpaceState, TEAM_AURORA, TEAM_BASTION, WeaponKind, apply_damage,
-    carriers, destroy_ship, respawn_ship, segment_point_dist_sq, sphere_sweep_hit,
+    KIND_BOMBER, KIND_CARRIER_CORE, KIND_CARRIER_ENGINE, KIND_CARRIER_TURRET, KIND_SHIELD_GEN,
+    KIND_TORPEDO, Ship, SpaceConfig, SpaceEvent, SpaceState, TEAM_AURORA, TEAM_BASTION, WeaponKind,
+    apply_damage, carriers, destroy_ship, respawn_ship, segment_point_dist_sq, sphere_sweep_hit,
 };
 
 const SUBSYSTEM_ID_BASE: u32 = 0x8100_0000;
@@ -21,27 +21,32 @@ const TORPEDO_ID_MASK: u32 = 0x0FFF_FFFF;
 pub const MATCH_SECS: f32 = 540.0;
 const ROUND_RESET_SECS: f32 = 8.0;
 
-pub const TORPEDO_MAX_AMMO: u8 = 2;
-pub(crate) const TORPEDO_COOLDOWN: f32 = 12.0;
-const TORPEDO_SPEED: f32 = 85.0;
-const TORPEDO_TURN_RATE: f32 = 0.8;
+pub const TORPEDO_MAX_AMMO: u8 = 6;
+pub const TORPEDO_COOLDOWN: f32 = 4.0;
+const TORPEDO_SPEED: f32 = 170.0;
+const TORPEDO_TURN_RATE: f32 = 1.8;
 const TORPEDO_HP: f32 = 30.0;
-const TORPEDO_DAMAGE: f32 = 700.0;
-const TORPEDO_TTL: f32 = 11.0;
+const TORPEDO_DAMAGE: f32 = 300.0;
+const TORPEDO_TTL: f32 = 7.1;
 const TORPEDO_LOCK_COS: f32 = 0.80;
 const TORPEDO_LOCK_RANGE: f32 = 700.0;
 const TORPEDO_BODY_RADIUS: f32 = 2.0;
 const RESUPPLY_RANGE: f32 = 180.0;
 
-const FLAK_RANGE: f32 = 480.0;
-const FLAK_DAMAGE: f32 = 6.0;
-const FLAK_PERIOD_TICKS: u64 = 15;
+const FLAK_RANGE: f32 = 960.0;
+const PLASMA_SPEED: f32 = 650.0;
+const PLASMA_TTL: f32 = FLAK_RANGE / PLASMA_SPEED + 0.3;
+const PLASMA_DAMAGE: f32 = 10.0;
+const TURRET_COOLDOWN: f32 = 0.75;
+const TURRET_SLEW_RAD_S: f32 = 0.6;
+const PLASMA_HIT_PAD: f32 = 1.5;
 
 const LASER_CORE_ARMOR: f32 = 0.35;
 const LASER_SHIELD_GEN_ARMOR: f32 = 0.55;
 const LASER_TURRET_ARMOR: f32 = 0.65;
-/// Grazing tolerance (metres) so shots landing on a deck-mounted subsystem sphere are not eaten by
-/// the adjacent hull plate beneath its mount.
+const LASER_ENGINE_ARMOR: f32 = 0.60;
+/// Grazing tolerance (metres) so shots landing on an outer subsystem sphere are not eaten by the
+/// adjacent hull plate beneath/behind its mount.
 const SUBSYSTEM_HULL_GRAZE_M: f32 = 4.0;
 
 /// Largest `kind_hit_radius`; spatial queries must reach this far to find any entity.
@@ -51,6 +56,7 @@ pub fn kind_hit_radius(cfg: &SpaceConfig, kind: u8) -> f32 {
     match kind {
         KIND_SHIELD_GEN => 35.0,
         KIND_CARRIER_TURRET => 28.0,
+        KIND_CARRIER_ENGINE => 32.0,
         KIND_CARRIER_CORE => MAX_HIT_RADIUS,
         KIND_TORPEDO => 8.0,
         _ => cfg.ship_radius,
@@ -61,18 +67,20 @@ pub fn kind_max_hp(cfg: &SpaceConfig, kind: u8) -> f32 {
     match kind {
         KIND_SHIELD_GEN => 600.0,
         KIND_CARRIER_TURRET => 350.0,
+        KIND_CARRIER_ENGINE => 500.0,
         KIND_CARRIER_CORE => 2800.0,
         KIND_TORPEDO => TORPEDO_HP,
         _ => cfg.max_hull,
     }
 }
 
-/// Ray-sphere hit test for a carrier subsystem that allows grazing the deck directly beneath the
-/// mount while still blocking shots fired through the opposite side of the carrier hull.
+/// Ray-sphere hit test for an outer carrier subsystem that allows grazing the host hull plate
+/// beneath/behind the mount while blocking shots through the opposite hull or a friendly hull.
 pub(crate) fn subsystem_segment_hit(
     origin: Vec3,
     full_end: Vec3,
     hull_t: f32,
+    allow_hull_graze: bool,
     pos: Vec3,
     outward: Vec3,
     radius: f32,
@@ -83,15 +91,37 @@ pub(crate) fn subsystem_segment_hit(
         return None;
     }
     let seg_len = origin.distance(full_end);
-    if entry_t * seg_len <= hull_t * seg_len + SUBSYSTEM_HULL_GRAZE_M {
+    let graze = if allow_hull_graze {
+        SUBSYSTEM_HULL_GRAZE_M
+    } else {
+        0.0
+    };
+    if entry_t * seg_len <= hull_t * seg_len + graze {
         Some(entry_t * seg_len)
     } else {
         None
     }
 }
 
-fn is_subsystem(kind: u8) -> bool {
-    (KIND_SHIELD_GEN..=KIND_CARRIER_CORE).contains(&kind)
+/// Explicit outer subsystem kinds (excludes `KIND_TORPEDO` and `KIND_CARRIER_CORE`).
+pub(crate) fn is_outer_subsystem(kind: u8) -> bool {
+    matches!(
+        kind,
+        KIND_SHIELD_GEN | KIND_CARRIER_TURRET | KIND_CARRIER_ENGINE
+    )
+}
+
+/// Explicit carrier subsystem kinds (excludes `KIND_TORPEDO`).
+pub(crate) fn is_subsystem(kind: u8) -> bool {
+    is_outer_subsystem(kind) || kind == KIND_CARRIER_CORE
+}
+
+/// Central unlock gate: a carrier's internal core is damageable only after all 12 outer subsystems
+/// (2 shield generators, 6 turrets, 4 rear engines) of its team are destroyed.
+pub(crate) fn core_unlocked(ships: &BTreeMap<PlayerId, Ship>, team: u8) -> bool {
+    !ships
+        .values()
+        .any(|s| s.alive && s.team == team && is_outer_subsystem(s.kind))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -100,13 +130,33 @@ pub(crate) struct TorpedoFlight {
     /// Synthetic owner of the torpedo entity, never the shooter (keeps `is_own` filters honest).
     pub owner: PlayerId,
     pub target: EntityId,
+    pub target_pos: Vec3,
+    pub speed: f32,
     pub ttl: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TurretState {
+    /// Current gun aim direction (separate from `Ship.aim_dir`, which stores the mount normal).
+    pub aim: Vec3,
+    pub cooldown: f32,
+    pub target: Option<PlayerId>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PlasmaBolt {
+    pub turret: PlayerId,
+    pub team: u8,
+    pub ttl: f32,
+    pub vel: Vec3,
 }
 
 pub(crate) struct Assault {
     pub remaining_match_secs: f32,
     pub round_reset_timer: Option<f32>,
     pub torpedoes: BTreeMap<EntityId, TorpedoFlight>,
+    pub turrets: BTreeMap<PlayerId, TurretState>,
+    pub bolts: BTreeMap<EntityId, PlasmaBolt>,
     next_torpedo_seq: u32,
 }
 
@@ -116,6 +166,8 @@ impl Default for Assault {
             remaining_match_secs: MATCH_SECS,
             round_reset_timer: None,
             torpedoes: BTreeMap::new(),
+            turrets: BTreeMap::new(),
+            bolts: BTreeMap::new(),
             next_torpedo_seq: 0,
         }
     }
@@ -127,12 +179,22 @@ impl Assault {
     }
 }
 
-/// Spawns 4 static subsystems per carrier: shield generator, 2 turrets, core.
+/// Spawns 13 static subsystems per carrier: 2 shield generators, 6 turrets (4 dorsal + 2 ventral),
+/// 4 rear engines, and 1 internal core at carrier local `[0, 0, 0]`.
 pub(crate) fn spawn_subsystems(st: &mut SpaceState, world: &mut World, cfg: &SpaceConfig) {
-    const KINDS: [u8; 4] = [
+    const KINDS: [u8; 13] = [
+        KIND_SHIELD_GEN,
         KIND_SHIELD_GEN,
         KIND_CARRIER_TURRET,
         KIND_CARRIER_TURRET,
+        KIND_CARRIER_TURRET,
+        KIND_CARRIER_TURRET,
+        KIND_CARRIER_TURRET,
+        KIND_CARRIER_TURRET,
+        KIND_CARRIER_ENGINE,
+        KIND_CARRIER_ENGINE,
+        KIND_CARRIER_ENGINE,
+        KIND_CARRIER_ENGINE,
         KIND_CARRIER_CORE,
     ];
     let mut index = 0;
@@ -151,7 +213,7 @@ pub(crate) fn spawn_subsystems(st: &mut SpaceState, world: &mut World, cfg: &Spa
             ship.kind = kind;
             ship.team = team;
             ship.hull = kind_max_hp(cfg, kind);
-            ship.shield = 0.0;
+            ship.clear_shields();
             ship.aim_dir = approach_dir;
             st.grid.upsert(u64::from(id.0), pos);
             st.ships.insert(id, ship);
@@ -165,7 +227,9 @@ pub(crate) enum Strike {
     Torpedo,
 }
 
-/// Applies armor to a hit on a subsystem or torpedo (subsystems can be hit in any order), emitting its events.
+/// Applies armor and the central core-unlock gate to a hit on a subsystem or torpedo, emitting its
+/// events. Outer subsystems can be destroyed in any order; internal core damage is gated until all
+/// 12 outer subsystems of its carrier are dead.
 pub(crate) fn hit_static(
     ships: &mut BTreeMap<PlayerId, Ship>,
     frozen: bool,
@@ -175,7 +239,7 @@ pub(crate) fn hit_static(
     strike: Strike,
     events: &mut Vec<SpaceEvent>,
 ) {
-    let Some(&Ship { kind, .. }) = ships.get(&victim) else {
+    let Some(&Ship { kind, team, .. }) = ships.get(&victim) else {
         return;
     };
     let (raw, weapon) = match strike {
@@ -197,12 +261,16 @@ pub(crate) fn hit_static(
         (KIND_SHIELD_GEN, Strike::Weapon(WeaponKind::Laser | WeaponKind::Ballistic)) => {
             LASER_SHIELD_GEN_ARMOR
         }
+        (KIND_CARRIER_ENGINE, Strike::Weapon(WeaponKind::Laser | WeaponKind::Ballistic)) => {
+            LASER_ENGINE_ARMOR
+        }
         (KIND_CARRIER_CORE, Strike::Weapon(WeaponKind::Laser | WeaponKind::Ballistic)) => {
             LASER_CORE_ARMOR
         }
         _ => 1.0,
     };
-    let shielded = is_subsystem(kind) && frozen;
+    let shielded = (is_subsystem(kind) && frozen)
+        || (kind == KIND_CARRIER_CORE && !core_unlocked(ships, team));
     let Some(target) = ships.get_mut(&victim).filter(|s| s.alive) else {
         return;
     };
@@ -233,18 +301,25 @@ pub(crate) fn hit_static(
 pub(crate) struct TorpedoTarget {
     pub entity: EntityId,
     team: u8,
+    kind: u8,
     pos: Vec3,
     los_target: Vec3,
+    aim_point: Vec3,
 }
 
-/// Alive subsystems a torpedo can currently hurt (none while the round is frozen).
+/// Alive subsystems a torpedo can currently hurt (none while the round is frozen; internal cores
+/// only once all 12 outer subsystems of their carrier are destroyed).
 pub(crate) fn vulnerable_targets(st: &SpaceState, world: &World) -> Vec<TorpedoTarget> {
     if st.assault.frozen() {
         return Vec::new();
     }
     st.ships
         .iter()
-        .filter(|(_, s)| s.alive && is_subsystem(s.kind))
+        .filter(|(_, s)| {
+            s.alive
+                && (is_outer_subsystem(s.kind)
+                    || (s.kind == KIND_CARRIER_CORE && core_unlocked(&st.ships, s.team)))
+        })
         .filter_map(|(_, s)| {
             let pos = world.get(s.entity)?.position;
             let outward = s.aim_dir.normalize_or_zero();
@@ -252,8 +327,10 @@ pub(crate) fn vulnerable_targets(st: &SpaceState, world: &World) -> Vec<TorpedoT
             Some(TorpedoTarget {
                 entity: s.entity,
                 team: s.team,
+                kind: s.kind,
                 pos,
                 los_target: pos + outward * (radius * 0.6),
+                aim_point: pos,
             })
         })
         .collect()
@@ -267,6 +344,8 @@ fn asteroid_blocks(cfg: &SpaceConfig, from: Vec3, to: Vec3, pad: f32) -> bool {
 }
 
 /// Best enemy target inside the lock cone with a clear line of sight to it.
+/// For an unlocked internal core, range and LOS are evaluated against the hostile hull contact
+/// rather than the carrier's interior center.
 pub(crate) fn pick_torpedo_target(
     targets: &[TorpedoTarget],
     cfg: &SpaceConfig,
@@ -274,16 +353,54 @@ pub(crate) fn pick_torpedo_target(
     from: Vec3,
     aim: Vec3,
 ) -> Option<TorpedoTarget> {
+    let aim = aim.normalize_or_zero();
     targets
         .iter()
         .filter(|t| t.team != team)
-        .filter_map(|t| {
+        .filter_map(|&t| {
+            if t.kind == KIND_CARRIER_CORE {
+                let target_hull = carriers::hull_of_team(t.team);
+                let ray_end = from + aim * TORPEDO_LOCK_RANGE;
+                if let Some(hit) = carriers::raycast_hulls(from.to_array(), ray_end.to_array())
+                    && hit.hull == target_hull
+                {
+                    let contact = from.lerp(ray_end, hit.t);
+                    if !asteroid_blocks(cfg, from, contact, 0.0) {
+                        return Some((
+                            1.0_f32,
+                            TorpedoTarget {
+                                aim_point: contact,
+                                ..t
+                            },
+                        ));
+                    }
+                }
+                if let Some(hit) = carriers::raycast_hulls(from.to_array(), t.pos.to_array())
+                    && hit.hull == target_hull
+                {
+                    let contact = from.lerp(t.pos, hit.t);
+                    let to = contact - from;
+                    let dist = to.length();
+                    let cos = aim.dot(to / dist.max(1e-3));
+                    let clear = !asteroid_blocks(cfg, from, contact, 0.0);
+                    if dist <= TORPEDO_LOCK_RANGE && cos >= TORPEDO_LOCK_COS && clear {
+                        return Some((
+                            cos,
+                            TorpedoTarget {
+                                aim_point: contact,
+                                ..t
+                            },
+                        ));
+                    }
+                }
+                return None;
+            }
             let to = t.pos - from;
             let dist = to.length();
             let cos = aim.dot(to / dist.max(1e-3));
             let clear = carriers::raycast_hulls(from.to_array(), t.los_target.to_array()).is_none()
                 && !asteroid_blocks(cfg, from, t.los_target, 0.0);
-            (dist <= TORPEDO_LOCK_RANGE && cos >= TORPEDO_LOCK_COS && clear).then_some((cos, *t))
+            (dist <= TORPEDO_LOCK_RANGE && cos >= TORPEDO_LOCK_COS && clear).then_some((cos, t))
         })
         .max_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, t)| t)
@@ -300,10 +417,22 @@ pub(crate) fn spawn_torpedo(
         return;
     };
     let team = src.team;
-    let Some(pos) = world.get(src.entity).map(|e| e.position) else {
+    let Some((pos, shooter_vel)) = world.get(src.entity).map(|e| (e.position, e.velocity)) else {
         return;
     };
-    let dir = src.aim_dir.normalize_or_zero();
+    let aim_dir = src.aim_dir.normalize_or_zero();
+    let shooter_speed = shooter_vel.length();
+    let launch_dir = if shooter_speed > 10.0 {
+        let vel_dir = shooter_vel / shooter_speed;
+        if vel_dir.dot(aim_dir) >= 0.5 {
+            vel_dir
+        } else {
+            aim_dir
+        }
+    } else {
+        aim_dir
+    };
+    let launch_speed = TORPEDO_SPEED.max(shooter_vel.dot(launch_dir) + 30.0);
     let a = &mut st.assault;
     let owner = loop {
         let candidate = PlayerId(TORPEDO_ID_BASE + (a.next_torpedo_seq & TORPEDO_ID_MASK));
@@ -312,11 +441,11 @@ pub(crate) fn spawn_torpedo(
             break candidate;
         }
     };
-    let start = pos + dir * (cfg.ship_radius + 3.0);
+    let start = pos + launch_dir * (cfg.ship_radius + 3.0);
     let entity = world.spawn(Entity {
         owner: Some(owner),
         position: start,
-        velocity: dir * TORPEDO_SPEED,
+        velocity: launch_dir * launch_speed,
         replication: Replication::REPLICATED,
         ..Entity::default()
     });
@@ -324,8 +453,8 @@ pub(crate) fn spawn_torpedo(
     ship.kind = KIND_TORPEDO;
     ship.team = team;
     ship.hull = TORPEDO_HP;
-    ship.shield = 0.0;
-    ship.aim_dir = dir;
+    ship.clear_shields();
+    ship.aim_dir = launch_dir;
     st.grid.upsert(u64::from(owner.0), start);
     st.ships.insert(owner, ship);
     a.torpedoes.insert(
@@ -334,6 +463,8 @@ pub(crate) fn spawn_torpedo(
             shooter,
             owner,
             target: target.entity,
+            target_pos: target.aim_point,
+            speed: launch_speed,
             ttl: TORPEDO_TTL,
         },
     );
@@ -341,8 +472,7 @@ pub(crate) fn spawn_torpedo(
 
 /// Refills torpedoes of an alive pilot flying near its own carrier spawn or inside its own hangar.
 pub(crate) fn resupply(ship: &mut Ship, pos: Vec3) {
-    let home = Vec3::from(carriers::carrier_spawn(ship.team, 0));
-    if pos.distance(home) <= RESUPPLY_RANGE || carriers::is_in_team_hangar_zone(ship.team, pos) {
+    if carriers::is_in_team_resupply_zone(ship.team, pos, RESUPPLY_RANGE) {
         ship.torpedo_ammo = TORPEDO_MAX_AMMO;
         ship.torpedo_cooldown_timer = 0.0;
     }
@@ -367,8 +497,9 @@ fn turn_toward(dir: Vec3, desired: Vec3, max_angle: f32) -> Vec3 {
     (Quat::IDENTITY.slerp(turn, max_angle / angle) * dir).normalize_or_zero()
 }
 
-/// Flies every torpedo one tick: homing, despawn on death/expiry, impact on subsystem,
-/// enemy hull or asteroid.
+/// Flies every torpedo one tick: homing, despawn on death/expiry, nearest-surface impact on outer
+/// subsystem, friendly/hostile carrier hull (damaging unlocked enemy core on hostile hull contact)
+/// or asteroid.
 pub(crate) fn step_torpedoes(
     st: &mut SpaceState,
     world: &mut World,
@@ -394,28 +525,22 @@ pub(crate) fn step_torpedoes(
             continue;
         }
         let mut dir = vel.normalize_or_zero();
-        if let Some(target_pos) = st
+        if st
             .ships
             .values()
-            .find(|t| t.entity == flight.target)
-            .filter(|t| t.alive)
-            .and_then(|t| world.get(t.entity))
-            .map(|e| e.position)
+            .any(|t| t.entity == flight.target && t.alive)
         {
             dir = turn_toward(
                 dir,
-                (target_pos - pos).normalize_or_zero(),
+                (flight.target_pos - pos).normalize_or_zero(),
                 TORPEDO_TURN_RATE * dt,
             );
         }
-        let next = pos + dir * TORPEDO_SPEED * dt;
+        let next = pos + dir * flight.speed * dt;
 
-        let enemy_hull = match carriers::hull_of_team(team) {
-            carriers::Hull::Aurora => carriers::Hull::Bastion,
-            carriers::Hull::Bastion => carriers::Hull::Aurora,
-        };
-        let hull_t = carriers::sweep_hull(enemy_hull, pos, next, TORPEDO_BODY_RADIUS).map(|c| c.t);
-        let asteroid_t = cfg
+        let hull_hit = carriers::sweep_hulls(pos, next, TORPEDO_BODY_RADIUS);
+        let hull_t = hull_hit.map_or(f32::INFINITY, |c| c.t);
+        let obs_t = cfg
             .obstacles
             .iter()
             .filter(|o| !o.is_station)
@@ -428,16 +553,13 @@ pub(crate) fn step_torpedoes(
                 )
                 .map(|(t, _)| t)
             })
-            .min_by(f32::total_cmp);
-        let block_t = hull_t
-            .into_iter()
-            .chain(asteroid_t)
             .min_by(f32::total_cmp)
             .unwrap_or(f32::INFINITY);
+        let block_t = hull_t.min(obs_t);
         let subsystem = st
             .ships
             .iter()
-            .filter(|(_, s)| s.alive && is_subsystem(s.kind) && s.team != team)
+            .filter(|(_, s)| s.alive && is_outer_subsystem(s.kind) && s.team != team)
             .filter_map(|(&id, s)| {
                 let center = world.get(s.entity)?.position;
                 let (t, _) = sphere_sweep_hit(pos, next, center, kind_hit_radius(cfg, s.kind))?;
@@ -459,12 +581,32 @@ pub(crate) fn step_torpedoes(
                 events,
             );
             remove_torpedo(st, world, entity, flight.owner);
-        } else if block_t.is_finite() {
+        } else if let Some(hit) = hull_hit
+            && hull_t < obs_t
+        {
+            let hit_team = carriers::team_of_hull(hit.hull);
+            if hit_team != team
+                && core_unlocked(&st.ships, hit_team)
+                && let Some(core_id) = core_of(&st.ships, hit_team)
+            {
+                let frozen = st.assault.frozen();
+                hit_static(
+                    &mut st.ships,
+                    frozen,
+                    cfg,
+                    flight.shooter,
+                    core_id,
+                    Strike::Torpedo,
+                    events,
+                );
+            }
+            remove_torpedo(st, world, entity, flight.owner);
+        } else if obs_t.is_finite() {
             remove_torpedo(st, world, entity, flight.owner);
         } else {
             if let Some(e) = world.get_mut(entity) {
                 e.position = next;
-                e.velocity = dir * TORPEDO_SPEED;
+                e.velocity = dir * flight.speed;
             }
             if let Some(body) = st.ships.get_mut(&flight.owner) {
                 body.aim_dir = dir;
@@ -492,97 +634,235 @@ pub fn turret_can_hit_flak(turret_pos: Vec3, turret_up: Vec3, target_pos: Vec3) 
     carriers::raycast_hulls(muzzle.to_array(), target_pos.to_array()).is_none()
 }
 
-/// Server AA flak: each alive enemy turret with range, hemisphere and hull LOS chips enemy
-/// fighters and bombers. Hangar zones, allies, subsystems and torpedoes are never hit.
-pub(crate) fn apply_flak(
+fn solve_intercept_time(dp: Vec3, v_t: Vec3, speed: f32) -> Option<f32> {
+    let a = v_t.length_squared() - speed * speed;
+    let b = 2.0 * dp.dot(v_t);
+    let c = dp.length_squared();
+    if a.abs() < 1e-4 {
+        if b.abs() < 1e-4 {
+            return None;
+        }
+        let t = -c / b;
+        return (t > 0.0).then_some(t);
+    }
+    let disc = b * b - 4.0 * a * c;
+    if disc < 0.0 {
+        return None;
+    }
+    let sqrt_d = disc.sqrt();
+    let t1 = (-b - sqrt_d) / (2.0 * a);
+    let t2 = (-b + sqrt_d) / (2.0 * a);
+    match (t1 > 0.0, t2 > 0.0) {
+        (true, true) => Some(t1.min(t2)),
+        (true, false) => Some(t1),
+        (false, true) => Some(t2),
+        (false, false) => None,
+    }
+}
+
+/// Server plasma AA flak: steps existing plasma bolts with relative-motion swept hit tests, then
+/// slews alive carrier turrets toward sticky lead targets and fires new bolts when aligned.
+pub(crate) fn step_plasma_flak(
     st: &mut SpaceState,
     world: &mut World,
     cfg: &SpaceConfig,
-    tick: u64,
+    dt: f32,
+    prev_positions: &BTreeMap<PlayerId, Vec3>,
     events: &mut Vec<SpaceEvent>,
 ) {
-    if !tick.is_multiple_of(FLAK_PERIOD_TICKS) || st.assault.frozen() {
-        return;
-    }
-    let mut turrets: [Vec<(PlayerId, Vec3, Vec3)>; 2] = [Vec::new(), Vec::new()];
-    for (&id, s) in &st.ships {
-        if s.alive
-            && s.kind == KIND_CARRIER_TURRET
-            && (TEAM_AURORA..=TEAM_BASTION).contains(&s.team)
-            && let Some(e) = world.get(s.entity)
-        {
-            turrets[usize::from(s.team - TEAM_AURORA)].push((
-                id,
-                e.position,
-                s.aim_dir.normalize_or_zero(),
-            ));
-        }
-    }
-    for (&id, ship) in &mut st.ships {
-        if !ship.alive
-            || ship.kind > KIND_BOMBER
-            || !(TEAM_AURORA..=TEAM_BASTION).contains(&ship.team)
-        {
-            continue;
-        }
-        let enemy_team = if ship.team == TEAM_AURORA {
-            TEAM_BASTION
-        } else {
-            TEAM_AURORA
-        };
-        let Some(pos) = world.get(ship.entity).map(|e| e.position) else {
+    // 1. Advance existing plasma bolts in deterministic EntityId order.
+    let hit_radius = cfg.ship_radius + PLASMA_HIT_PAD;
+    let bolts: Vec<(EntityId, PlasmaBolt)> =
+        st.assault.bolts.iter().map(|(&e, &b)| (e, b)).collect();
+    for (bolt_id, mut bolt) in bolts {
+        bolt.ttl -= dt;
+        let Some(prev_bolt) = world.get(bolt_id).map(|e| e.position) else {
+            st.assault.bolts.remove(&bolt_id);
             continue;
         };
-        if carriers::is_in_team_hangar_zone(ship.team, pos) {
+        if bolt.ttl <= 0.0 {
+            world.despawn(bolt_id);
+            st.assault.bolts.remove(&bolt_id);
             continue;
         }
-        let enemy_turrets = &turrets[usize::from(enemy_team - TEAM_AURORA)];
-        let mut first_gunner = None;
-        let mut hitting_count = 0usize;
-        for &(turret_id, turret_pos, turret_up) in enemy_turrets {
-            if turret_can_hit_flak(turret_pos, turret_up, pos) {
-                first_gunner.get_or_insert(turret_id);
-                hitting_count += 1;
+        let bolt_disp = bolt.vel * dt;
+        let next_bolt = prev_bolt + bolt_disp;
+        let hull_t = carriers::raycast_hulls(prev_bolt.to_array(), next_bolt.to_array())
+            .map_or(1.0, |h| h.t);
+
+        let mut best: Option<(PlayerId, f32, Vec3, Vec3)> = None;
+        for (&cand, ship) in &st.ships {
+            if !ship.alive
+                || ship.kind > KIND_BOMBER
+                || ship.team == bolt.team
+                || !(TEAM_AURORA..=TEAM_BASTION).contains(&ship.team)
+            {
+                continue;
+            }
+            let Some((cur_pos, cur_vel)) = world.get(ship.entity).map(|e| (e.position, e.velocity))
+            else {
+                continue;
+            };
+            if carriers::is_in_team_hangar_zone(ship.team, cur_pos) {
+                continue;
+            }
+            let prev_ship = prev_positions.get(&cand).copied().unwrap_or(cur_pos);
+            let target_disp = cur_pos - prev_ship;
+            let rel_end = prev_bolt + (bolt_disp - target_disp);
+            if let Some((t, _)) = sphere_sweep_hit(prev_bolt, rel_end, prev_ship, hit_radius)
+                && t <= hull_t
+                && best.is_none_or(|(_, bt, _, _)| t < bt)
+            {
+                best = Some((cand, t, cur_pos, cur_vel));
             }
         }
-        let Some(gunner) = first_gunner else {
+
+        if let Some((victim_id, _, v_pos, v_vel)) = best {
+            if let Some(target) = st.ships.get_mut(&victim_id)
+                && target.alive
+            {
+                let (shield_damage, hull_damage, broke, dead) =
+                    apply_damage(target, v_pos, v_vel, Some(prev_bolt), PLASMA_DAMAGE, cfg);
+                events.push(SpaceEvent::Hit {
+                    attacker: bolt.turret,
+                    victim: victim_id,
+                    weapon: WeaponKind::Ballistic,
+                    shield_damage,
+                    hull_damage,
+                });
+                if broke {
+                    events.push(SpaceEvent::ShieldBroken { victim: victim_id });
+                }
+                if dead {
+                    destroy_ship(victim_id, Some(bolt.turret), target, world, cfg, events);
+                }
+            }
+            world.despawn(bolt_id);
+            st.assault.bolts.remove(&bolt_id);
+            continue;
+        }
+        if hull_t < 1.0 {
+            world.despawn(bolt_id);
+            st.assault.bolts.remove(&bolt_id);
+            continue;
+        }
+        if let Some(e) = world.get_mut(bolt_id) {
+            e.position = next_bolt;
+            e.velocity = bolt.vel;
+        }
+        st.assault.bolts.insert(bolt_id, bolt);
+    }
+
+    if st.assault.frozen() {
+        return;
+    }
+
+    // 2. Slew alive turrets toward sticky lead targets and fire when within error envelope.
+    let mut turrets: Vec<(PlayerId, u8, Vec3, Vec3)> = Vec::new();
+    let mut targets: BTreeMap<PlayerId, (u8, Vec3, Vec3)> = BTreeMap::new();
+    for (&id, s) in &st.ships {
+        if !s.alive || !(TEAM_AURORA..=TEAM_BASTION).contains(&s.team) {
+            continue;
+        }
+        let Some(e) = world.get(s.entity) else {
             continue;
         };
-        let (shield_damage, hull_damage, broke, dead) =
-            apply_damage(ship, FLAK_DAMAGE * hitting_count as f32, cfg);
-        events.push(SpaceEvent::Hit {
-            attacker: gunner,
-            victim: id,
-            weapon: WeaponKind::Ballistic,
-            shield_damage,
-            hull_damage,
-        });
-        if broke {
-            events.push(SpaceEvent::ShieldBroken { victim: id });
+        if s.kind == KIND_CARRIER_TURRET {
+            turrets.push((id, s.team, e.position, s.aim_dir.normalize_or_zero()));
+        } else if s.kind <= KIND_BOMBER && !carriers::is_in_team_hangar_zone(s.team, e.position) {
+            targets.insert(id, (s.team, e.position, e.velocity));
         }
-        if dead {
-            destroy_ship(id, Some(gunner), ship, world, cfg, events);
+    }
+
+    for (turret_id, turret_team, turret_pos, mount_normal) in turrets {
+        let ts = st.assault.turrets.entry(turret_id).or_insert(TurretState {
+            aim: mount_normal,
+            cooldown: 0.0,
+            target: None,
+        });
+        ts.cooldown = (ts.cooldown - dt).max(0.0);
+
+        // Keep sticky target while alive, hostile, and inside firing envelope.
+        if let Some(tid) = ts.target {
+            let valid = targets.get(&tid).is_some_and(|&(t_team, t_pos, _)| {
+                t_team != turret_team && turret_can_hit_flak(turret_pos, mount_normal, t_pos)
+            });
+            if !valid {
+                ts.target = None;
+            }
+        }
+        if ts.target.is_none() {
+            ts.target = targets
+                .iter()
+                .filter(|&(_, &(t_team, t_pos, _))| {
+                    t_team != turret_team && turret_can_hit_flak(turret_pos, mount_normal, t_pos)
+                })
+                .min_by(|(a_id, (_, a_pos, _)), (b_id, (_, b_pos, _))| {
+                    a_pos
+                        .distance_squared(turret_pos)
+                        .total_cmp(&b_pos.distance_squared(turret_pos))
+                        .then_with(|| a_id.cmp(b_id))
+                })
+                .map(|(&tid, _)| tid);
+        }
+
+        let Some(tid) = ts.target else {
+            continue;
+        };
+        let &(_, target_pos, target_vel) = &targets[&tid];
+        let muzzle = turret_pos + mount_normal * 2.0;
+        let dp = target_pos - muzzle;
+        let intercept_t = solve_intercept_time(dp, target_vel, PLASMA_SPEED);
+        let lead_pos = intercept_t.map_or(target_pos, |t| target_pos + target_vel * t);
+        let desired = (lead_pos - muzzle).normalize_or_zero();
+        ts.aim = turn_toward(ts.aim, desired, TURRET_SLEW_RAD_S * dt);
+
+        if ts.cooldown <= 0.0
+            && let Some(t_int) = intercept_t
+            && t_int <= PLASMA_TTL
+            && ts.aim.dot(mount_normal) >= -0.15
+        {
+            let angle_err = ts.aim.dot(desired).clamp(-1.0, 1.0).acos();
+            let dist = (lead_pos - muzzle).length();
+            if angle_err * dist <= 1.5 * hit_radius {
+                let vel = ts.aim * PLASMA_SPEED;
+                let bolt_entity = world.spawn(Entity {
+                    owner: None,
+                    position: muzzle,
+                    velocity: vel,
+                    replication: Replication::REPLICATED,
+                    ..Entity::default()
+                });
+                st.assault.bolts.insert(
+                    bolt_entity,
+                    PlasmaBolt {
+                        turret: turret_id,
+                        team: turret_team,
+                        ttl: PLASMA_TTL,
+                        vel,
+                    },
+                );
+                ts.cooldown = TURRET_COOLDOWN;
+            }
         }
     }
 }
 
-fn core_of(ships: &BTreeMap<PlayerId, Ship>, team: u8) -> Option<PlayerId> {
+pub(crate) fn core_of(ships: &BTreeMap<PlayerId, Ship>, team: u8) -> Option<PlayerId> {
     ships
         .iter()
         .find(|(_, s)| s.kind == KIND_CARRIER_CORE && s.team == team)
         .map(|(&id, _)| id)
 }
 
-/// `(core hp, summed stage-1 hp)` used by the timeout tie-breaker.
+/// `(core hp, summed outer-subsystem hp)` used by the timeout tie-breaker.
 fn strength(ships: &BTreeMap<PlayerId, Ship>, team: u8) -> (f32, f32) {
     let core = core_of(ships, team)
         .and_then(|id| ships.get(&id))
         .map_or(0.0, |s| s.hull);
     let stage1 = ships
         .values()
-        .filter(|s| {
-            s.alive && s.team == team && matches!(s.kind, KIND_SHIELD_GEN | KIND_CARRIER_TURRET)
-        })
+        .filter(|s| s.alive && s.team == team && is_outer_subsystem(s.kind))
         .map(|s| s.hull)
         .sum();
     (core, stage1)
@@ -664,6 +944,12 @@ fn reset_round(
     for (entity, owner) in flights {
         remove_torpedo(st, world, entity, owner);
     }
+    let bolt_ids: Vec<EntityId> = st.assault.bolts.keys().copied().collect();
+    for entity in bolt_ids {
+        world.despawn(entity);
+    }
+    st.assault.bolts.clear();
+    st.assault.turrets.clear();
     for (&id, ship) in st.ships.iter_mut().filter(|(_, s)| s.kind <= KIND_BOMBER) {
         let spawn = st
             .carriers_spawns
@@ -683,15 +969,25 @@ mod tests {
 
     use super::*;
     use crate::{
-        BTN_FIRE_LASER, BTN_FIRE_MISSILE, SpaceInput, SpaceRules, encode_aim_oct, read_entity,
+        BTN_FIRE_BALLISTIC, BTN_FIRE_LASER, BTN_FIRE_MISSILE, SpaceInput, SpaceRules,
+        encode_aim_oct, read_entity,
     };
 
     const ALICE: PlayerId = PlayerId(1);
     const BOB: PlayerId = PlayerId(2);
-    const KINDS: [u8; 4] = [
+    const KINDS: [u8; 13] = [
+        KIND_SHIELD_GEN,
         KIND_SHIELD_GEN,
         KIND_CARRIER_TURRET,
         KIND_CARRIER_TURRET,
+        KIND_CARRIER_TURRET,
+        KIND_CARRIER_TURRET,
+        KIND_CARRIER_TURRET,
+        KIND_CARRIER_TURRET,
+        KIND_CARRIER_ENGINE,
+        KIND_CARRIER_ENGINE,
+        KIND_CARRIER_ENGINE,
+        KIND_CARRIER_ENGINE,
         KIND_CARRIER_CORE,
     ];
 
@@ -709,6 +1005,15 @@ mod tests {
             .ships
             .iter()
             .filter(|(_, s)| is_subsystem(s.kind) && s.team == team)
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
+    fn outer_subsystems(sim: &Sim<SpaceRules>, team: u8) -> Vec<PlayerId> {
+        sim.state
+            .ships
+            .iter()
+            .filter(|(_, s)| is_outer_subsystem(s.kind) && s.team == team)
             .map(|(&id, _)| id)
             .collect()
     }
@@ -783,6 +1088,12 @@ mod tests {
 
     #[test]
     fn subsystems_sit_on_exposed_hull_surfaces() {
+        assert!(is_subsystem(KIND_SHIELD_GEN) && is_outer_subsystem(KIND_SHIELD_GEN));
+        assert!(is_subsystem(KIND_CARRIER_TURRET) && is_outer_subsystem(KIND_CARRIER_TURRET));
+        assert!(is_subsystem(KIND_CARRIER_ENGINE) && is_outer_subsystem(KIND_CARRIER_ENGINE));
+        assert!(is_subsystem(KIND_CARRIER_CORE) && !is_outer_subsystem(KIND_CARRIER_CORE));
+        assert!(!is_subsystem(KIND_TORPEDO) && !is_outer_subsystem(KIND_TORPEDO));
+
         let sim = duel();
         let asteroids: Vec<_> = sim
             .state
@@ -792,6 +1103,11 @@ mod tests {
             .filter(|o| !o.is_station)
             .collect();
         assert_eq!(asteroids.len(), 16);
+        let wire = |id: PlayerId| {
+            let mut w = FieldWriter::default();
+            SpaceRules::write_entity(&sim.state, &sim.world, sim.state.ships[&id].entity, &mut w);
+            read_entity(&mut FieldReader::new(w.as_bytes())).unwrap()
+        };
         for team in [TEAM_AURORA, TEAM_BASTION] {
             let ids = subsystems(&sim, team);
             assert_eq!(
@@ -802,6 +1118,22 @@ mod tests {
                 let (pos, ship) = (pos_of(&sim, id), &sim.state.ships[&id]);
                 let (radius, outward) = (kind_hit_radius(&sim.state.cfg, ship.kind), ship.aim_dir);
                 assert!(id.0 >= SUBSYSTEM_ID_BASE && ship.shield == 0.0 && !ship.is_bot);
+                if ship.kind == KIND_CARRIER_CORE {
+                    let expected = if team == TEAM_AURORA {
+                        carriers::aurora_to_server([0.0; 3])
+                    } else {
+                        carriers::bastion_to_server([0.0; 3])
+                    };
+                    assert!(
+                        pos.distance(expected) < 1e-3,
+                        "core must sit at carrier local [0,0,0]"
+                    );
+                    assert!(
+                        carriers::hull_penetration(pos.to_array(), 1.0) > 10.0,
+                        "internal core must sit inside its carrier hull"
+                    );
+                    continue;
+                }
                 assert!(
                     carriers::sweep_hulls(pos, pos, 0.0).is_none(),
                     "{id:?} buried"
@@ -823,19 +1155,29 @@ mod tests {
                         "{id:?} in asteroid"
                     );
                 }
+                if ship.kind == KIND_CARRIER_ENGINE {
+                    let fields = wire(id);
+                    let rep_dir = Vec3::new(fields.yaw.cos(), 0.0, fields.yaw.sin());
+                    assert!(
+                        rep_dir.dot(outward) > 0.999,
+                        "team {team} engine yaw {} did not replicate outward {outward:?}",
+                        fields.yaw
+                    );
+                }
             }
         }
     }
 
     #[test]
-    fn core_is_damageable_in_any_order_and_armor_scales_laser_damage() {
+    fn outer_subsystems_take_armored_damage_and_twelfth_unlocks_core() {
         let mut sim = duel();
         let cfg = sim.state.cfg.clone();
-        let (gen_id, turrets, core) = (
-            subsystem(&sim, TEAM_BASTION, KIND_SHIELD_GEN),
-            subsystems(&sim, TEAM_BASTION)[1..3].to_vec(),
-            subsystem(&sim, TEAM_BASTION, KIND_CARRIER_CORE),
-        );
+        let gen_id = subsystem(&sim, TEAM_BASTION, KIND_SHIELD_GEN);
+        let turret_id = subsystem(&sim, TEAM_BASTION, KIND_CARRIER_TURRET);
+        let engine_id = subsystem(&sim, TEAM_BASTION, KIND_CARRIER_ENGINE);
+        let core = subsystem(&sim, TEAM_BASTION, KIND_CARRIER_CORE);
+        assert_eq!(kind_max_hp(&cfg, KIND_CARRIER_ENGINE), 500.0);
+        assert_eq!(kind_hit_radius(&cfg, KIND_CARRIER_ENGINE), 32.0);
         let hit = |sim: &mut Sim<SpaceRules>, id, strike| {
             let before = hp(sim, id);
             let mut events = Vec::new();
@@ -851,14 +1193,263 @@ mod tests {
             before - hp(sim, id)
         };
         let laser = Strike::Weapon(WeaponKind::Laser);
-        assert_eq!(hit(&mut sim, turrets[0], laser), cfg.laser_damage * 0.65);
-        assert_eq!(hit(&mut sim, gen_id, laser), cfg.laser_damage * 0.55);
-        // Core takes full torpedo and armored laser damage even while shield gen & turrets are alive.
+        let ballistic = Strike::Weapon(WeaponKind::Ballistic);
+        assert!((hit(&mut sim, turret_id, laser) - cfg.laser_damage * 0.65).abs() < 1e-4);
+        assert!((hit(&mut sim, gen_id, laser) - cfg.laser_damage * 0.55).abs() < 1e-4);
+        assert!((hit(&mut sim, engine_id, laser) - cfg.laser_damage * 0.60).abs() < 1e-4);
+        assert!((hit(&mut sim, engine_id, ballistic) - cfg.ballistic_damage * 0.60).abs() < 1e-4);
+
+        // Kill 11 of 12 outer subsystems, leaving the 12th (last engine) alive: core stays locked.
+        let outers = outer_subsystems(&sim, TEAM_BASTION);
+        assert_eq!(outers.len(), 12);
+        for &id in &outers[..11] {
+            set_alive(&mut sim, id, false);
+        }
+        assert!(!core_unlocked(&sim.state.ships, TEAM_BASTION));
+        assert_eq!(hit(&mut sim, core, laser), 0.0);
+        assert_eq!(hit(&mut sim, core, ballistic), 0.0);
+        assert_eq!(
+            hit(&mut sim, core, Strike::Weapon(WeaponKind::Missile)),
+            0.0
+        );
+        assert_eq!(hit(&mut sim, core, Strike::Torpedo), 0.0);
+
+        // Killing the 12th outer subsystem unlocks the core.
+        set_alive(&mut sim, outers[11], false);
+        assert!(core_unlocked(&sim.state.ships, TEAM_BASTION));
         assert!((hit(&mut sim, core, laser) - cfg.laser_damage * 0.35).abs() < 1e-4);
-        assert_eq!(hit(&mut sim, core, Strike::Torpedo), 700.0);
+        assert!((hit(&mut sim, core, ballistic) - cfg.ballistic_damage * 0.35).abs() < 1e-4);
         assert_eq!(
             hit(&mut sim, core, Strike::Weapon(WeaponKind::Missile)),
             cfg.missile_damage
+        );
+        assert_eq!(hit(&mut sim, core, Strike::Torpedo), TORPEDO_DAMAGE);
+    }
+
+    #[test]
+    fn unlocked_core_takes_hull_contact_damage_for_both_carriers_and_respects_occlusion() {
+        for (target_team, shooter, defender) in
+            [(TEAM_AURORA, BOB, ALICE), (TEAM_BASTION, ALICE, BOB)]
+        {
+            let mut sim = duel();
+            let cfg = sim.state.cfg.clone();
+            let to_server = |local: [f32; 3]| {
+                if target_team == TEAM_AURORA {
+                    carriers::aurora_to_server(local)
+                } else {
+                    carriers::bastion_to_server(local)
+                }
+            };
+            let core_id = subsystem(&sim, target_team, KIND_CARRIER_CORE);
+            let outers = outer_subsystems(&sim, target_team);
+            // Bow hull target far from carrier center [0,0,0] (> laser_range and > TORPEDO_LOCK_RANGE).
+            let bow_hull = to_server([950.0, 0.0, 0.0]);
+            let shooter_pos = bow_hull + Vec3::Y * 320.0;
+            assert!(shooter_pos.distance(pos_of(&sim, core_id)) > cfg.laser_range);
+            assert!(shooter_pos.distance(pos_of(&sim, core_id)) > TORPEDO_LOCK_RANGE);
+
+            // Keep defender far away while testing hull contact.
+            place(&mut sim, defender, Vec3::new(0.0, 2500.0, 0.0));
+            place(&mut sim, shooter, shooter_pos);
+
+            // 11 of 12 dead -> 12th alive -> core locked; hull shots & torpedo lock must fail.
+            for &id in &outers[..11] {
+                set_alive(&mut sim, id, false);
+            }
+            let core_before = hp(&sim, core_id);
+            tick_with(
+                &mut sim,
+                &[(shooter, aim_at(shooter_pos, bow_hull, BTN_FIRE_LASER))],
+            );
+            assert_eq!(
+                hp(&sim, core_id),
+                core_before,
+                "locked core ignores hull laser"
+            );
+            let targets = vulnerable_targets(&sim.state, &sim.world);
+            assert!(
+                pick_torpedo_target(
+                    &targets,
+                    &cfg,
+                    sim.state.ships[&shooter].team,
+                    shooter_pos,
+                    (bow_hull - shooter_pos).normalize(),
+                )
+                .is_none(),
+                "locked core cannot be torpedo-locked"
+            );
+
+            // Kill 12th outer subsystem -> core unlocks!
+            set_alive(&mut sim, outers[11], false);
+
+            // 1) Laser hits hostile hull at bow (far from center) -> damages core.
+            place(&mut sim, shooter, shooter_pos);
+            sim.state.ships.get_mut(&shooter).unwrap().laser_cd = 0.0;
+            let before = hp(&sim, core_id);
+            tick_with(
+                &mut sim,
+                &[(shooter, aim_at(shooter_pos, bow_hull, BTN_FIRE_LASER))],
+            );
+            assert!(
+                (before - hp(&sim, core_id) - cfg.laser_damage * 0.35).abs() < 1e-3,
+                "team {target_team} hull laser should damage unlocked core"
+            );
+
+            // 2) Nearest surface: enemy fighter in front of hull absorbs laser instead of hull/core.
+            let screen_pos = shooter_pos.lerp(bow_hull, 0.45);
+            place(&mut sim, defender, screen_pos);
+            place(&mut sim, shooter, shooter_pos);
+            sim.state.ships.get_mut(&shooter).unwrap().laser_cd = 0.0;
+            let core_before_screen = hp(&sim, core_id);
+            let def_before = sim.state.ships[&defender].shield + sim.state.ships[&defender].hull;
+            tick_with(
+                &mut sim,
+                &[(shooter, aim_at(shooter_pos, bow_hull, BTN_FIRE_LASER))],
+            );
+            assert_eq!(hp(&sim, core_id), core_before_screen);
+            assert!(
+                sim.state.ships[&defender].shield + sim.state.ships[&defender].hull < def_before
+            );
+            place(&mut sim, defender, Vec3::new(0.0, 2500.0, 0.0));
+
+            // 3) Ballistic projectile hitting hostile hull damages unlocked core.
+            place(&mut sim, shooter, shooter_pos);
+            let before_bal = hp(&sim, core_id);
+            tick_with(
+                &mut sim,
+                &[(shooter, aim_at(shooter_pos, bow_hull, BTN_FIRE_BALLISTIC))],
+            );
+            for _ in 0..40 {
+                tick_with(&mut sim, &[]);
+                if hp(&sim, core_id) < before_bal {
+                    break;
+                }
+            }
+            assert!(
+                (before_bal - hp(&sim, core_id) - cfg.ballistic_damage * 0.35).abs() < 1e-3,
+                "team {target_team} ballistic hit on hostile hull should damage unlocked core"
+            );
+
+            // 4) Missile projectile (torpedo_ammo = 0) hitting hostile hull damages unlocked core.
+            place(&mut sim, shooter, shooter_pos);
+            sim.state.ships.get_mut(&shooter).unwrap().torpedo_ammo = 0;
+            sim.state.ships.get_mut(&shooter).unwrap().missile_cd = 0.0;
+            let before_mis = hp(&sim, core_id);
+            tick_with(
+                &mut sim,
+                &[(shooter, aim_at(shooter_pos, bow_hull, BTN_FIRE_MISSILE))],
+            );
+            for _ in 0..60 {
+                tick_with(&mut sim, &[]);
+                if hp(&sim, core_id) < before_mis {
+                    break;
+                }
+            }
+            assert!(
+                (before_mis - hp(&sim, core_id) - cfg.missile_damage).abs() < 1e-3,
+                "team {target_team} missile hit on hostile hull should damage unlocked core"
+            );
+
+            // 5) Torpedo locks unlocked core via bow hull contact (center is > 700 m away) & hits.
+            place(&mut sim, shooter, shooter_pos);
+            sim.state.ships.get_mut(&shooter).unwrap().torpedo_ammo = TORPEDO_MAX_AMMO;
+            sim.state
+                .ships
+                .get_mut(&shooter)
+                .unwrap()
+                .torpedo_cooldown_timer = 0.0;
+            let before_torp = hp(&sim, core_id);
+            tick_with(
+                &mut sim,
+                &[(shooter, aim_at(shooter_pos, bow_hull, BTN_FIRE_MISSILE))],
+            );
+            assert_eq!(sim.state.assault.torpedoes.len(), 1);
+            for _ in 0..150 {
+                tick_with(&mut sim, &[]);
+                if hp(&sim, core_id) < before_torp {
+                    break;
+                }
+            }
+            assert!(
+                (before_torp - hp(&sim, core_id) - TORPEDO_DAMAGE).abs() < 1e-3,
+                "team {target_team} torpedo on unlocked bow hull should deal {TORPEDO_DAMAGE}"
+            );
+
+            // 6) Asteroid between shooter and bow hull blocks laser, ballistic, and torpedo lock.
+            let mid = shooter_pos.lerp(bow_hull, 0.5);
+            let mut blocked_cfg = SpaceConfig::carriers();
+            blocked_cfg.obstacles.push(crate::Obstacle {
+                center: mid.to_array(),
+                radius: 40.0,
+                is_station: false,
+            });
+            let mut blocked = Sim::<SpaceRules>::new(&MapData::default(), blocked_cfg, 5, 30);
+            for (p, name) in [(ALICE, "Alice"), (BOB, "Bob")] {
+                blocked.join(p, &JoinData { name: name.into() });
+            }
+            for &id in &outer_subsystems(&blocked, target_team) {
+                set_alive(&mut blocked, id, false);
+            }
+            place(&mut blocked, shooter, shooter_pos);
+            let core_blocked = hp(&blocked, core_id);
+            tick_with(
+                &mut blocked,
+                &[(
+                    shooter,
+                    aim_at(
+                        shooter_pos,
+                        bow_hull,
+                        BTN_FIRE_LASER | BTN_FIRE_BALLISTIC | BTN_FIRE_MISSILE,
+                    ),
+                )],
+            );
+            assert!(
+                blocked.state.assault.torpedoes.is_empty(),
+                "asteroid must block torpedo lock on unlocked core"
+            );
+            for _ in 0..40 {
+                tick_with(&mut blocked, &[]);
+            }
+            assert_eq!(
+                hp(&blocked, core_id),
+                core_blocked,
+                "asteroid must block laser and ballistic hits on unlocked core"
+            );
+        }
+
+        // 7) Friendly hull blocks torpedo flight (cannot shoot through friendly carrier hull).
+        let mut sim = duel();
+        for &id in &outer_subsystems(&sim, TEAM_BASTION) {
+            set_alive(&mut sim, id, false);
+        }
+        let aurora_deck = carriers::aurora_to_server([0.0, 0.0, 0.0]);
+        let start = aurora_deck + Vec3::Y * 220.0;
+        let fake_target = TorpedoTarget {
+            entity: sim.state.ships[&subsystem(&sim, TEAM_BASTION, KIND_CARRIER_CORE)].entity,
+            team: TEAM_BASTION,
+            kind: KIND_CARRIER_CORE,
+            pos: aurora_deck - Vec3::Y * 220.0,
+            los_target: aurora_deck - Vec3::Y * 220.0,
+            aim_point: aurora_deck - Vec3::Y * 220.0,
+        };
+        place(&mut sim, ALICE, start);
+        sim.state.ships.get_mut(&ALICE).unwrap().aim_dir = -Vec3::Y;
+        let cfg = sim.state.cfg.clone();
+        spawn_torpedo(&mut sim.state, &mut sim.world, &cfg, ALICE, &fake_target);
+        assert_eq!(sim.state.assault.torpedoes.len(), 1);
+        for _ in 0..120 {
+            tick_with(&mut sim, &[]);
+            if sim.state.assault.torpedoes.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            sim.state.assault.torpedoes.is_empty(),
+            "torpedo hitting friendly hull must despawn"
+        );
+        assert_eq!(
+            hp(&sim, subsystem(&sim, TEAM_BASTION, KIND_CARRIER_CORE)),
+            2800.0
         );
     }
 
@@ -917,31 +1508,42 @@ mod tests {
     fn resupply_is_team_scoped_and_clears_torpedo_cooldown() {
         let mut sim = duel();
         let bastion_bay = Vec3::from(carriers::carrier_spawn(TEAM_BASTION, 0));
-        let aurora_bay = Vec3::from(carriers::carrier_spawn(TEAM_AURORA, 0));
+        let aurora_bay0 = Vec3::from(carriers::carrier_spawn(TEAM_AURORA, 0));
+        let aurora_bay1 = Vec3::from(carriers::carrier_spawn(TEAM_AURORA, 1));
+        let aurora_rearm0 = Vec3::from(carriers::aurora_rearm_point(0));
+        let aurora_rearm1 = Vec3::from(carriers::aurora_rearm_point(1));
+        let aurora_divider = carriers::aurora_to_server([-630.0, -360.0, -19.0]);
         assert!(carriers::is_in_team_hangar_zone(TEAM_BASTION, bastion_bay));
         assert!(!carriers::is_in_team_hangar_zone(TEAM_AURORA, bastion_bay));
-        assert!(carriers::is_in_team_hangar_zone(TEAM_AURORA, aurora_bay));
-        assert!(!carriers::is_in_team_hangar_zone(TEAM_BASTION, aurora_bay));
+        assert!(carriers::is_in_team_hangar_zone(TEAM_AURORA, aurora_bay0));
+        assert!(carriers::is_in_team_hangar_zone(TEAM_AURORA, aurora_bay1));
+        assert!(!carriers::is_in_team_hangar_zone(TEAM_BASTION, aurora_bay0));
+        assert!(!carriers::is_in_team_hangar_zone(
+            TEAM_AURORA,
+            aurora_divider
+        ));
 
-        // Aurora ship inside Bastion's bay must NOT resupply or clear cooldown.
-        {
+        // Aurora ship inside Bastion's bay or at the 80 m divider must NOT resupply.
+        for blocked in [bastion_bay, aurora_divider] {
             let alice = sim.state.ships.get_mut(&ALICE).unwrap();
             alice.torpedo_ammo = 0;
             alice.torpedo_cooldown_timer = TORPEDO_COOLDOWN;
-            resupply(alice, bastion_bay);
+            resupply(alice, blocked);
             assert_eq!(
                 alice.torpedo_ammo, 0,
-                "Aurora must not resupply in Bastion's bay"
+                "Aurora must not resupply at {blocked}"
             );
             assert_eq!(alice.torpedo_cooldown_timer, TORPEDO_COOLDOWN);
         }
 
-        // Aurora ship inside Aurora's own bay MUST refill ammo AND clear torpedo cooldown.
-        {
+        // Aurora ship inside either bay or at either mouth rearm point MUST refill ammo & cooldown.
+        for allowed in [aurora_bay0, aurora_bay1, aurora_rearm0, aurora_rearm1] {
             let alice = sim.state.ships.get_mut(&ALICE).unwrap();
-            resupply(alice, aurora_bay);
-            assert_eq!(alice.torpedo_ammo, TORPEDO_MAX_AMMO);
-            assert_eq!(alice.torpedo_cooldown_timer, 0.0);
+            alice.torpedo_ammo = 0;
+            alice.torpedo_cooldown_timer = TORPEDO_COOLDOWN;
+            resupply(alice, allowed);
+            assert_eq!(alice.torpedo_ammo, TORPEDO_MAX_AMMO, "at {allowed}");
+            assert_eq!(alice.torpedo_cooldown_timer, 0.0, "at {allowed}");
         }
     }
 
@@ -987,25 +1589,38 @@ mod tests {
                 .count()
         };
         let run = |sim: &mut Sim<SpaceRules>, victim| {
-            (0..30)
+            (0..90)
                 .map(|_| flak_hits(&tick_with(sim, &[]), victim))
                 .sum::<usize>()
         };
         place(&mut sim, BOB, aurora_gen + Vec3::Y * 300.0);
-        assert!(run(&mut sim, BOB) >= 2, "enemy inside 480 m takes flak");
-        place(&mut sim, BOB, aurora_gen + Vec3::Y * 800.0);
-        assert_eq!(run(&mut sim, BOB), 0, "out of range");
+        assert!(
+            run(&mut sim, BOB) >= 2,
+            "enemy inside 960 m takes plasma flak"
+        );
+
+        let mut sim = duel();
+        place(&mut sim, BOB, aurora_gen + Vec3::Y * 1200.0);
+        assert_eq!(run(&mut sim, BOB), 0, "out of range (> 960 m)");
+
+        let mut sim = duel();
         place(
             &mut sim,
             BOB,
             Vec3::from(carriers::carrier_spawn(TEAM_AURORA, 0)),
         );
         assert_eq!(run(&mut sim, BOB), 0, "hangar is safe");
+
+        let mut sim = duel();
         place(&mut sim, ALICE, aurora_gen + Vec3::Y * 300.0);
         assert_eq!(run(&mut sim, ALICE), 0, "friendly");
+
+        let mut sim = duel();
         place(&mut sim, BOB, aurora_gen + Vec3::Y * 300.0);
-        for turret in &subsystems(&sim, TEAM_AURORA)[1..3] {
-            set_alive(&mut sim, *turret, false);
+        for turret in subsystems(&sim, TEAM_AURORA) {
+            if kind_of(&sim, turret) == KIND_CARRIER_TURRET {
+                set_alive(&mut sim, turret, false);
+            }
         }
         assert_eq!(run(&mut sim, BOB), 0, "no turrets, no flak");
 
@@ -1027,95 +1642,116 @@ mod tests {
     }
 
     #[test]
-    fn flak_requires_per_turret_range_hemisphere_and_hull_los() {
+    fn flak_requires_per_turret_range_hemisphere_hull_los_and_jinking_evades_bolts() {
         let mut sim = duel();
-        let gen_pos = pos_of(&sim, subsystem(&sim, TEAM_BASTION, KIND_SHIELD_GEN));
         let turrets: Vec<PlayerId> = subsystems(&sim, TEAM_BASTION)
             .into_iter()
             .filter(|&id| kind_of(&sim, id) == KIND_CARRIER_TURRET)
             .collect();
-        assert_eq!(turrets.len(), 2);
-        let (t0_pos, t1_pos) = (pos_of(&sim, turrets[0]), pos_of(&sim, turrets[1]));
-        let turret_up = sim.state.ships[&turrets[0]].aim_dir.normalize();
-        let t_mid = (t0_pos + t1_pos) * 0.5;
+        assert_eq!(turrets.len(), 6);
+        let dorsal: Vec<PlayerId> = turrets
+            .iter()
+            .copied()
+            .filter(|&id| sim.state.ships[&id].aim_dir.y > 0.0)
+            .collect();
+        let ventral: Vec<PlayerId> = turrets
+            .iter()
+            .copied()
+            .filter(|&id| sim.state.ships[&id].aim_dir.y < 0.0)
+            .collect();
+        assert_eq!(dorsal.len(), 4);
+        assert_eq!(ventral.len(), 2);
 
-        let measure_flak_damage = |sim: &mut Sim<SpaceRules>, pos: Vec3| -> f32 {
-            let cfg = sim.state.cfg.clone();
-            let ship = sim.state.ships.get_mut(&ALICE).unwrap();
-            ship.alive = true;
-            ship.shield = cfg.max_shield;
-            ship.hull = cfg.max_hull;
-            place(sim, ALICE, pos);
-            let before = cfg.max_shield + cfg.max_hull;
-            for _ in 0..FLAK_PERIOD_TICKS {
-                tick_with(sim, &[]);
+        let count_hits = |sim: &mut Sim<SpaceRules>,
+                          ticks: usize,
+                          mut input_fn: Box<dyn FnMut(usize) -> SpaceInput>|
+         -> usize {
+            let mut hits = 0;
+            for t in 0..ticks {
+                let inp = input_fn(t);
+                let evs = tick_with(sim, &[(ALICE, inp)]);
+                hits += evs
+                    .iter()
+                    .filter(|e| matches!(e, SpaceEvent::Hit { victim, .. } if *victim == ALICE))
+                    .count();
+                if let Some(ship) = sim.state.ships.get_mut(&ALICE) {
+                    ship.alive = true;
+                    ship.hull = sim.state.cfg.max_hull;
+                    ship.set_full_shields(sim.state.cfg.max_shield);
+                }
             }
-            let ship = &sim.state.ships[&ALICE];
-            before - (ship.shield + ship.hull)
+            hits
         };
 
-        // a) Far along hull (120 m above Bastion's bow shield gen): out of range of both turrets.
-        let far_pos = gen_pos + turret_up * 120.0;
-        assert!((far_pos - t0_pos).length() > FLAK_RANGE);
-        assert!((far_pos - t1_pos).length() > FLAK_RANGE);
-        assert_eq!(
-            measure_flak_damage(&mut sim, far_pos),
-            0.0,
-            "far along hull takes 0 flak"
-        );
-
-        // b) Ventral / below keel within 480 m: rejected by turret firing hemisphere.
-        let ventral_pos = t_mid - turret_up * 260.0;
-        assert!((ventral_pos - t0_pos).length() <= FLAK_RANGE);
-        assert!((ventral_pos - t1_pos).length() <= FLAK_RANGE);
-        assert_eq!(
-            measure_flak_damage(&mut sim, ventral_pos),
-            0.0,
-            "ventral below keel takes 0 flak"
-        );
-
-        // c) Hull-occluded within 480 m above horizon (behind Bastion's bridge tower).
-        let to_gen = gen_pos - t_mid;
-        let forward = (to_gen - turret_up * to_gen.dot(turret_up)).normalize();
-        let occ_pos = t_mid + forward * 465.0 + turret_up * 20.0;
-        assert!((occ_pos - t0_pos).length() <= FLAK_RANGE);
-        assert!((occ_pos - t1_pos).length() <= FLAK_RANGE);
-        assert!((occ_pos - t0_pos).dot(turret_up) >= 0.0);
-        assert!((occ_pos - t1_pos).dot(turret_up) >= 0.0);
+        // 1. Ventral below keel is now covered by the 2 ventral turrets.
+        let v_mid = (pos_of(&sim, ventral[0]) + pos_of(&sim, ventral[1])) * 0.5;
+        let ventral_pos = v_mid - Vec3::Y * 320.0;
+        place(&mut sim, ALICE, ventral_pos);
+        let ventral_hits = count_hits(&mut sim, 120, Box::new(|_| SpaceInput::default()));
         assert!(
-            carriers::raycast_hulls((t0_pos + turret_up * 2.0).to_array(), occ_pos.to_array())
-                .is_some(),
-            "turret 0 must be hull-occluded"
+            ventral_hits >= 2,
+            "ventral fighter must take plasma flak, got {ventral_hits}"
+        );
+
+        // 2. Hull-occluded position: place Alice on the ventral side with only dorsal turrets alive.
+        let mut sim = duel();
+        for &vid in &ventral {
+            set_alive(&mut sim, vid, false);
+        }
+        place(&mut sim, ALICE, ventral_pos);
+        let occ_hits = count_hits(&mut sim, 90, Box::new(|_| SpaceInput::default()));
+        assert_eq!(
+            occ_hits, 0,
+            "dorsal turrets cannot fire through carrier hull"
+        );
+
+        // 3. Straight-flying fighter at range gets hit; hard-jinking fighter takes far fewer hits.
+        let d_mid = (pos_of(&sim, dorsal[0]) + pos_of(&sim, dorsal[1])) * 0.5;
+        let start_pos = d_mid + Vec3::Y * 520.0 - Vec3::X * 260.0;
+
+        let mut straight_sim = duel();
+        place(&mut straight_sim, ALICE, start_pos);
+        straight_sim
+            .world
+            .get_mut(straight_sim.state.ships[&ALICE].entity)
+            .unwrap()
+            .velocity = Vec3::new(80.0, 0.0, 0.0);
+        let straight_hits = count_hits(
+            &mut straight_sim,
+            150,
+            Box::new(|_| SpaceInput {
+                thrust_x: 127,
+                ..SpaceInput::default()
+            }),
+        );
+
+        let mut jink_sim = duel();
+        place(&mut jink_sim, ALICE, start_pos);
+        let jink_hits = count_hits(
+            &mut jink_sim,
+            150,
+            Box::new(|t| {
+                let sign = if (t / 12).is_multiple_of(2) {
+                    127
+                } else {
+                    -127
+                };
+                SpaceInput {
+                    thrust_x: 64,
+                    thrust_y: sign,
+                    thrust_z: sign,
+                    buttons: crate::BTN_BOOST,
+                    ..SpaceInput::default()
+                }
+            }),
         );
         assert!(
-            carriers::raycast_hulls((t1_pos + turret_up * 2.0).to_array(), occ_pos.to_array())
-                .is_some(),
-            "turret 1 must be hull-occluded"
+            straight_hits >= 3,
+            "straight-flying fighter at 520 m should be hit repeatedly, got {straight_hits}"
         );
-        assert_eq!(
-            measure_flak_damage(&mut sim, occ_pos),
-            0.0,
-            "hull-occluded fighter takes 0 flak"
-        );
-
-        // d) Single-turret vs dual-turret damage.
-        let lateral_outward = (t0_pos - t1_pos).normalize();
-        let single_pos = t0_pos + lateral_outward * 430.0 + turret_up * 120.0;
-        assert!(turret_can_hit_flak(t0_pos, turret_up, single_pos));
-        assert!(!turret_can_hit_flak(t1_pos, turret_up, single_pos));
-        assert_eq!(
-            measure_flak_damage(&mut sim, single_pos),
-            FLAK_DAMAGE,
-            "single turret in range deals FLAK_DAMAGE"
-        );
-
-        let dual_pos = t_mid + turret_up * 250.0;
-        assert!(turret_can_hit_flak(t0_pos, turret_up, dual_pos));
-        assert!(turret_can_hit_flak(t1_pos, turret_up, dual_pos));
-        assert_eq!(
-            measure_flak_damage(&mut sim, dual_pos),
-            2.0 * FLAK_DAMAGE,
-            "both turrets in range deal 2 * FLAK_DAMAGE"
+        assert!(
+            jink_hits < straight_hits,
+            "jinking fighter ({jink_hits}) should take fewer hits than straight ({straight_hits})"
         );
     }
 
@@ -1123,7 +1759,7 @@ mod tests {
     fn torpedo_is_synthetic_owned_damages_shootable_and_reloads() {
         let mut sim = duel();
         let (target, _) = fire_torpedo_at(&mut sim, KIND_SHIELD_GEN);
-        assert_eq!(sim.state.ships[&ALICE].torpedo_ammo, 1);
+        assert_eq!(sim.state.ships[&ALICE].torpedo_ammo, TORPEDO_MAX_AMMO - 1);
         assert_eq!(
             sim.state.ships[&ALICE].torpedo_cooldown_timer,
             TORPEDO_COOLDOWN
@@ -1137,8 +1773,8 @@ mod tests {
         for _ in 0..300 {
             tick_with(&mut sim, &[]);
         }
-        assert_eq!(hp(&sim, target), 0.0);
-        assert!(!sim.state.ships[&target].alive);
+        assert_eq!(hp(&sim, target), 600.0 - TORPEDO_DAMAGE);
+        assert!(sim.state.ships[&target].alive);
         assert!(sim.state.assault.torpedoes.is_empty() && sim.world.get(entity).is_none());
 
         for button in [BTN_FIRE_LASER, BTN_FIRE_MISSILE] {
@@ -1172,6 +1808,55 @@ mod tests {
         place(&mut sim, ALICE, home + Vec3::new(0.0, 0.0, 100.0));
         tick_with(&mut sim, &[]);
         assert_eq!(sim.state.ships[&ALICE].torpedo_ammo, TORPEDO_MAX_AMMO);
+    }
+
+    #[test]
+    fn torpedo_launches_along_velocity_when_within_60_deg_else_aim_dir() {
+        // Case 1: velocity > 10 m/s and within 60 deg of aim_dir -> launches along velocity dir.
+        let mut sim = duel();
+        let target = subsystem(&sim, TEAM_BASTION, KIND_SHIELD_GEN);
+        let target_pos = pos_of(&sim, target);
+        let from = target_pos + Vec3::Y * 600.0;
+        place(&mut sim, ALICE, from);
+        // Aim straight down (-Y); fly at ~30 deg off -Y with speed 160 m/s.
+        let vel_dir = Vec3::new(0.5, -(0.75_f32).sqrt(), 0.0).normalize();
+        let ship_ent = sim.state.ships[&ALICE].entity;
+        sim.world.get_mut(ship_ent).unwrap().velocity = vel_dir * 160.0;
+        tick_with(
+            &mut sim,
+            &[(ALICE, aim_at(from, target_pos, BTN_FIRE_MISSILE))],
+        );
+        let (&ent, flight) = sim.state.assault.torpedoes.iter().next().unwrap();
+        let launched_vel = sim.world.get(ent).unwrap().velocity;
+        assert!(
+            launched_vel.normalize().dot(vel_dir) > 0.90,
+            "expected torpedo to launch near shooter vel_dir {vel_dir:?}, got {:?}",
+            launched_vel.normalize()
+        );
+        assert!(
+            flight.speed >= TORPEDO_SPEED,
+            "launch speed must be at least TORPEDO_SPEED"
+        );
+
+        // Case 2: velocity > 10 m/s but > 60 deg from aim_dir -> launches along aim_dir.
+        let mut sim = duel();
+        let target = subsystem(&sim, TEAM_BASTION, KIND_SHIELD_GEN);
+        let target_pos = pos_of(&sim, target);
+        let from = target_pos + Vec3::Y * 600.0;
+        place(&mut sim, ALICE, from);
+        let ship_ent = sim.state.ships[&ALICE].entity;
+        sim.world.get_mut(ship_ent).unwrap().velocity = Vec3::new(100.0, 0.0, 0.0); // 90 deg from -Y
+        tick_with(
+            &mut sim,
+            &[(ALICE, aim_at(from, target_pos, BTN_FIRE_MISSILE))],
+        );
+        let (&ent, _) = sim.state.assault.torpedoes.iter().next().unwrap();
+        let launched_dir = sim.world.get(ent).unwrap().velocity.normalize();
+        let aim_dir = (target_pos - from).normalize();
+        assert!(
+            launched_dir.dot(aim_dir) > 0.90,
+            "expected torpedo to launch near aim_dir {aim_dir:?}, got {launched_dir:?}"
+        );
     }
 
     #[test]
@@ -1229,7 +1914,7 @@ mod tests {
             entities
         );
 
-        // Exact tie (core and stage 1) is a draw; both cores fall and torpedoes are cleared.
+        // Exact tie (core and outer subsystems) is a draw; both cores fall and torpedoes are cleared.
         fire_torpedo_at(&mut sim, KIND_SHIELD_GEN);
         assert_eq!(sim.state.assault.torpedoes.len(), 1);
         sim.state.assault.remaining_match_secs = 0.01;
@@ -1242,6 +1927,15 @@ mod tests {
         );
         assert_eq!(sim.state.ships[&ALICE].torpedo_ammo, TORPEDO_MAX_AMMO);
         assert!(sim.state.ships[&aurora_core].alive && sim.state.ships[&bastion_core].alive);
+
+        // Timeout tie-break includes engine HP when both cores are undamaged.
+        let bastion_engine = subsystem(&sim, TEAM_BASTION, KIND_CARRIER_ENGINE);
+        sim.state.ships.get_mut(&bastion_engine).unwrap().hull -= 50.0;
+        sim.state.assault.remaining_match_secs = 0.01;
+        tick_with(&mut sim, &[]);
+        assert!(!sim.state.ships[&bastion_core].alive && sim.state.ships[&aurora_core].alive);
+        unfreeze(&mut sim);
+        assert!(sim.state.ships[&bastion_core].alive && hp(&sim, bastion_engine) == 500.0);
     }
 
     fn steer(from: Vec3, to: Vec3, team: u8) -> SpaceInput {
@@ -1262,7 +1956,12 @@ mod tests {
 
     /// Bombers run torpedoes at the weakest enemy subsystem and resupply at home;
     /// fighters guard their own carrier and hunt torpedoes and raiders that come close.
-    fn pilot(sim: &Sim<SpaceRules>, p: PlayerId, home: &BTreeMap<u8, Vec3>) -> SpaceInput {
+    fn pilot(
+        sim: &Sim<SpaceRules>,
+        tick: u32,
+        p: PlayerId,
+        home: &BTreeMap<u8, Vec3>,
+    ) -> SpaceInput {
         let (ship, pos) = (&sim.state.ships[&p], pos_of(sim, p));
         let team = ship.team;
         let foe = |s: &Ship| s.alive && s.team != team && s.team != 0;
@@ -1278,15 +1977,35 @@ mod tests {
             let nearest = targets.iter().rfind(|t| {
                 t.team != team
                     && t.pos.distance(pos) <= 640.0
-                    && carriers::raycast_hulls(pos.to_array(), t.pos.to_array()).is_none()
+                    && (t.kind == KIND_CARRIER_CORE
+                        || carriers::raycast_hulls(pos.to_array(), t.los_target.to_array())
+                            .is_none())
             });
             if let Some(t) = nearest {
-                input = SpaceInput::default();
+                let to_t = (t.pos - pos).normalize_or_zero();
+                // Fly a moving/jinking run perpendicular to the target to evade plasma flak.
+                let side = to_t.cross(Vec3::Y).normalize_or_zero();
+                let side = if side.length_squared() > 0.1 {
+                    side
+                } else {
+                    Vec3::X
+                };
+                let jink = if ((tick / 15) + p.0).is_multiple_of(2) {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let move_dir = (side * jink + Vec3::Y * (0.3 * jink)).normalize();
+                input = SpaceInput {
+                    thrust_x: (move_dir.x * 127.0) as i8,
+                    thrust_y: (move_dir.y * 127.0) as i8,
+                    thrust_z: (-move_dir.z * 127.0) as i8,
+                    ..SpaceInput::default()
+                };
                 let aim = aim_at(pos, t.pos, 0);
                 input.aim_oct_x = aim.aim_oct_x;
                 input.aim_oct_y = aim.aim_oct_y;
-                let dir = (t.pos - pos).normalize();
-                if pick_torpedo_target(&targets, &sim.state.cfg, team, pos, dir).is_some() {
+                if pick_torpedo_target(&targets, &sim.state.cfg, team, pos, to_t).is_some() {
                     input.buttons |= BTN_FIRE_MISSILE;
                 }
             }
@@ -1294,7 +2013,7 @@ mod tests {
         }
         let guard = home[&team] * 0.0
             + pos_of(sim, subsystem(sim, team, KIND_CARRIER_CORE))
-            + Vec3::Y * 120.0;
+            + Vec3::Y * 260.0;
         let prey = sim
             .state
             .ships
@@ -1317,7 +2036,7 @@ mod tests {
     }
 
     /// Sorties are abstracted: a bomber out of torpedoes reappears at its carrier after a
-    /// turnaround, and an armed one is placed on a torpedo run 620 m above its target.
+    /// turnaround, and an armed one is placed on a torpedo run 620 m off its target's outward face.
     fn stage_bombers(sim: &mut Sim<SpaceRules>, tick: u32, home: &BTreeMap<u8, Vec3>) {
         const TURNAROUND_TICKS: u32 = 2100;
         for p in (1..=8).map(PlayerId) {
@@ -1331,11 +2050,19 @@ mod tests {
             } else if ammo > 0 {
                 let pos = pos_of(sim, p);
                 let targets = vulnerable_targets(&sim.state, &sim.world);
-                if let Some(t) = targets.iter().rfind(|t| t.team != team)
-                    && (t.pos.distance(pos) > 640.0
-                        || carriers::raycast_hulls(pos.to_array(), t.pos.to_array()).is_some())
-                {
-                    place(sim, p, t.pos + Vec3::Y * 620.0);
+                if let Some(t) = targets.iter().rfind(|t| t.team != team) {
+                    let blocked = t.kind != KIND_CARRIER_CORE
+                        && carriers::raycast_hulls(pos.to_array(), t.los_target.to_array())
+                            .is_some();
+                    if t.pos.distance(pos) > 640.0 || blocked {
+                        let outward = sim
+                            .state
+                            .ships
+                            .values()
+                            .find(|s| s.entity == t.entity)
+                            .map_or(Vec3::Y, |s| s.aim_dir.normalize_or_zero());
+                        place(sim, p, t.pos + outward * 620.0);
+                    }
                 }
             }
         }
@@ -1379,7 +2106,7 @@ mod tests {
         for tick in 1..=16_200u32 {
             stage_bombers(&mut sim, tick, &home);
             let inputs: Vec<_> = (1..=8)
-                .map(|p| (PlayerId(p), pilot(&sim, PlayerId(p), &home)))
+                .map(|p| (PlayerId(p), pilot(&sim, tick, PlayerId(p), &home)))
                 .collect();
             tick_with(&mut sim, &inputs);
             if cores.iter().any(|&c| !sim.state.ships[&c].alive) {

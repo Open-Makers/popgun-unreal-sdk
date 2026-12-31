@@ -36,6 +36,10 @@ pub struct BasicInput {
     /// Octahedral 3D aim (`(0, 0)` = unset); consumed by the space `carriers` map only.
     pub aim_oct_x: i16,
     pub aim_oct_y: i16,
+    /// Space shield command (`0` none, `1` equalize, `2..=5` transfer to front/rear/left/right).
+    pub space_shield_cmd: u8,
+    /// Space ship absolute roll angle (`round(roll_rad / PI * 127)` in `[-127, 127]`).
+    pub space_roll: i8,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -137,18 +141,24 @@ mod space {
         if (input.buttons & BTN_DRIFT) != 0 {
             buttons |= SPACE_BTN_FLIGHT_ASSIST_OFF;
         }
+        let shield_cmd = input.space_shield_cmd.min(rules_space::SHIELD_CMD_RIGHT);
+        buttons |= (shield_cmd << rules_space::SHIELD_CMD_SHIFT) & rules_space::SHIELD_CMD_MASK;
         SpaceInput {
             thrust_x: input.move_x,
             thrust_y,
             thrust_z: input.move_y,
             pitch: 0,
             yaw: 0,
-            roll: 0,
+            roll: input.space_roll,
             buttons,
             aim_oct_x: input.aim_oct_x,
             aim_oct_y: input.aim_oct_y,
             client_tick,
         }
+    }
+
+    fn q4(v: u8) -> u8 {
+        ((u16::from(v) + 8) / 17).min(15) as u8
     }
 
     impl InputBuffer for SpaceBuf {
@@ -179,20 +189,27 @@ mod space {
 
         fn decode_entity(&self, id: u64, data: &[u8]) -> Option<DecodedEntity> {
             let f = rules_space::read_entity(&mut FieldReader::new(data))?;
+            let (pitch, hp, shield, shot_seq, weapon) = if f.kind == rules_space::KIND_PLASMA {
+                (f.shield, f.hull, 0.0, 0, 0)
+            } else {
+                let shot_seq = (q4(f.shield_quads[0]) << 4) | q4(f.shield_quads[1]);
+                let weapon = (q4(f.shield_quads[2]) << 4) | q4(f.shield_quads[3]);
+                (0.0, f.hull, f.shield, shot_seq, weapon)
+            };
             Some(DecodedEntity {
                 id,
                 x: f.x,
                 y: f.y,
                 z: f.z,
                 yaw: f.yaw,
-                pitch: 0.0,
+                pitch,
                 owner: f.owner,
                 team: f.team,
-                hp: f.hull,
-                shield: f.shield,
+                hp,
+                shield,
                 alive: f.alive,
-                shot_seq: 0,
-                weapon: 0,
+                shot_seq,
+                weapon,
                 character: f.kind,
             })
         }
@@ -209,6 +226,7 @@ mod space {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use sim::FieldWriter;
 
         #[test]
         fn to_space_input_maps_missile_without_bleeding_other_flags() {
@@ -224,6 +242,70 @@ mod space {
             assert_eq!(space.buttons & SPACE_BTN_FLIGHT_ASSIST_OFF, 0);
             assert_eq!(space.buttons & SPACE_BTN_BOOST, 0);
             assert_eq!(space.buttons & SPACE_BTN_FIRE_LASER, 0);
+        }
+
+        #[test]
+        fn to_space_input_maps_shield_cmd_and_roll() {
+            let space = to_space_input(
+                BasicInput {
+                    space_shield_cmd: rules_space::SHIELD_CMD_LEFT,
+                    space_roll: -64,
+                    ..BasicInput::default()
+                },
+                0,
+                99,
+            );
+            assert_eq!(
+                (space.buttons & rules_space::SHIELD_CMD_MASK) >> rules_space::SHIELD_CMD_SHIFT,
+                rules_space::SHIELD_CMD_LEFT
+            );
+            assert_eq!(space.roll, -64);
+        }
+
+        #[test]
+        fn decode_entity_packs_shield_quads_and_decodes_plasma_bolts() {
+            let mut fw = FieldWriter::default();
+            fw.write_f32(10.0);
+            fw.write_f32(20.0);
+            fw.write_f32(30.0);
+            fw.write_u32(7);
+            fw.write_f32(80.0);
+            fw.write_f32(60.0);
+            fw.write_u8(1);
+            fw.write_u8(1);
+            fw.write_u8(rules_space::KIND_FIGHTER);
+            fw.write_f32(0.5);
+            fw.write_u8(255); // front -> 15
+            fw.write_u8(170); // rear  -> 10
+            fw.write_u8(85); // left   -> 5
+            fw.write_u8(0); // right   -> 0
+            let ship = SpaceCodec.decode_entity(1, fw.as_bytes()).unwrap();
+            assert_eq!(ship.shot_seq, (15 << 4) | 10);
+            assert_eq!(ship.weapon, 5 << 4);
+            assert_eq!(ship.pitch, 0.0);
+            assert_eq!(ship.shield, 60.0);
+
+            let mut bw = FieldWriter::default();
+            bw.write_f32(1.0);
+            bw.write_f32(2.0);
+            bw.write_f32(3.0);
+            bw.write_u32(42);
+            bw.write_f32(650.0); // speed
+            bw.write_f32(-0.35); // pitch rad
+            bw.write_u8(1);
+            bw.write_u8(2);
+            bw.write_u8(rules_space::KIND_PLASMA);
+            bw.write_f32(1.1);
+            for _ in 0..4 {
+                bw.write_u8(0);
+            }
+            let bolt = SpaceCodec.decode_entity(2, bw.as_bytes()).unwrap();
+            assert_eq!(bolt.character, rules_space::KIND_PLASMA);
+            assert_eq!(bolt.hp, 650.0);
+            assert_eq!(bolt.pitch, -0.35);
+            assert_eq!(bolt.shield, 0.0);
+            assert_eq!(bolt.shot_seq, 0);
+            assert_eq!(bolt.weapon, 0);
         }
     }
 }

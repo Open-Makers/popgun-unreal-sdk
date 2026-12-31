@@ -43,6 +43,8 @@ struct FCarrierAssaultHud
 	bool bShieldGenSeen[3] = {};
 	int32 TurretAlive[3] = {};
 	int32 TurretTotal[3] = {};
+	int32 OuterAlive[3] = { 12, 12, 12 };
+	bool bCoreUnlocked[3] = { false, false, false };
 	float CoreHp[3] = {};
 	bool bCoreSeen[3] = {};
 	bool bCoreAlive[3] = {};
@@ -152,6 +154,7 @@ public:
 	bool IsCarriersAssault() const;
 	int32 GetLocalTeam() const { return LocalTeam; }
 	const FCarrierAssaultHud& GetAssaultHud() const { return Assault; }
+	bool IsCarrierCoreUnlocked(uint8 Team) const;
 	bool IsSelectedTargetMissileLockEligible() const;
 	void GatherAssaultMarkers(TArray<FDisplayedRemoteShip>& OutMarkers) const;
 	void GatherCarrierSubsystems(int32 Team, TArray<FDisplayedRemoteShip>& OutSubsystems) const;
@@ -177,6 +180,7 @@ public:
 	bool TryGetDisplayedRemoteShip(int64 EntityId, FDisplayedRemoteShip& OutShip) const;
 	float GetDisplayedPlayerShield() const;
 	float GetDisplayedPlayerHp() const;
+	bool GetOwnShieldQuads(float OutFrac[4]) const;
 	float GetEffectiveLaserSpeedCm() const;
 
 	bool TryGetRemoteShipVelocity(int64 EntityId, FVector& OutVelCm) const;
@@ -389,6 +393,15 @@ private:
 	TObjectPtr<UMaterialInstanceDynamic> EnemyBoltMat;
 
 	UPROPERTY(Transient)
+	TObjectPtr<UMaterialInstanceDynamic> PlayerBoltGlowMat;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UMaterialInstanceDynamic> OverdriveBoltGlowMat;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UMaterialInstanceDynamic> EnemyBoltGlowMat;
+
+	UPROPERTY(Transient)
 	TObjectPtr<UMaterialInstanceDynamic> MissileBodyMat;
 
 	UPROPERTY(Transient)
@@ -407,6 +420,24 @@ private:
 	TArray<FHomingMissileState> ActiveMissiles;
 	TArray<FSparkParticleState> ActiveSparks;
 	TArray<FShockwaveState> ActiveShockwaves;
+
+	struct FPlasmaBoltPoolSlot
+	{
+		TWeakObjectPtr<UStaticMeshComponent> Component;
+		TWeakObjectPtr<UMaterialInstanceDynamic> Material;
+		int64 EntityId = -1;
+		FVector SnapPosCm = FVector::ZeroVector;
+		FVector VelocityCm = FVector::ZeroVector;
+		uint32 LastSnapTick = 0;
+		float TimeSinceSnap = 0.0f;
+		int32 Team = 0;
+		bool bSeenThisFrame = false;
+	};
+	TWeakObjectPtr<AActor> PlasmaBoltPoolActor;
+	TArray<FPlasmaBoltPoolSlot> PlasmaBoltPool;
+	TMap<int64, int32> ActivePlasmaBoltSlots;
+	void UpdatePlasmaBoltVisual(UWorld* World, const FPopgunEntity& Entity, uint32 CurrentSnapTick, float SafeDt);
+	void FinalizePlasmaBoltPool();
 
 	static constexpr int32 PredictionHistoryCapacity = 64;
 	static constexpr int32 MaxActiveBolts = 64;
@@ -481,7 +512,7 @@ private:
 	bool bMissileQueuedThisTick = false;
 
 	// Homing missile rack & aspect lock
-	static constexpr int32 MaxMissiles = 4;
+	static constexpr int32 MaxMissiles = 8;
 	int32 MissileAmmo = MaxMissiles;
 	float MissileRegenTimer = 0.0f;
 	float MissileRegenProgress = 0.0f;

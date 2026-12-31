@@ -18,6 +18,8 @@ namespace SpaceArenaAssault
 		Turret = 3,
 		Core = 4,
 		Torpedo = 5,
+		Engine = 6,
+		Plasma = 7,
 	};
 
 	enum class EHitFeedback : uint8
@@ -31,8 +33,8 @@ namespace SpaceArenaAssault
 
 	constexpr int32 HullSurface = -1;
 	constexpr float MatchSecs = 540.0f;
-	constexpr int32 MaxTorpedoes = 2;
-	constexpr float TorpedoCooldownSec = 12.0f;
+	constexpr int32 MaxTorpedoes = 6;
+	constexpr float TorpedoCooldownSec = 4.0f;
 	constexpr float TorpedoLockRangeCm = 70000.0f;
 	constexpr float TorpedoLockCos = 0.80f;
 	constexpr float CarriersMissileLockRangeCm = 70000.0f;
@@ -86,9 +88,28 @@ namespace SpaceArenaAssault
 		SubsystemsOnly,
 	};
 
-	inline bool IsSubsystem(int32 Kind) { return Kind >= ShieldGen && Kind <= Core; }
+	inline bool IsOuterSubsystem(int32 Kind)
+	{
+		return Kind == ShieldGen || Kind == Turret || Kind == Engine;
+	}
+	inline bool IsSubsystem(int32 Kind)
+	{
+		return IsOuterSubsystem(Kind) || Kind == Core;
+	}
+	inline bool IsProjectile(EKind K)
+	{
+		return K == Plasma;
+	}
+	inline bool IsProjectile(int32 Kind)
+	{
+		return Kind == Plasma;
+	}
 	inline bool MatchesTargetFilter(int32 Kind, ETargetFilter Filter)
 	{
+		if (IsProjectile(Kind))
+		{
+			return false;
+		}
 		switch (Filter)
 		{
 		case ETargetFilter::ShipsOnly: return !IsSubsystem(Kind);
@@ -97,34 +118,23 @@ namespace SpaceArenaAssault
 		}
 	}
 
-	// Matches rules-space/src/assault.rs AA flak envelope (480 m range, dorsal hemisphere)
-	constexpr double FlakRangeCm = 48000.0;
-	constexpr float FlakDamagePerSalvo = 6.0f;
+	// Matches rules-space/src/assault.rs plasma flak engagement range (960 m).
+	constexpr double FlakRangeCm = 96000.0;
 
-	inline bool IsInFlakEnvelopeCm(const FVector& TurretPosCm, const FVector& TargetPosCm)
+	// Carrier origin Z in UE cm (Aurora team 1 = -91500 cm, Bastion team 2 = +94500 cm).
+	inline double CarrierOriginZCm(int32 Team)
 	{
-		const FVector Delta = TargetPosCm - TurretPosCm;
-		if (Delta.SizeSquared() > FlakRangeCm * FlakRangeCm)
-		{
-			return false;
-		}
-		return Delta.Z >= -12000.0;
+		return (Team == 1) ? -91500.0 : 94500.0;
 	}
 
-	inline bool IsLikelyFlakDamage(float UnexplainedDamage, int32 ThreateningTurretCount)
+	inline bool IsVentralTurret(int32 Kind, int32 Team, double PosZCm)
 	{
-		if (ThreateningTurretCount <= 0 || UnexplainedDamage <= 0.25f)
-		{
-			return false;
-		}
-		for (int32 N = 1; N <= ThreateningTurretCount; ++N)
-		{
-			if (FMath::Abs(UnexplainedDamage - FlakDamagePerSalvo * static_cast<float>(N)) <= 0.6f)
-			{
-				return true;
-			}
-		}
-		return false;
+		return Kind == Turret && PosZCm < CarrierOriginZCm(Team);
+	}
+
+	inline FVector TurretOutwardNormal(int32 Team, double PosZCm)
+	{
+		return (PosZCm < CarrierOriginZCm(Team)) ? -FVector::UpVector : FVector::UpVector;
 	}
 
 	// Mirrors rules_space::encode_aim_oct on the server-space direction; (0, 0) is never returned.

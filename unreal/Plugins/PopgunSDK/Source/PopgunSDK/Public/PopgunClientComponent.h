@@ -95,6 +95,12 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "PopGun")
 	void ClearFpsInput();
 
+	UFUNCTION(BlueprintCallable, Category = "PopGun|Space")
+	void SetSpaceShieldCommand(uint8 Cmd);
+
+	UFUNCTION(BlueprintCallable, Category = "PopGun|Space")
+	void SetSpaceRoll(float RollRad);
+
 	UFUNCTION(BlueprintCallable, Category = "Popgun|MOBA")
 	bool SendMobaMoveTo(FVector TargetWorldCm);
 

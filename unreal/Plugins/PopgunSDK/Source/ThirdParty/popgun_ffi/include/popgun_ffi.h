@@ -166,6 +166,8 @@ typedef void (*popgun_client_set_fire_input_fn)(PopgunClient *client, uint8_t pr
 typedef void (*popgun_client_set_boost_input_fn)(PopgunClient *client, uint8_t pressed);
 typedef void (*popgun_client_set_drift_input_fn)(PopgunClient *client, uint8_t pressed);
 typedef void (*popgun_client_set_missile_input_fn)(PopgunClient *client, uint8_t pressed);
+typedef void (*popgun_client_set_space_shield_cmd_fn)(PopgunClient *client, uint8_t cmd);
+typedef void (*popgun_client_set_space_roll_fn)(PopgunClient *client, float roll_rad);
 typedef void (*popgun_client_set_fps_input_fn)(
     PopgunClient *client,
     int8_t move_forward,
@@ -231,6 +233,8 @@ void popgun_client_set_fire_input(PopgunClient *client, uint8_t pressed);
 void popgun_client_set_boost_input(PopgunClient *client, uint8_t pressed);
 void popgun_client_set_drift_input(PopgunClient *client, uint8_t pressed);
 void popgun_client_set_missile_input(PopgunClient *client, uint8_t pressed);
+void popgun_client_set_space_shield_cmd(PopgunClient *client, uint8_t cmd);
+void popgun_client_set_space_roll(PopgunClient *client, float roll_rad);
 void popgun_client_set_fps_input(
     PopgunClient *client,
     int8_t move_forward,

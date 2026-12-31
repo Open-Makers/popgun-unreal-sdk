@@ -34,7 +34,9 @@ namespace
 	constexpr float MissileLockWindowSec = 3.0f;       // Fixed firing opportunity window once locked
 	constexpr float MissileLockMinRangeCm = 400.0f;    // > 4 m minimum lock distance
 	constexpr float MissileLockMaxRangeCm = 40000.0f;  // <= 400 m matching default rules-space guidance search
-	constexpr float MissileLockCos = 0.9510565f;       // cos(18 deg) ship-forward half-angle
+	constexpr float MissileLockCos = 0.9510565f;       // cos(18 deg) ship-forward / gimbal acquire half-angle
+	constexpr float CarriersFighterLockHoldCos = 0.9335804f; // cos(21 deg) +3 deg hold hysteresis on Carriers
+	constexpr float CarriersTorpedoLockHoldCos = 0.7660444f; // cos(40 deg) ~3.1 deg hold hysteresis on Carriers
 	constexpr float MissileCooldownSec = 0.90f;
 	constexpr float CarriersMissileCooldownSec = 1.50f;
 	constexpr float MissileRegenSec = 8.0f;
@@ -131,12 +133,212 @@ namespace
 		return FMath::IsFinite(Dot) && Dot >= MinCos;
 	}
 
+	float GetCarriersMissileLockMinCos(bool bSubsystem, bool bAlreadyLocked)
+	{
+		if (bSubsystem)
+		{
+			return bAlreadyLocked ? CarriersTorpedoLockHoldCos : SpaceArenaAssault::TorpedoLockCos;
+		}
+		return bAlreadyLocked ? CarriersFighterLockHoldCos : MissileLockCos;
+	}
+
+	bool ShouldReticleRayTestShipSphere(int32 EntityKind)
+	{
+		return EntityKind != SpaceArenaAssault::HullSurface
+			&& EntityKind != SpaceArenaAssault::Core
+			&& !SpaceArenaAssault::IsProjectile(EntityKind);
+	}
+
+	bool IsProtectedCarrierCoreTarget(int32 EntityKind, bool bCoreUnlocked)
+	{
+		return EntityKind == SpaceArenaAssault::Core && !bCoreUnlocked;
+	}
+
+	FVector ComputeOuterSubsystemLosEnd(
+		int32 EntityKind,
+		const FVector& TargetPosCm,
+		const FVector& ActorForwardDir,
+		double CarrierOriginZCm = 0.0
+	)
+	{
+		FVector OutwardDir = FVector::UpVector;
+		if (EntityKind == SpaceArenaAssault::Engine)
+		{
+			const FVector SafeFwd = IsFiniteVector(ActorForwardDir)
+				? ActorForwardDir.GetSafeNormal()
+				: FVector::ZeroVector;
+			OutwardDir = !SafeFwd.IsNearlyZero() ? SafeFwd : FVector::ForwardVector;
+		}
+		else if (EntityKind == SpaceArenaAssault::Turret && TargetPosCm.Z < CarrierOriginZCm)
+		{
+			OutwardDir = -FVector::UpVector;
+		}
+		return TargetPosCm + OutwardDir * (SpaceArenaAssault::HitRadiusCm(EntityKind) * 0.6f);
+	}
+
+	struct FCarrierCoreHullContact
+	{
+		bool bValid = false;
+		FVector AimPointCm = FVector::ZeroVector;
+		float DistanceCm = 0.0f;
+		float AimCos = -1.0f;
+	};
+
+	template <typename RaycastHullFn, typename IsClearFn, typename IsInViewportFn>
+	FCarrierCoreHullContact ResolveUnlockedCoreHullContact(
+		const FVector& LocalPosCm,
+		const FVector& AimDir,
+		const FVector& CorePosCm,
+		int32 TargetTeam,
+		float MaxRangeCm,
+		float MinCos,
+		RaycastHullFn&& RaycastHull,
+		IsClearFn&& IsClear,
+		IsInViewportFn&& IsInViewport
+	)
+	{
+		FCarrierCoreHullContact Result;
+		if (!IsFiniteVector(LocalPosCm) || !IsFiniteVector(AimDir) || !IsFiniteVector(CorePosCm))
+		{
+			return Result;
+		}
+		const FVector UnitAim = AimDir.GetSafeNormal();
+		if (UnitAim.IsNearlyZero() || !IsFiniteVector(UnitAim))
+		{
+			return Result;
+		}
+
+		// Candidate A: direct aim ray onto enemy hull (covers bow/stern even when carrier center is beyond MaxRangeCm).
+		{
+			const FVector RayEnd = LocalPosCm + UnitAim * MaxRangeCm;
+			FVector HitPos = FVector::ZeroVector;
+			int32 HullTeam = 0;
+			if (RaycastHull(LocalPosCm, RayEnd, HitPos, HullTeam)
+				&& HullTeam == TargetTeam
+				&& IsFiniteVector(HitPos))
+			{
+				const float DistCm = FVector::Dist(LocalPosCm, HitPos);
+				if (FMath::IsFinite(DistCm) && DistCm > MissileLockMinRangeCm && DistCm <= MaxRangeCm
+					&& IsInViewport(HitPos)
+					&& IsClear(LocalPosCm, HitPos))
+				{
+					Result.bValid = true;
+					Result.AimPointCm = HitPos;
+					Result.DistanceCm = DistCm;
+					Result.AimCos = 1.0f;
+					return Result;
+				}
+			}
+		}
+
+		// Candidate B: nearest hull surface along the line toward CorePos within the lock cone/hysteresis.
+		{
+			FVector HitPos = FVector::ZeroVector;
+			int32 HullTeam = 0;
+			if (RaycastHull(LocalPosCm, CorePosCm, HitPos, HullTeam)
+				&& HullTeam == TargetTeam
+				&& IsFiniteVector(HitPos)
+				&& EvaluateMissileLockGeometry(LocalPosCm, UnitAim, HitPos, MaxRangeCm, MinCos)
+				&& IsInViewport(HitPos)
+				&& IsClear(LocalPosCm, HitPos))
+			{
+				const FVector ToHit = HitPos - LocalPosCm;
+				const float DistCm = ToHit.Size();
+				Result.bValid = true;
+				Result.AimPointCm = HitPos;
+				Result.DistanceCm = DistCm;
+				Result.AimCos = FVector::DotProduct(UnitAim, ToHit / FMath::Max(DistCm, 1e-3f));
+				return Result;
+			}
+		}
+
+		return Result;
+	}
+
+	bool IsCarrierHullContactLosClear(
+		const ASpaceArenaGameMode* GameMode,
+		const FVector& FromCm,
+		const FVector& ContactCm
+	)
+	{
+		if (!GameMode)
+		{
+			return true;
+		}
+		const FVector Seg = ContactCm - FromCm;
+		const float DistCm = Seg.Size();
+		constexpr float HullSurfacePullbackCm = 50.0f;
+		if (!FMath::IsFinite(DistCm) || DistCm <= HullSurfacePullbackCm)
+		{
+			return true;
+		}
+		FVector ObstacleHit = FVector::ZeroVector;
+		const FVector SafeEnd = FromCm + (Seg / DistCm) * (DistCm - HullSurfacePullbackCm);
+		return !GameMode->RaycastObstacle(FromCm, SafeEnd, ObstacleHit);
+	}
+
+	template <typename IsInViewportFn>
+	FCarrierCoreHullContact ResolveUnlockedCoreHullContactInWorld(
+		const ASpaceArenaGameMode* GameMode,
+		const FVector& LocalPosCm,
+		const FVector& AimDir,
+		const FVector& CorePosCm,
+		int32 TargetTeam,
+		float MaxRangeCm,
+		float MinCos,
+		IsInViewportFn&& IsInViewport
+	)
+	{
+		return ResolveUnlockedCoreHullContact(
+			LocalPosCm,
+			AimDir,
+			CorePosCm,
+			TargetTeam,
+			MaxRangeCm,
+			MinCos,
+			[GameMode](const FVector& Start, const FVector& End, FVector& OutHit, int32& OutTeam) -> bool
+			{
+				FVector UnusedNormal = FVector::UpVector;
+				return GameMode && GameMode->RaycastCarrierHull(Start, End, OutHit, UnusedNormal, OutTeam);
+			},
+			[GameMode](const FVector& From, const FVector& ContactPos) -> bool
+			{
+				return IsCarrierHullContactLosClear(GameMode, From, ContactPos);
+			},
+			Forward<IsInViewportFn>(IsInViewport));
+	}
+
+	// Distance along the ray (Origin + Dir * T, T in [0, MaxDist]) where it first enters the sphere, or false on miss.
+	bool RaySphereEntryCm(const FVector& RayOrigin, const FVector& RayDir, float MaxDist, const FVector& Center, float Radius, float& OutT)
+	{
+		const FVector ToCenter = Center - RayOrigin;
+		const float Along = FVector::DotProduct(ToCenter, RayDir);
+		if (Along < -Radius)
+		{
+			return false;
+		}
+		const float PerpSq = ToCenter.SizeSquared() - Along * Along;
+		const float RadiusSq = Radius * Radius;
+		if (PerpSq > RadiusSq)
+		{
+			return false;
+		}
+		const float Entry = Along - FMath::Sqrt(FMath::Max(0.0f, RadiusSq - PerpSq));
+		if (Entry > MaxDist)
+		{
+			return false;
+		}
+		OutT = FMath::Max(Entry, 0.0f);
+		return true;
+	}
+
 	EMissileLockStepResult StepMissileLockState(
 		FMissileLockState& State,
 		bool bEligible,
 		float AcquireDeltaSeconds,
 		float WindowDeltaSeconds = -1.0f,
-		float LockTimeSec = MissileLockTimeSec
+		float LockTimeSec = MissileLockTimeSec,
+		bool bHoldLockWhileEligible = false
 	)
 	{
 		if (!bEligible)
@@ -153,6 +355,14 @@ namespace
 			: SafeAcquireDt;
 		if (State.bLockAcquired)
 		{
+			if (bHoldLockWhileEligible)
+			{
+				// Keep RemainingSec positive so IsMissileLocked() stays true indefinitely while eligible on Carriers.
+				State.Progress = 1.0f;
+				State.RemainingSec = MissileLockWindowSec;
+				return EMissileLockStepResult::Locked;
+			}
+
 			State.RemainingSec -= SafeWindowDt;
 			if (State.RemainingSec <= 0.0f)
 			{
@@ -289,7 +499,97 @@ FVector ASpaceArenaPawn::GetAimConvergenceWorld(float* OutAimRangeCm, bool* bOut
 	const float SnapExitCos = FMath::Cos(FMath::DegreesToRadians(7.8f));
 	const float BestCos = FMath::Cos(FMath::DegreesToRadians(18.0f));
 	const bool bCarriers = IsCarriersAssault();
-	const float MaxLaserRangeCm = bCarriers ? CarriersLaserRangeCm : 150000.0f;
+	if (bCarriers)
+	{
+		// Independent reticle ray on Carriers: never magnetically snap onto LockedTargetId (e.g., Core when aiming at a generator).
+		bAimMagnetLatched = false;
+		AimMagnetTargetId = 0;
+
+		const FVector RayStart = (!bCockpitView && Camera != nullptr) ? ViewOrigin : MuzzleOrigin;
+		const FVector RayDir = (!bCockpitView && Camera != nullptr) ? ViewDir : GimbalDir;
+		float BestHitDistCm = CarriersLaserRangeCm;
+		bool bHasRayHit = false;
+
+		for (const TPair<int64, FRemoteShipState>& Entry : RemoteShips)
+		{
+			const FRemoteShipState& Ship = Entry.Value;
+			if (Ship.bIsFriendly || !Ship.bClientAlive || !Ship.Actor.IsValid()
+				|| !ShouldReticleRayTestShipSphere(Ship.EntityKind))
+			{
+				continue;
+			}
+			const bool bSub = SpaceArenaAssault::IsSubsystem(Ship.EntityKind);
+			if (bSub && Ship.ClientHp <= 0.0f)
+			{
+				continue;
+			}
+			const FVector EnemyPos = Ship.Actor->GetActorLocation();
+			if (!IsFiniteVector(EnemyPos))
+			{
+				continue;
+			}
+			const float HitRadius = (bSub || Ship.EntityKind == SpaceArenaAssault::Torpedo)
+				? SpaceArenaAssault::HitRadiusCm(Ship.EntityKind)
+				: LaserHitRadiusCm;
+			float HitT = 0.0f;
+			if (RaySphereEntryCm(RayStart, RayDir, BestHitDistCm, EnemyPos, HitRadius, HitT) && HitT < BestHitDistCm)
+			{
+				BestHitDistCm = HitT;
+				bHasRayHit = true;
+			}
+		}
+
+		if (const UWorld* World = GetWorld())
+		{
+			if (const ASpaceArenaGameMode* GameMode = Cast<ASpaceArenaGameMode>(World->GetAuthGameMode()))
+			{
+				const FVector RayEnd = RayStart + RayDir * BestHitDistCm;
+				FVector HitPos = FVector::ZeroVector;
+				FVector HitNormal = FVector::UpVector;
+				int32 HullTeam = 0;
+				if (GameMode->RaycastCarrierHull(RayStart, RayEnd, HitPos, HitNormal, HullTeam))
+				{
+					const float HullDist = FVector::Dist(RayStart, HitPos);
+					if (HullDist < BestHitDistCm)
+					{
+						BestHitDistCm = HullDist;
+						bHasRayHit = true;
+					}
+				}
+				if (GameMode->RaycastObstacle(RayStart, RayStart + RayDir * BestHitDistCm, HitPos))
+				{
+					const float ObsDist = FVector::Dist(RayStart, HitPos);
+					if (ObsDist < BestHitDistCm)
+					{
+						BestHitDistCm = ObsDist;
+						bHasRayHit = true;
+					}
+				}
+			}
+		}
+
+		const float AimRangeCm = bHasRayHit
+			? FMath::Clamp(BestHitDistCm, 300.0f, CarriersLaserRangeCm)
+			: CarriersLaserRangeCm;
+		if (OutAimRangeCm)
+		{
+			*OutAimRangeCm = AimRangeCm;
+		}
+		if (bOutSnappedToLead)
+		{
+			*bOutSnappedToLead = false;
+		}
+		if (OutSnappedTargetId)
+		{
+			*OutSnappedTargetId = -1;
+		}
+		const FVector DesiredConv = RayStart + RayDir * AimRangeCm;
+		const FVector MuzzleToConv = DesiredConv - MuzzleOrigin;
+		const float ConvDist = FMath::Max(MuzzleToConv.Size(), 300.0f);
+		return MuzzleOrigin + ClampToGimbalCone(MuzzleToConv) * ConvDist;
+	}
+
+	const float MaxLaserRangeCm = 150000.0f;
 
 	auto ComputeValidHostileAimPoint = [&](const FRemoteShipState& Ship, float& OutDistCm, FVector& OutAimPos, FVector& OutToAimDir) -> bool
 	{
@@ -307,8 +607,7 @@ FVector ASpaceArenaPawn::GetAimConvergenceWorld(float* OutAimRangeCm, bool* bOut
 		{
 			return false;
 		}
-		// Carriers lasers are server hitscan with lag compensation: aim at current displayed position, never lead ahead.
-		OutAimPos = bCarriers ? EnemyPos : ComputeTargetLeadPosition(EnemyPos, Ship.SnapVelocityCm);
+		OutAimPos = ComputeTargetLeadPosition(EnemyPos, Ship.SnapVelocityCm);
 		OutToAimDir = SafeUnitDir(OutAimPos - MuzzleOrigin, GimbalDir);
 		return true;
 	};
@@ -324,7 +623,7 @@ FVector ASpaceArenaPawn::GetAimConvergenceWorld(float* OutAimRangeCm, bool* bOut
 	{
 		float DistCm = 0.0f;
 		FVector AimPos, ToAimDir;
-		const float MaxSnapDistCm = bCarriers ? CarriersLaserRangeCm : 145000.0f;
+		constexpr float MaxSnapDistCm = 145000.0f;
 		if (!ComputeValidHostileAimPoint(Ship, DistCm, AimPos, ToAimDir) || DistCm > MaxSnapDistCm)
 		{
 			return false;
@@ -392,11 +691,11 @@ FVector ASpaceArenaPawn::GetAimConvergenceWorld(float* OutAimRangeCm, bool* bOut
 		return MuzzleOrigin + ClampToGimbalCone(SnapToAimDir) * AimDistCm;
 	}
 
-	// 2. Non-snapped convergence range: closest-to-reticle hostile in 18 deg cone, else forward locked target, else default/raycast
+	// 2. Non-snapped convergence range: closest-to-reticle hostile in 18 deg cone, else forward locked target, else default
 	bAimMagnetLatched = false;
 	AimMagnetTargetId = 0;
 
-	float AimRangeCm = bCarriers ? CarriersLaserRangeCm : LaserDefaultConvCm;
+	float AimRangeCm = LaserDefaultConvCm;
 	float BestRangeDot = BestCos;
 	bool bFoundConeHostile = false;
 	for (const TPair<int64, FRemoteShipState>& Entry : RemoteShips)
@@ -432,30 +731,6 @@ FVector ASpaceArenaPawn::GetAimConvergenceWorld(float* OutAimRangeCm, bool* bOut
 			{
 				AimRangeCm = FMath::Clamp(FVector::Dist(MuzzleOrigin, AimPos), 3000.0f, MaxLaserRangeCm);
 				bFoundConeHostile = true;
-			}
-		}
-	}
-
-	if (bCarriers && !bFoundConeHostile)
-	{
-		if (const UWorld* World = GetWorld())
-		{
-			if (const ASpaceArenaGameMode* GameMode = Cast<ASpaceArenaGameMode>(World->GetAuthGameMode()))
-			{
-				const FVector RayStart = (!bCockpitView && Camera != nullptr) ? ViewOrigin : MuzzleOrigin;
-				const FVector RayDir = (!bCockpitView && Camera != nullptr) ? ViewDir : GimbalDir;
-				const FVector RayEnd = RayStart + RayDir * CarriersLaserRangeCm;
-				FVector HitPos = FVector::ZeroVector;
-				FVector HitNormal = FVector::UpVector;
-				int32 HullTeam = 0;
-				if (GameMode->RaycastCarrierHull(RayStart, RayEnd, HitPos, HitNormal, HullTeam))
-				{
-					AimRangeCm = FMath::Clamp(FVector::Dist(RayStart, HitPos), 3000.0f, CarriersLaserRangeCm);
-				}
-				if (GameMode->RaycastObstacle(RayStart, RayStart + RayDir * AimRangeCm, HitPos))
-				{
-					AimRangeCm = FMath::Clamp(FVector::Dist(RayStart, HitPos), 3000.0f, CarriersLaserRangeCm);
-				}
 			}
 		}
 	}
@@ -507,6 +782,24 @@ void ASpaceArenaPawn::EnsureCombatMaterials()
 	{
 		EnemyBoltMat = USpaceArenaVisualAssets::CreateUnlitEmissiveMaterial(
 			this, FLinearColor(1.0f, 0.22f, 0.36f), 3.4f
+		);
+	}
+	if (!PlayerBoltGlowMat)
+	{
+		PlayerBoltGlowMat = USpaceArenaVisualAssets::CreateAdditiveGlowMaterial(
+			this, FLinearColor(0.20f, 0.96f, 0.78f), 3.0f
+		);
+	}
+	if (!OverdriveBoltGlowMat)
+	{
+		OverdriveBoltGlowMat = USpaceArenaVisualAssets::CreateAdditiveGlowMaterial(
+			this, FLinearColor(1.0f, 0.80f, 0.22f), 3.2f
+		);
+	}
+	if (!EnemyBoltGlowMat)
+	{
+		EnemyBoltGlowMat = USpaceArenaVisualAssets::CreateAdditiveGlowMaterial(
+			this, FLinearColor(1.0f, 0.22f, 0.36f), 3.0f
 		);
 	}
 	if (!MissileBodyMat)
@@ -626,23 +919,42 @@ void ASpaceArenaPawn::SpawnLaserBolt(
 		return;
 	}
 
-	UStaticMeshComponent* Comp = NewObject<UStaticMeshComponent>(BoltActor);
-	Comp->SetMobility(EComponentMobility::Movable);
-	Comp->SetStaticMesh(Assets->CylinderMesh);
-	Comp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-	Comp->SetCastShadow(false);
-	const float RadiusScale = bFromPlayer ? 0.16f : 0.22f;
-	Comp->SetRelativeScale3D(FVector(RadiusScale, RadiusScale, 3.60f));
+	USceneComponent* BoltRoot = NewObject<USceneComponent>(BoltActor);
+	BoltRoot->SetMobility(EComponentMobility::Movable);
+	BoltActor->SetRootComponent(BoltRoot);
+	BoltRoot->RegisterComponent();
 
-	UMaterialInstanceDynamic* SharedMat = bFromPlayer
-		? ((OverdriveTimer > 0.0f) ? OverdriveBoltMat.Get() : PlayerBoltMat.Get())
+	const bool bOverdrive = bFromPlayer && OverdriveTimer > 0.0f;
+	UMaterialInstanceDynamic* CoreMat = bFromPlayer
+		? (bOverdrive ? OverdriveBoltMat.Get() : PlayerBoltMat.Get())
 		: EnemyBoltMat.Get();
-	if (SharedMat)
+	UMaterialInstanceDynamic* GlowMat = bFromPlayer
+		? (bOverdrive ? OverdriveBoltGlowMat.Get() : PlayerBoltGlowMat.Get())
+		: EnemyBoltGlowMat.Get();
+
+	// Stretched spheres along local +Z (flight direction): thin hot core inside a soft additive spindle.
+	// Both start at the muzzle so nothing trails behind the ship.
+	UStaticMesh* BoltMesh = Assets->SphereMesh ? Assets->SphereMesh.Get() : Assets->CylinderMesh.Get();
+	const float CoreRadius = bFromPlayer ? 0.07f : 0.09f;
+	const float CoreLength = bFromPlayer ? 2.2f : 2.6f;
+	auto AddBoltPart = [BoltActor, BoltRoot, BoltMesh](UMaterialInstanceDynamic* Mat, float Radius, float Length)
 	{
-		Comp->SetMaterial(0, SharedMat);
-	}
-	BoltActor->SetRootComponent(Comp);
-	Comp->RegisterComponent();
+		UStaticMeshComponent* Part = NewObject<UStaticMeshComponent>(BoltActor);
+		Part->SetMobility(EComponentMobility::Movable);
+		Part->SetStaticMesh(BoltMesh);
+		Part->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		Part->SetCastShadow(false);
+		Part->SetupAttachment(BoltRoot);
+		Part->SetRelativeLocation(FVector(0.0f, 0.0f, Length * 50.0f));
+		Part->SetRelativeScale3D(FVector(Radius, Radius, Length));
+		if (Mat)
+		{
+			Part->SetMaterial(0, Mat);
+		}
+		Part->RegisterComponent();
+	};
+	AddBoltPart(CoreMat, CoreRadius, CoreLength);
+	AddBoltPart(GlowMat, CoreRadius * 3.0f, CoreLength * 1.2f);
 	BoltActor->SetActorLocationAndRotation(OriginCm, MeshQuat);
 
 	FLaserBoltState Bolt;
@@ -1229,27 +1541,61 @@ bool ASpaceArenaPawn::IsSelectedTargetMissileLockEligible() const
 		return false;
 	}
 
-	const FVector LocalPos = GetActorLocation();
-	const FVector TargetPos = TargetState->Actor->GetActorLocation();
-	const bool bCarriers = IsCarriersAssault();
-	const bool bSubsystem = SpaceArenaAssault::IsSubsystem(TargetState->EntityKind);
-	if (bSubsystem && !bCarriers)
+	const AActor* TargetActor = TargetState->Actor.Get();
+	if (!TargetActor)
 	{
 		return false;
 	}
 
-	const bool bGeometryOk = bSubsystem
+	const FVector LocalPos = GetActorLocation();
+	const FVector TargetPos = TargetActor->GetActorLocation();
+	const bool bCarriers = IsCarriersAssault();
+	const bool bSubsystem = SpaceArenaAssault::IsSubsystem(TargetState->EntityKind);
+	if (bSubsystem && (!bCarriers || TargetState->ClientHp <= 0.0f))
+	{
+		return false;
+	}
+	if (IsProtectedCarrierCoreTarget(
+		TargetState->EntityKind,
+		IsCarrierCoreUnlocked(static_cast<uint8>(FMath::Clamp(TargetState->Team, 0, 255)))))
+	{
+		return false;
+	}
+
+	const bool bAlreadyLocked = (MissileLockProgress >= 1.0f && MissileLockRemainingSec > 0.0f);
+	const UWorld* World = GetWorld();
+	const ASpaceArenaGameMode* GameMode = World ? Cast<ASpaceArenaGameMode>(World->GetAuthGameMode()) : nullptr;
+
+	if (bCarriers && TargetState->EntityKind == SpaceArenaAssault::Core)
+	{
+		const FVector AimDir = SafeUnitDir(GetGimbalAimDirWorld(), ShipQuat.GetForwardVector());
+		const FCarrierCoreHullContact Contact = ResolveUnlockedCoreHullContactInWorld(
+			GameMode,
+			LocalPos,
+			AimDir,
+			TargetPos,
+			TargetState->Team,
+			SpaceArenaAssault::TorpedoLockRangeCm,
+			GetCarriersMissileLockMinCos(true, bAlreadyLocked),
+			[this](const FVector& Point) -> bool
+			{
+				return IsTargetInCameraViewport(Point);
+			});
+		return Contact.bValid;
+	}
+
+	const bool bGeometryOk = bCarriers
 		? EvaluateMissileLockGeometry(
 			LocalPos,
 			SafeUnitDir(GetGimbalAimDirWorld(), ShipQuat.GetForwardVector()),
 			TargetPos,
-			SpaceArenaAssault::TorpedoLockRangeCm,
-			SpaceArenaAssault::TorpedoLockCos)
+			bSubsystem ? SpaceArenaAssault::TorpedoLockRangeCm : SpaceArenaAssault::CarriersMissileLockRangeCm,
+			GetCarriersMissileLockMinCos(bSubsystem, bAlreadyLocked))
 		: EvaluateMissileLockGeometry(
 			LocalPos,
 			ShipQuat.GetForwardVector(),
 			TargetPos,
-			bCarriers ? SpaceArenaAssault::CarriersMissileLockRangeCm : MissileLockMaxRangeCm,
+			MissileLockMaxRangeCm,
 			MissileLockCos);
 	if (!bGeometryOk)
 	{
@@ -1261,20 +1607,22 @@ bool ASpaceArenaPawn::IsSelectedTargetMissileLockEligible() const
 		return false;
 	}
 
-	// Match server pick_torpedo_target: aim subsystem LOS at Pos + Up * Radius * 0.6 so shallow deck approaches succeed.
+	// Match server pick_torpedo_target: aim outer subsystem LOS along outward normal * Radius * 0.6
+	// (+Z deck normal for ShieldGen/Turret, aft actor local +X for Engine).
 	const FVector LosEnd = (bCarriers && bSubsystem)
-		? TargetPos + FVector::UpVector * (SpaceArenaAssault::HitRadiusCm(TargetState->EntityKind) * 0.6f)
+		? ComputeOuterSubsystemLosEnd(
+			TargetState->EntityKind,
+			TargetPos,
+			TargetActor->GetActorForwardVector(),
+			SpaceArenaAssault::CarrierOriginZCm(TargetState->Team))
 		: TargetPos;
 
-	if (const UWorld* World = GetWorld())
+	if (GameMode)
 	{
-		if (const ASpaceArenaGameMode* GameMode = Cast<ASpaceArenaGameMode>(World->GetAuthGameMode()))
+		FVector DummyHit = FVector::ZeroVector;
+		if (GameMode->RaycastObstacle(LocalPos, LosEnd, DummyHit))
 		{
-			FVector DummyHit = FVector::ZeroVector;
-			if (GameMode->RaycastObstacle(LocalPos, LosEnd, DummyHit))
-			{
-				return false;
-			}
+			return false;
 		}
 	}
 
@@ -1348,11 +1696,17 @@ void ASpaceArenaPawn::UpdateMissileLockAndRack(float DeltaSeconds)
 	const FRemoteShipState* TargetState = (LockedTargetId >= 0) ? RemoteShips.Find(LockedTargetId) : nullptr;
 	if (LockedTargetId >= 0)
 	{
+		const bool bProtectedCore = TargetState
+			&& IsProtectedCarrierCoreTarget(
+				TargetState->EntityKind,
+				IsCarrierCoreUnlocked(static_cast<uint8>(FMath::Clamp(TargetState->Team, 0, 255))));
 		bool bShouldClear = bLocalDead
 			|| !TargetState
 			|| !TargetState->bClientAlive
 			|| TargetState->bIsFriendly
-			|| !TargetState->Actor.IsValid();
+			|| !TargetState->Actor.IsValid()
+			|| (SpaceArenaAssault::IsSubsystem(TargetState->EntityKind) && TargetState->ClientHp <= 0.0f)
+			|| bProtectedCore;
 		if (!bShouldClear && bHasLocalPosition && IsFiniteVector(LocalPos))
 		{
 			const FVector TargetPos = TargetState->Actor->GetActorLocation();
@@ -1377,7 +1731,11 @@ void ASpaceArenaPawn::UpdateMissileLockAndRack(float DeltaSeconds)
 		float BestFallbackDist = FLT_MAX;
 		for (const TPair<int64, FRemoteShipState>& Entry : RemoteShips)
 		{
-			if (!IsHostileTargetSelectable(Entry.Value))
+			if (!IsHostileTargetSelectable(Entry.Value)
+				|| (SpaceArenaAssault::IsSubsystem(Entry.Value.EntityKind) && Entry.Value.ClientHp <= 0.0f)
+				|| IsProtectedCarrierCoreTarget(
+					Entry.Value.EntityKind,
+					IsCarrierCoreUnlocked(static_cast<uint8>(FMath::Clamp(Entry.Value.Team, 0, 255)))))
 			{
 				continue;
 			}
@@ -1422,17 +1780,48 @@ void ASpaceArenaPawn::UpdateMissileLockAndRack(float DeltaSeconds)
 	if (!bEligible && !bManualTargetPinned && !bLocalDead && bHasLocalPosition && IsFiniteVector(LocalPos))
 	{
 		const bool bCarriers = IsCarriersAssault();
+		const ASpaceArenaGameMode* GameMode = World ? Cast<ASpaceArenaGameMode>(World->GetAuthGameMode()) : nullptr;
 		int64 BestReticleId = -1;
 		float BestReticleDot = 0.975f; // ~12.8 deg cone around reticle
 		for (const TPair<int64, FRemoteShipState>& Entry : RemoteShips)
 		{
-			if (Entry.Key == LockedTargetId || !IsHostileTargetSelectable(Entry.Value))
+			if (Entry.Key == LockedTargetId || !IsHostileTargetSelectable(Entry.Value)
+				|| (SpaceArenaAssault::IsSubsystem(Entry.Value.EntityKind) && Entry.Value.ClientHp <= 0.0f)
+				|| IsProtectedCarrierCoreTarget(
+					Entry.Value.EntityKind,
+					IsCarrierCoreUnlocked(static_cast<uint8>(FMath::Clamp(Entry.Value.Team, 0, 255)))))
 			{
 				continue;
 			}
 			const FVector EnemyPos = Entry.Value.Actor->GetActorLocation();
 			if (!IsFiniteVector(EnemyPos))
 			{
+				continue;
+			}
+			if (bCarriers && Entry.Value.EntityKind == SpaceArenaAssault::Core)
+			{
+				const FCarrierCoreHullContact Contact = ResolveUnlockedCoreHullContactInWorld(
+					GameMode,
+					LocalPos,
+					GimbalDir,
+					EnemyPos,
+					Entry.Value.Team,
+					SpaceArenaAssault::TorpedoLockRangeCm,
+					BestReticleDot,
+					[this](const FVector& Point) -> bool
+					{
+						return IsTargetInCameraViewport(Point);
+					});
+				if (Contact.bValid && Contact.DistanceCm >= 10.0f)
+				{
+					const FVector DirToContact = (Contact.AimPointCm - LocalPos) / Contact.DistanceCm;
+					const float Dot = FMath::Max(FVector::DotProduct(GimbalDir, DirToContact), FVector::DotProduct(ShipFwd, DirToContact));
+					if (Dot > BestReticleDot)
+					{
+						BestReticleDot = Dot;
+						BestReticleId = Entry.Key;
+					}
+				}
 				continue;
 			}
 			const FVector ToEnemy = EnemyPos - LocalPos;
@@ -1468,9 +1857,10 @@ void ASpaceArenaPawn::UpdateMissileLockAndRack(float DeltaSeconds)
 	LockState.RemainingSec = MissileLockRemainingSec;
 	LockState.bLockAcquired = (MissileLockProgress >= 1.0f && MissileLockRemainingSec > 0.0f);
 
-	const bool bSubsystemTarget = IsCarriersAssault() && TargetState && SpaceArenaAssault::IsSubsystem(TargetState->EntityKind);
+	const bool bCarriers = IsCarriersAssault();
+	const bool bSubsystemTarget = bCarriers && TargetState && SpaceArenaAssault::IsSubsystem(TargetState->EntityKind);
 	const float LockTimeSec = bSubsystemTarget ? 1.10f : MissileLockTimeSec;
-	const EMissileLockStepResult StepResult = StepMissileLockState(LockState, bEligible, SafeDt, WindowDt, LockTimeSec);
+	const EMissileLockStepResult StepResult = StepMissileLockState(LockState, bEligible, SafeDt, WindowDt, LockTimeSec, bCarriers);
 	MissileLockProgress = LockState.Progress;
 	MissileLockRemainingSec = LockState.RemainingSec;
 
@@ -1537,9 +1927,10 @@ void ASpaceArenaPawn::TryFireHomingMissile()
 		}
 		PendingDt = FMath::Max(RawWorldDt, static_cast<float>(WorldTimeDelta));
 	}
-	const float EffectiveRemainingSec = MissileLockRemainingSec - PendingDt;
+	const bool bCarriers = IsCarriersAssault();
+	const float EffectiveRemainingSec = bCarriers ? MissileLockRemainingSec : (MissileLockRemainingSec - PendingDt);
 	const bool bHasValidLock = bEligible && (MissileLockProgress >= 1.0f) && (EffectiveRemainingSec > 0.0f);
-	if (!bEligible || (MissileLockProgress >= 1.0f && EffectiveRemainingSec <= 0.0f))
+	if (!bEligible || (!bCarriers && MissileLockProgress >= 1.0f && EffectiveRemainingSec <= 0.0f))
 	{
 		ClearMissileLockProgress();
 		if (!bContinuous)
@@ -1549,154 +1940,66 @@ void ASpaceArenaPawn::TryFireHomingMissile()
 		}
 	}
 
-	const bool bCarriers = IsCarriersAssault();
 	if (bCarriers)
 	{
-		const ASpaceArenaGameMode* GameMode = World ? Cast<ASpaceArenaGameMode>(World->GetAuthGameMode()) : nullptr;
-		const FVector LocalPos = GetActorLocation();
-		const FVector GimbalDir = SafeUnitDir(GetGimbalAimDirWorld(), ShipQuat.GetForwardVector());
-
-		auto CheckSubsystemCandidate = [&](const FRemoteShipState& State, FVector& OutAimPoint, float& OutCos) -> bool
+		// Require a live, valid lock on LockedTargetId; never silently retarget or dumbfire on Carriers.
+		if (!bHasValidLock)
 		{
-			if (!State.bClientAlive || State.bIsFriendly || !State.Actor.IsValid()
-				|| !SpaceArenaAssault::IsSubsystem(State.EntityKind))
-			{
-				return false;
-			}
-			const FVector Pos = State.Actor->GetActorLocation();
-			if (!IsFiniteVector(Pos))
-			{
-				return false;
-			}
-			const FVector ToTarget = Pos - LocalPos;
-			const float DistCm = ToTarget.Size();
-			if (DistCm <= MissileLockMinRangeCm || DistCm > SpaceArenaAssault::TorpedoLockRangeCm)
-			{
-				return false;
-			}
-			OutCos = FVector::DotProduct(GimbalDir, ToTarget / DistCm);
-			if (OutCos < SpaceArenaAssault::TorpedoLockCos)
-			{
-				return false;
-			}
-			OutAimPoint = Pos + FVector::UpVector * (SpaceArenaAssault::HitRadiusCm(State.EntityKind) * 0.6f);
-			if (GameMode)
-			{
-				FVector DummyHit = FVector::ZeroVector;
-				if (GameMode->RaycastObstacle(LocalPos, OutAimPoint, DummyHit))
-				{
-					return false;
-				}
-			}
-			return true;
-		};
-
-		auto CheckFighterCandidate = [&](const FRemoteShipState& State, FVector& OutAimPoint, float& OutCos) -> bool
-		{
-			if (!State.bClientAlive || State.bIsFriendly || !State.Actor.IsValid()
-				|| SpaceArenaAssault::IsSubsystem(State.EntityKind)
-				|| State.EntityKind == SpaceArenaAssault::HullSurface)
-			{
-				return false;
-			}
-			const FVector Pos = State.Actor->GetActorLocation();
-			if (!IsFiniteVector(Pos))
-			{
-				return false;
-			}
-			const FVector ToTarget = Pos - LocalPos;
-			const float DistCm = ToTarget.Size();
-			if (DistCm <= MissileLockMinRangeCm || DistCm > SpaceArenaAssault::CarriersMissileLockRangeCm)
-			{
-				return false;
-			}
-			OutCos = FVector::DotProduct(GimbalDir, ToTarget / DistCm);
-			if (OutCos < 0.85f)
-			{
-				return false;
-			}
-			OutAimPoint = Pos;
-			if (GameMode)
-			{
-				FVector DummyHit = FVector::ZeroVector;
-				if (GameMode->RaycastObstacle(LocalPos, OutAimPoint, DummyHit))
-				{
-					return false;
-				}
-			}
-			return true;
-		};
-
-		int64 ChosenTargetId = -1;
-		bool bChosenSubsystem = false;
-		FVector ChosenAimPoint = FVector::ZeroVector;
-
-		if (const FRemoteShipState* Locked = RemoteShips.Find(LockedTargetId))
-		{
-			float DummyCos = -1.0f;
-			if (CheckSubsystemCandidate(*Locked, ChosenAimPoint, DummyCos))
-			{
-				ChosenTargetId = LockedTargetId;
-				bChosenSubsystem = true;
-			}
-			else if (bHasValidLock && !SpaceArenaAssault::IsSubsystem(Locked->EntityKind) && Locked->Actor.IsValid())
-			{
-				ChosenTargetId = LockedTargetId;
-				bChosenSubsystem = false;
-				ChosenAimPoint = Locked->Actor->GetActorLocation();
-			}
-			else if (CheckFighterCandidate(*Locked, ChosenAimPoint, DummyCos))
-			{
-				ChosenTargetId = LockedTargetId;
-				bChosenSubsystem = false;
-			}
+			ShowMissileDenied(TEXT("NO MISSILE LOCK"));
+			return;
 		}
 
-		if (ChosenTargetId < 0)
+		const FRemoteShipState* Locked = RemoteShips.Find(LockedTargetId);
+		if (!Locked || !Locked->bClientAlive || Locked->bIsFriendly || !Locked->Actor.IsValid()
+			|| Locked->EntityKind == SpaceArenaAssault::HullSurface)
 		{
-			int64 BestSubId = -1;
-			float BestSubCos = -1.0f;
-			FVector BestSubAim = FVector::ZeroVector;
-			int64 BestFighterId = -1;
-			float BestFighterCos = -1.0f;
-			FVector BestFighterAim = FVector::ZeroVector;
+			ClearMissileLockProgress();
+			ShowMissileDenied(TEXT("NO MISSILE LOCK"));
+			return;
+		}
 
-			for (const TPair<int64, FRemoteShipState>& Entry : RemoteShips)
-			{
-				FVector CandidateAim = FVector::ZeroVector;
-				float CandidateCos = -1.0f;
-				if (CheckSubsystemCandidate(Entry.Value, CandidateAim, CandidateCos))
-				{
-					if (CandidateCos > BestSubCos)
-					{
-						BestSubCos = CandidateCos;
-						BestSubId = Entry.Key;
-						BestSubAim = CandidateAim;
-					}
-				}
-				else if (CheckFighterCandidate(Entry.Value, CandidateAim, CandidateCos))
-				{
-					if (CandidateCos > BestFighterCos)
-					{
-						BestFighterCos = CandidateCos;
-						BestFighterId = Entry.Key;
-						BestFighterAim = CandidateAim;
-					}
-				}
-			}
+		const bool bChosenSubsystem = SpaceArenaAssault::IsSubsystem(Locked->EntityKind);
+		if ((bChosenSubsystem && Locked->ClientHp <= 0.0f)
+			|| IsProtectedCarrierCoreTarget(
+				Locked->EntityKind,
+				IsCarrierCoreUnlocked(static_cast<uint8>(FMath::Clamp(Locked->Team, 0, 255)))))
+		{
+			ClearMissileLockProgress();
+			ShowMissileDenied(TEXT("NO MISSILE LOCK"));
+			return;
+		}
 
-			if (BestSubId >= 0)
+		FVector ChosenAimPoint = Locked->Actor->GetActorLocation();
+		if (Locked->EntityKind == SpaceArenaAssault::Core)
+		{
+			const ASpaceArenaGameMode* GameMode = World ? Cast<ASpaceArenaGameMode>(World->GetAuthGameMode()) : nullptr;
+			const FVector LocalPos = GetActorLocation();
+			const FVector AimDir = SafeUnitDir(GetGimbalAimDirWorld(), ShipQuat.GetForwardVector());
+			const FCarrierCoreHullContact Contact = ResolveUnlockedCoreHullContactInWorld(
+				GameMode,
+				LocalPos,
+				AimDir,
+				ChosenAimPoint,
+				Locked->Team,
+				SpaceArenaAssault::TorpedoLockRangeCm,
+				GetCarriersMissileLockMinCos(true, true),
+				[this](const FVector& Point) -> bool
+				{
+					return IsTargetInCameraViewport(Point);
+				});
+			if (!Contact.bValid)
 			{
-				ChosenTargetId = BestSubId;
-				bChosenSubsystem = true;
-				ChosenAimPoint = BestSubAim;
+				ClearMissileLockProgress();
+				ShowMissileDenied(TEXT("NO MISSILE LOCK"));
+				return;
 			}
-			else if (BestFighterId >= 0)
-			{
-				ChosenTargetId = BestFighterId;
-				bChosenSubsystem = false;
-				ChosenAimPoint = BestFighterAim;
-			}
+			ChosenAimPoint = Contact.AimPointCm;
+		}
+		if (!IsFiniteVector(ChosenAimPoint))
+		{
+			ClearMissileLockProgress();
+			ShowMissileDenied(TEXT("NO MISSILE LOCK"));
+			return;
 		}
 
 		if (bChosenSubsystem)
@@ -1712,12 +2015,12 @@ void ASpaceArenaPawn::TryFireHomingMissile()
 				return;
 			}
 
-			// Fire Torpedo immediately without warmup lock delay; server replicates the real 85 m/s torpedo (no local phantom actor).
+			// Server replicates the real 85 m/s torpedo (no local phantom actor); keep lock steady after firing.
 			TorpedoAmmo = FMath::Max(0, TorpedoAmmo - 1);
 			TorpedoCooldown = SpaceArenaAssault::TorpedoCooldownSec;
 			LatchedTorpedoAimWorld = ChosenAimPoint;
 			LatchedTorpedoAimTimerSec = SpaceArenaAssault::TorpedoAimLatchSec;
-			LastPlayerOrdnanceTargetId = ChosenTargetId;
+			LastPlayerOrdnanceTargetId = LockedTargetId;
 			LastPlayerOrdnanceFireWorldTimeSec = World ? World->GetTimeSeconds() : -10.0;
 			bMissileQueuedThisTick = true;
 
@@ -1729,7 +2032,6 @@ void ASpaceArenaPawn::TryFireHomingMissile()
 			return;
 		}
 
-		// Fighter missile or unlocked dumbfire on Carriers
 		if (MissileCooldown > 0.0f)
 		{
 			ShowMissileDenied(TEXT("CYCLING TUBE"));
@@ -1749,8 +2051,9 @@ void ASpaceArenaPawn::TryFireHomingMissile()
 
 		const FVector Fwd = SafeUnitDir(ShipQuat.GetForwardVector());
 		const FVector Up = SafeUnitDir(ShipQuat.GetUpVector(), FVector::UpVector);
+		const FVector GimbalDir = SafeUnitDir(GetGimbalAimDirWorld(), Fwd);
 		const FVector SpawnPos = GetActorLocation() + Fwd * 160.0f - Up * 35.0f;
-		const FVector LaunchDir = (ChosenTargetId >= 0) ? SafeUnitDir(ChosenAimPoint - SpawnPos, GimbalDir) : GimbalDir;
+		const FVector LaunchDir = SafeUnitDir(ChosenAimPoint - SpawnPos, GimbalDir);
 		const FQuat DirQuat = (FRotationMatrix::MakeFromX(LaunchDir).ToQuat() * FQuat(FRotator(-90.0f, 0.0f, 0.0f))).GetNormalized();
 		if (!IsFiniteVector(SpawnPos) || DirQuat.ContainsNaN())
 		{
@@ -1759,14 +2062,12 @@ void ASpaceArenaPawn::TryFireHomingMissile()
 
 		EnsureCombatMaterials();
 
+		// Latch aim toward locked fighter across the 20 Hz send window; keep lock steady after firing.
 		MissileAmmo = FMath::Max(0, MissileAmmo - 1);
 		MissileCooldown = CarriersMissileCooldownSec;
-		if (ChosenTargetId >= 0)
-		{
-			LatchedTorpedoAimWorld = ChosenAimPoint;
-			LatchedTorpedoAimTimerSec = SpaceArenaAssault::TorpedoAimLatchSec;
-		}
-		LastPlayerOrdnanceTargetId = ChosenTargetId;
+		LatchedTorpedoAimWorld = ChosenAimPoint;
+		LatchedTorpedoAimTimerSec = SpaceArenaAssault::TorpedoAimLatchSec;
+		LastPlayerOrdnanceTargetId = LockedTargetId;
 		LastPlayerOrdnanceFireWorldTimeSec = World->GetTimeSeconds();
 		bMissileQueuedThisTick = true;
 
@@ -1795,7 +2096,7 @@ void ASpaceArenaPawn::TryFireHomingMissile()
 			State.Actor = MissileActor;
 			State.PositionCm = SpawnPos;
 			State.VelocityCm = InitVel;
-			State.TargetEntityId = ChosenTargetId;
+			State.TargetEntityId = LockedTargetId;
 			State.RemainingTime = MissileLifetimeSec;
 			ActiveMissiles.Add(State);
 		}
@@ -2383,7 +2684,7 @@ bool FSpaceArenaMissileLockRulesTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Needs full 1.15s again (1.0s insufficient)"), StepMissileLockState(State, true, 1.00f), EMissileLockStepResult::Acquiring);
 	TestEqual(TEXT("Locks on completing fresh 1.15s"), StepMissileLockState(State, true, 0.16f), EMissileLockStepResult::JustLocked);
 
-	// Expiry edge: staying on target does not refresh the 3.0s window
+	// Expiry edge (non-Carriers): staying on target does not refresh the 3.0s window
 	TestEqual(TEXT("Still locked after 2.95s"), StepMissileLockState(State, true, 2.95f), EMissileLockStepResult::Locked);
 	TestTrue(TEXT("Remaining time decremented to 0.05s"), FMath::IsNearlyEqual(State.RemainingSec, 0.05f, 1e-3f));
 	TestEqual(TEXT("Expires at 3.00s boundary"), StepMissileLockState(State, true, 0.05f), EMissileLockStepResult::Expired);
@@ -2392,6 +2693,167 @@ bool FSpaceArenaMissileLockRulesTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Remaining zeroed on expiry"), FMath::IsNearlyZero(State.RemainingSec));
 	TestEqual(TEXT("Fresh acquisition starts from 0 after expiry"), StepMissileLockState(State, true, 0.50f), EMissileLockStepResult::Acquiring);
 	TestFalse(TEXT("Not locked at 0.50s after expiry"), State.bLockAcquired);
+
+	// Carriers held lock: never expires after 3s while eligible, breaks immediately on loss, requires fresh acquisition
+	FMissileLockState CarriersState;
+	TestEqual(TEXT("Carriers acquires after 1.15s"), StepMissileLockState(CarriersState, true, 1.16f, -1.0f, MissileLockTimeSec, true), EMissileLockStepResult::JustLocked);
+	TestTrue(TEXT("Carriers lock acquired"), CarriersState.bLockAcquired);
+	TestEqual(TEXT("Carriers holds lock past 3s (5s step)"), StepMissileLockState(CarriersState, true, 5.0f, 5.0f, MissileLockTimeSec, true), EMissileLockStepResult::Locked);
+	TestEqual(TEXT("Carriers holds lock past 10s"), StepMissileLockState(CarriersState, true, 5.0f, 5.0f, MissileLockTimeSec, true), EMissileLockStepResult::Locked);
+	TestTrue(TEXT("Carriers held lock keeps positive RemainingSec for IsMissileLocked()"), CarriersState.RemainingSec > 0.0f);
+	TestEqual(TEXT("Carriers lock breaks immediately when ineligible"), StepMissileLockState(CarriersState, false, 0.016f, 0.016f, MissileLockTimeSec, true), EMissileLockStepResult::Cleared);
+	TestFalse(TEXT("Carriers lock cleared on loss"), CarriersState.bLockAcquired);
+	TestTrue(TEXT("Carriers lock progress reset on loss"), FMath::IsNearlyZero(CarriersState.Progress));
+	TestEqual(TEXT("Carriers requires fresh acquisition after loss"), StepMissileLockState(CarriersState, true, 0.50f, 0.50f, MissileLockTimeSec, true), EMissileLockStepResult::Acquiring);
+	TestFalse(TEXT("Carriers not locked mid-reacquisition"), CarriersState.bLockAcquired);
+
+	// Carriers gimbal-aligned angle hysteresis (fighter: 18 deg acquire / 21 deg hold; subsystem: ~36.9 deg acquire / 40 deg hold)
+	const FVector FighterAt19Deg = FRotator(0.0, 19.5, 0.0).RotateVector(Fwd) * 20000.0;
+	const FVector FighterAt23Deg = FRotator(0.0, 23.0, 0.0).RotateVector(Fwd) * 20000.0;
+	TestFalse(TEXT("Carriers fighter cannot acquire at 19.5 deg"), EvaluateMissileLockGeometry(Origin, Fwd, FighterAt19Deg, SpaceArenaAssault::CarriersMissileLockRangeCm, GetCarriersMissileLockMinCos(false, false)));
+	TestTrue(TEXT("Carriers fighter holds lock at 19.5 deg via hysteresis"), EvaluateMissileLockGeometry(Origin, Fwd, FighterAt19Deg, SpaceArenaAssault::CarriersMissileLockRangeCm, GetCarriersMissileLockMinCos(false, true)));
+	TestFalse(TEXT("Carriers fighter breaks lock at 23 deg past hysteresis"), EvaluateMissileLockGeometry(Origin, Fwd, FighterAt23Deg, SpaceArenaAssault::CarriersMissileLockRangeCm, GetCarriersMissileLockMinCos(false, true)));
+
+	const FVector SubAt38Deg = FRotator(0.0, 38.5, 0.0).RotateVector(Fwd) * 30000.0;
+	const FVector SubAt42Deg = FRotator(0.0, 42.0, 0.0).RotateVector(Fwd) * 30000.0;
+	TestFalse(TEXT("Carriers subsystem cannot acquire at 38.5 deg"), EvaluateMissileLockGeometry(Origin, Fwd, SubAt38Deg, SpaceArenaAssault::TorpedoLockRangeCm, GetCarriersMissileLockMinCos(true, false)));
+	TestTrue(TEXT("Carriers subsystem holds lock at 38.5 deg via hysteresis"), EvaluateMissileLockGeometry(Origin, Fwd, SubAt38Deg, SpaceArenaAssault::TorpedoLockRangeCm, GetCarriersMissileLockMinCos(true, true)));
+	TestFalse(TEXT("Carriers subsystem breaks lock at 42 deg past hysteresis"), EvaluateMissileLockGeometry(Origin, Fwd, SubAt42Deg, SpaceArenaAssault::TorpedoLockRangeCm, GetCarriersMissileLockMinCos(true, true)));
+
+	// Independent reticle raycast: aiming at ShieldGen intersects ShieldGen and misses adjacent Core
+	const FVector GenPos(20000.0, 6000.0, 0.0);
+	const FVector CorePos(24000.0, 0.0, 0.0);
+	const FVector ReticleDir = (GenPos - Origin).GetSafeNormal();
+	float GenHitT = 0.0f;
+	float CoreHitT = 0.0f;
+	TestTrue(TEXT("Independent reticle ray hits aimed ShieldGen"), RaySphereEntryCm(Origin, ReticleDir, CarriersLaserRangeCm, GenPos, SpaceArenaAssault::HitRadiusCm(SpaceArenaAssault::ShieldGen), GenHitT));
+	TestFalse(TEXT("Independent reticle ray does not snap onto adjacent Core"), RaySphereEntryCm(Origin, ReticleDir, CarriersLaserRangeCm, CorePos, SpaceArenaAssault::HitRadiusCm(SpaceArenaAssault::Core), CoreHitT));
+
+	// Laser reticle excludes internal Core and HullSurface spheres, includes outer Engine subsystem
+	TestFalse(TEXT("Laser reticle skips internal Core sphere"), ShouldReticleRayTestShipSphere(SpaceArenaAssault::Core));
+	TestFalse(TEXT("Laser reticle skips HullSurface sentinel"), ShouldReticleRayTestShipSphere(SpaceArenaAssault::HullSurface));
+	TestTrue(TEXT("Laser reticle tests outer Engine sphere"), ShouldReticleRayTestShipSphere(SpaceArenaAssault::Engine));
+	TestTrue(TEXT("Laser reticle tests ShieldGen sphere"), ShouldReticleRayTestShipSphere(SpaceArenaAssault::ShieldGen));
+
+	// Protected internal Core gating vs outer Engine subsystem
+	TestTrue(TEXT("Core is protected before unlock"), IsProtectedCarrierCoreTarget(SpaceArenaAssault::Core, false));
+	TestFalse(TEXT("Core is targetable once unlocked"), IsProtectedCarrierCoreTarget(SpaceArenaAssault::Core, true));
+	TestFalse(TEXT("Outer Engine is never gated by Core lock"), IsProtectedCarrierCoreTarget(SpaceArenaAssault::Engine, false));
+
+	// Engine=6 outer subsystem LOS aims aft along actor local +X, while deck subsystems aim +Z
+	const FVector EnginePos(40000.0, 5000.0, 0.0);
+	const FVector EngineAftFwd = FRotator(0.0, 108.0, 0.0).Vector().GetSafeNormal();
+	const FVector EngineLos = ComputeOuterSubsystemLosEnd(SpaceArenaAssault::Engine, EnginePos, EngineAftFwd);
+	const FVector ExpectedEngineLos = EnginePos + EngineAftFwd * (SpaceArenaAssault::HitRadiusCm(SpaceArenaAssault::Engine) * 0.6f);
+	TestTrue(TEXT("Engine LOS offsets aft along actor local +X"), EngineLos.Equals(ExpectedEngineLos, 1e-2));
+	const FVector GenLos = ComputeOuterSubsystemLosEnd(SpaceArenaAssault::ShieldGen, GenPos, EngineAftFwd);
+	const FVector ExpectedGenLos = GenPos + FVector::UpVector * (SpaceArenaAssault::HitRadiusCm(SpaceArenaAssault::ShieldGen) * 0.6f);
+	TestTrue(TEXT("ShieldGen LOS offsets along +Z deck normal"), GenLos.Equals(ExpectedGenLos, 1e-2));
+
+	// Unlocked Core hull contact: bow/stern beyond center range, hull aim point, LOS and hysteresis
+	const FVector DistantCorePos(90000.0, 0.0, 0.0); // 900 m > 700 m TorpedoLockRangeCm
+	const FVector EnemyBowHit(55000.0, 0.0, 0.0);    // 550 m <= 700 m
+	const auto AlwaysClear = [](const FVector&, const FVector&) { return true; };
+	const auto AlwaysBlocked = [](const FVector&, const FVector&) { return false; };
+	const auto AlwaysInView = [](const FVector&) { return true; };
+	const auto OutOfView = [](const FVector&) { return false; };
+
+	const FCarrierCoreHullContact BowContact = ResolveUnlockedCoreHullContact(
+		Origin,
+		Fwd,
+		DistantCorePos,
+		2,
+		SpaceArenaAssault::TorpedoLockRangeCm,
+		GetCarriersMissileLockMinCos(true, false),
+		[&](const FVector&, const FVector& End, FVector& OutHit, int32& OutTeam)
+		{
+			if (End.X <= SpaceArenaAssault::TorpedoLockRangeCm + 1.0)
+			{
+				OutHit = EnemyBowHit;
+				OutTeam = 2;
+				return true;
+			}
+			return false;
+		},
+		AlwaysClear,
+		AlwaysInView);
+	TestTrue(TEXT("Unlocked Core locks bow hull beyond center range"), BowContact.bValid);
+	TestTrue(TEXT("Unlocked Core aims at hull surface contact"), BowContact.AimPointCm.Equals(EnemyBowHit, 1e-2));
+
+	const FCarrierCoreHullContact FriendlyHullBlocked = ResolveUnlockedCoreHullContact(
+		Origin,
+		Fwd,
+		DistantCorePos,
+		2,
+		SpaceArenaAssault::TorpedoLockRangeCm,
+		GetCarriersMissileLockMinCos(true, false),
+		[&](const FVector&, const FVector&, FVector& OutHit, int32& OutTeam)
+		{
+			OutHit = EnemyBowHit;
+			OutTeam = 1; // Friendly hull in the way
+			return true;
+		},
+		AlwaysClear,
+		AlwaysInView);
+	TestFalse(TEXT("Unlocked Core rejects friendly hull hit"), FriendlyHullBlocked.bValid);
+
+	const FCarrierCoreHullContact AsteroidBlocked = ResolveUnlockedCoreHullContact(
+		Origin,
+		Fwd,
+		DistantCorePos,
+		2,
+		SpaceArenaAssault::TorpedoLockRangeCm,
+		GetCarriersMissileLockMinCos(true, false),
+		[&](const FVector&, const FVector&, FVector& OutHit, int32& OutTeam)
+		{
+			OutHit = EnemyBowHit;
+			OutTeam = 2;
+			return true;
+		},
+		AlwaysBlocked,
+		AlwaysInView);
+	TestFalse(TEXT("Unlocked Core rejects asteroid-blocked hull LOS"), AsteroidBlocked.bValid);
+
+	const FCarrierCoreHullContact OffScreenBlocked = ResolveUnlockedCoreHullContact(
+		Origin,
+		Fwd,
+		DistantCorePos,
+		2,
+		SpaceArenaAssault::TorpedoLockRangeCm,
+		GetCarriersMissileLockMinCos(true, false),
+		[&](const FVector&, const FVector&, FVector& OutHit, int32& OutTeam)
+		{
+			OutHit = EnemyBowHit;
+			OutTeam = 2;
+			return true;
+		},
+		AlwaysClear,
+		OutOfView);
+	TestFalse(TEXT("Unlocked Core rejects hull contact outside viewport"), OffScreenBlocked.bValid);
+
+	// Candidate B fallback: aim slightly off hull within hold hysteresis (38.5 deg), nearest hull along core ray succeeds
+	const FVector OffHullAim = FRotator(0.0, 38.5, 0.0).RotateVector(Fwd);
+	const FCarrierCoreHullContact HoldContact = ResolveUnlockedCoreHullContact(
+		Origin,
+		OffHullAim,
+		DistantCorePos,
+		2,
+		SpaceArenaAssault::TorpedoLockRangeCm,
+		GetCarriersMissileLockMinCos(true, true),
+		[&](const FVector&, const FVector& End, FVector& OutHit, int32& OutTeam)
+		{
+			if (End.Equals(DistantCorePos, 1.0))
+			{
+				OutHit = EnemyBowHit;
+				OutTeam = 2;
+				return true;
+			}
+			return false;
+		},
+		AlwaysClear,
+		AlwaysInView);
+	TestTrue(TEXT("Unlocked Core holds lock via nearest hull surface within hysteresis cone"), HoldContact.bValid);
+	TestTrue(TEXT("Unlocked Core fallback aims at hull surface"), HoldContact.AimPointCm.Equals(EnemyBowHit, 1e-2));
 
 	return true;
 }

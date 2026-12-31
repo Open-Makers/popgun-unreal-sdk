@@ -162,6 +162,9 @@ fn loopback_handshake_and_snapshot_decode() {
                     fw.write_u8(2);
                     fw.write_u8(1);
                     fw.write_f32(1.25);
+                    for _ in 0..4 {
+                        fw.write_u8(255);
+                    }
                     let snap = FullSnapshot {
                         tick: 101,
                         map_epoch: 1,

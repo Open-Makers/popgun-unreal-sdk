@@ -81,6 +81,8 @@ pub struct PopgunClient {
     drift_input: bool,
     missile_input: bool,
     missile_latched: bool,
+    space_shield_cmd_latched: u8,
+    space_roll_rad: f32,
     fps_input: Option<FpsControlInput>,
     #[cfg(all(
         any(feature = "genre-space", feature = "genre-moba"),
@@ -134,6 +136,8 @@ impl PopgunClient {
             drift_input: false,
             missile_input: false,
             missile_latched: false,
+            space_shield_cmd_latched: 0,
+            space_roll_rad: 0.0,
             fps_input: None,
             #[cfg(all(
                 any(feature = "genre-space", feature = "genre-moba"),
@@ -306,6 +310,8 @@ impl PopgunClient {
         self.latest_moba_hud = None;
         self.missile_input = false;
         self.missile_latched = false;
+        self.space_shield_cmd_latched = 0;
+        self.space_roll_rad = 0.0;
     }
 
     pub fn disconnect(&mut self) {
@@ -346,6 +352,25 @@ impl PopgunClient {
         if pressed {
             self.missile_latched = true;
         }
+    }
+
+    pub fn set_space_shield_cmd(&mut self, cmd: u8) {
+        if cmd != 0 {
+            self.space_shield_cmd_latched = cmd;
+        }
+    }
+
+    pub fn set_space_roll(&mut self, roll_rad: f32) {
+        self.space_roll_rad = if roll_rad.is_finite() { roll_rad } else { 0.0 };
+    }
+
+    pub(crate) fn encode_space_roll(roll_rad: f32) -> i8 {
+        if !roll_rad.is_finite() {
+            return 0;
+        }
+        ((roll_rad / std::f32::consts::PI) * 127.0)
+            .round()
+            .clamp(-127.0, 127.0) as i8
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -568,6 +593,16 @@ impl PopgunClient {
                                 self.missile_input,
                                 &mut self.missile_latched,
                             );
+                            let (space_shield_cmd, space_roll) = if session.codec.name() == "space"
+                            {
+                                (
+                                    std::mem::take(&mut self.space_shield_cmd_latched),
+                                    Self::encode_space_roll(self.space_roll_rad),
+                                )
+                            } else {
+                                self.space_shield_cmd_latched = 0;
+                                (0, 0)
+                            };
                             let input = BasicInput {
                                 move_x: axis_to_i8(mx),
                                 move_y: axis_to_i8(mz),
@@ -576,6 +611,8 @@ impl PopgunClient {
                                 buttons,
                                 aim_oct_x,
                                 aim_oct_y,
+                                space_shield_cmd,
+                                space_roll,
                             };
                             session.send_basic_input(input, axis_to_i8(my));
                         }

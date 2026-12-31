@@ -59,6 +59,8 @@ struct POPGUNSDK_API FPopgunNativeApi
 	popgun_space_carrier_raycast_fn space_carrier_raycast = nullptr;
 	popgun_client_send_moba_command_fn client_send_moba_command = nullptr;
 	popgun_client_get_moba_hud_fn client_get_moba_hud = nullptr;
+	popgun_client_set_space_shield_cmd_fn client_set_space_shield_cmd = nullptr;
+	popgun_client_set_space_roll_fn client_set_space_roll = nullptr;
 
 private:
 	FPopgunNativeApi() = default;

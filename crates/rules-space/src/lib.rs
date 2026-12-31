@@ -25,7 +25,7 @@ use spatial::SpatialGrid;
 pub mod assault;
 pub mod carriers;
 
-pub use assault::{kind_hit_radius, kind_max_hp};
+pub use assault::{TORPEDO_COOLDOWN, TORPEDO_MAX_AMMO, kind_hit_radius, kind_max_hp};
 
 pub const KIND_FIGHTER: u8 = 0;
 pub const KIND_BOMBER: u8 = 1;
@@ -33,6 +33,8 @@ pub const KIND_SHIELD_GEN: u8 = 2;
 pub const KIND_CARRIER_TURRET: u8 = 3;
 pub const KIND_CARRIER_CORE: u8 = 4;
 pub const KIND_TORPEDO: u8 = 5;
+pub const KIND_CARRIER_ENGINE: u8 = 6;
+pub const KIND_PLASMA: u8 = 7;
 
 pub const TEAM_AURORA: u8 = 1;
 pub const TEAM_BASTION: u8 = 2;
@@ -43,6 +45,16 @@ pub const BTN_FIRE_MISSILE: u8 = 1 << 2;
 pub const BTN_BOOST: u8 = 1 << 3;
 pub const BTN_FLIGHT_ASSIST_OFF: u8 = 1 << 4;
 
+/// Shield management command packed into `SpaceInput.buttons` bits `5..=7`.
+pub const SHIELD_CMD_SHIFT: u8 = 5;
+pub const SHIELD_CMD_MASK: u8 = 0b111 << SHIELD_CMD_SHIFT;
+pub const SHIELD_CMD_NONE: u8 = 0;
+pub const SHIELD_CMD_EQUALIZE: u8 = 1;
+pub const SHIELD_CMD_FRONT: u8 = 2;
+pub const SHIELD_CMD_REAR: u8 = 3;
+pub const SHIELD_CMD_LEFT: u8 = 4;
+pub const SHIELD_CMD_RIGHT: u8 = 5;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bitcode::Encode, bitcode::Decode)]
 pub struct SpaceInput {
     pub thrust_x: i8,
@@ -50,6 +62,8 @@ pub struct SpaceInput {
     pub thrust_z: i8,
     pub pitch: i8,
     pub yaw: i8,
+    /// Roll rate in classic mode; in carriers mode, the client ship's absolute roll angle
+    /// encoded as `round(roll_rad / PI * 127)` clamped to `[-127, 127]` (positive = right wing down).
     pub roll: i8,
     pub buttons: u8,
     /// Client-observed server tick used for bounded lag-compensation rewind on hitscan shots.
@@ -507,6 +521,10 @@ pub struct Ship {
     pub orientation: Quat,
     pub hull: f32,
     pub shield: f32,
+    /// Directional FS2 shield quadrants `[front, rear, left, right]` (single source of truth).
+    pub shield_quads: [f32; 4],
+    /// Client-reported ship roll angle in radians (carriers mode; positive = right wing down).
+    pub roll_rad: f32,
     pub shield_delay: f32,
     pub heat: f32,
     pub ammo: u16,
@@ -528,15 +546,20 @@ pub struct Ship {
     pub torpedo_cooldown_timer: f32,
     /// Firing direction on carriers; the thrust frame stays `orientation`.
     pub aim_dir: Vec3,
+    /// Previous tick's shield command; the server repeats stale inputs, so only edges apply.
+    last_shield_cmd: u8,
 }
 
 impl Ship {
     fn new(entity: EntityId, cfg: &SpaceConfig, npc: Option<NpcRole>) -> Self {
+        let quad = cfg.max_shield * 0.25;
         Self {
             entity,
             orientation: Quat::IDENTITY,
             hull: cfg.max_hull,
             shield: cfg.max_shield,
+            shield_quads: [quad; 4],
+            roll_rad: 0.0,
             shield_delay: 0.0,
             heat: 0.0,
             ammo: cfg.max_ammo,
@@ -560,11 +583,27 @@ impl Ship {
             },
             torpedo_cooldown_timer: 0.0,
             aim_dir: Vec3::NEG_Z,
+            last_shield_cmd: SHIELD_CMD_NONE,
         }
     }
 
     pub fn forward(&self) -> Vec3 {
         self.orientation * Vec3::NEG_Z
+    }
+
+    pub fn sync_shield(&mut self) {
+        self.shield = self.shield_quads.iter().sum();
+    }
+
+    pub fn set_full_shields(&mut self, max_shield: f32) {
+        let q = max_shield * 0.25;
+        self.shield_quads = [q; 4];
+        self.sync_shield();
+    }
+
+    pub fn clear_shields(&mut self) {
+        self.shield_quads = [0.0; 4];
+        self.sync_shield();
     }
 }
 
@@ -728,20 +767,197 @@ fn crash_damage(impact_speed: f32, cfg: &SpaceConfig) -> f32 {
     capacity * k * k
 }
 
-fn apply_damage(victim: &mut Ship, raw_damage: f32, cfg: &SpaceConfig) -> (f32, f32, bool, bool) {
+fn hit_quadrant(victim: &Ship, victim_pos: Vec3, victim_vel: Vec3, attacker_pos: Vec3) -> usize {
+    let forward = if victim.aim_dir.length_squared() > 1e-6 {
+        victim.aim_dir.normalize()
+    } else if victim_vel.length_squared() > 1e-6 {
+        victim_vel.normalize()
+    } else {
+        Vec3::NEG_Z
+    };
+    let ref_up = if forward.y.abs() > 0.99 {
+        Vec3::X
+    } else {
+        Vec3::Y
+    };
+    let right_base = forward.cross(ref_up).normalize_or_zero();
+    let up_base = right_base.cross(forward).normalize_or_zero();
+    let (sin_r, cos_r) = victim.roll_rad.sin_cos();
+    // Positive roll_rad = right wing down (towards -up_base).
+    let right = (right_base * cos_r - up_base * sin_r).normalize_or_zero();
+    let incoming = (attacker_pos - victim_pos).normalize_or_zero();
+    let df = incoming.dot(forward);
+    let dr = incoming.dot(right);
+    if df.abs() >= dr.abs() {
+        usize::from(df < 0.0) // 0 front, 1 rear
+    } else if dr < 0.0 {
+        2 // left
+    } else {
+        3 // right
+    }
+}
+
+fn regen_shield_quads(ship: &mut Ship, amount: f32, max_shield: f32) {
+    let quad_max = max_shield * 0.25;
+    let mut rem = amount.max(0.0);
+    for _ in 0..4 {
+        if rem <= 1e-6 {
+            break;
+        }
+        let damaged = ship
+            .shield_quads
+            .iter()
+            .filter(|&&q| q < quad_max - 1e-6)
+            .count();
+        if damaged == 0 {
+            break;
+        }
+        let share = rem / damaged as f32;
+        let mut spent = 0.0;
+        for q in &mut ship.shield_quads {
+            let room = (quad_max - *q).max(0.0);
+            if room > 1e-6 {
+                let add = share.min(room);
+                *q += add;
+                spent += add;
+            }
+        }
+        rem -= spent;
+        if spent <= 1e-6 {
+            break;
+        }
+    }
+    ship.sync_shield();
+}
+
+fn handle_shield_input(ship: &mut Ship, cmd: u8, max_shield: f32) {
+    if cmd != SHIELD_CMD_NONE && cmd != ship.last_shield_cmd {
+        apply_shield_cmd(ship, cmd, max_shield);
+    }
+    ship.last_shield_cmd = cmd;
+}
+
+fn apply_shield_cmd(ship: &mut Ship, cmd: u8, max_shield: f32) {
+    let quad_max = max_shield * 0.25;
+    match cmd {
+        SHIELD_CMD_EQUALIZE => {
+            let avg = (ship.shield_quads.iter().sum::<f32>() * 0.25).clamp(0.0, quad_max);
+            ship.shield_quads = [avg; 4];
+            ship.sync_shield();
+        }
+        SHIELD_CMD_FRONT..=SHIELD_CMD_RIGHT => {
+            let target = (cmd - SHIELD_CMD_FRONT) as usize;
+            let need = (quad_max * 0.25).min((quad_max - ship.shield_quads[target]).max(0.0));
+            if need <= 1e-6 {
+                return;
+            }
+            let mut rem = need;
+            for _ in 0..3 {
+                if rem <= 1e-6 {
+                    break;
+                }
+                let donors = (0..4)
+                    .filter(|&i| i != target && ship.shield_quads[i] > 1e-6)
+                    .count();
+                if donors == 0 {
+                    break;
+                }
+                let share = rem / donors as f32;
+                let mut taken = 0.0;
+                for (i, quad) in ship.shield_quads.iter_mut().enumerate() {
+                    if i != target && *quad > 1e-6 {
+                        let d = share.min(*quad);
+                        *quad -= d;
+                        taken += d;
+                    }
+                }
+                rem -= taken;
+                if taken <= 1e-6 {
+                    break;
+                }
+            }
+            ship.shield_quads[target] = (ship.shield_quads[target] + (need - rem)).min(quad_max);
+            ship.sync_shield();
+        }
+        _ => {}
+    }
+}
+
+fn apply_pooled_damage(
+    victim: &mut Ship,
+    raw_damage: f32,
+    cfg: &SpaceConfig,
+) -> (f32, f32, bool, bool) {
     let shield_before = victim.shield;
     let mut remaining = raw_damage.max(0.0);
     let mut shield_dmg = 0.0;
     if victim.shield > 0.0 {
         let scaled = remaining * cfg.shield_damage_mult;
-        shield_dmg = scaled.min(victim.shield);
-        victim.shield -= shield_dmg;
+        let mut drain = scaled.min(victim.shield);
+        shield_dmg = drain;
+        for _ in 0..4 {
+            if drain <= 1e-6 {
+                break;
+            }
+            let active = victim.shield_quads.iter().filter(|&&q| q > 1e-6).count();
+            if active == 0 {
+                break;
+            }
+            let share = drain / active as f32;
+            let mut taken = 0.0;
+            for q in &mut victim.shield_quads {
+                if *q > 1e-6 {
+                    let d = share.min(*q);
+                    *q -= d;
+                    taken += d;
+                }
+            }
+            drain -= taken;
+            if taken <= 1e-6 {
+                break;
+            }
+        }
+        victim.sync_shield();
         remaining = (scaled - shield_dmg) / cfg.shield_damage_mult.max(1e-4);
     }
     let hull_dmg = (remaining * cfg.hull_damage_mult).min(victim.hull);
     victim.hull -= hull_dmg;
     victim.shield_delay = cfg.shield_regen_delay;
     let shield_broke = shield_before > 0.0 && victim.shield <= 0.0;
+    let destroyed = victim.hull <= 0.0;
+    (shield_dmg, hull_dmg, shield_broke, destroyed)
+}
+
+pub(crate) fn apply_damage(
+    victim: &mut Ship,
+    victim_pos: Vec3,
+    victim_vel: Vec3,
+    attacker_pos: Option<Vec3>,
+    raw_damage: f32,
+    cfg: &SpaceConfig,
+) -> (f32, f32, bool, bool) {
+    if !cfg.carriers_spawns || victim.kind >= KIND_SHIELD_GEN {
+        return apply_pooled_damage(victim, raw_damage, cfg);
+    }
+    let Some(attacker_pos) = attacker_pos else {
+        // Crash damage overflows across all quadrants to preserve crash lethality.
+        return apply_pooled_damage(victim, raw_damage, cfg);
+    };
+    let q = hit_quadrant(victim, victim_pos, victim_vel, attacker_pos);
+    let quad_before = victim.shield_quads[q];
+    let mut remaining = raw_damage.max(0.0);
+    let mut shield_dmg = 0.0;
+    if quad_before > 0.0 {
+        let scaled = remaining * cfg.shield_damage_mult;
+        shield_dmg = scaled.min(quad_before);
+        victim.shield_quads[q] = (quad_before - shield_dmg).max(0.0);
+        remaining = (scaled - shield_dmg) / cfg.shield_damage_mult.max(1e-4);
+    }
+    victim.sync_shield();
+    let hull_dmg = (remaining * cfg.hull_damage_mult).min(victim.hull);
+    victim.hull -= hull_dmg;
+    victim.shield_delay = cfg.shield_regen_delay;
+    let shield_broke = quad_before > 0.0 && victim.shield_quads[q] <= 0.0;
     let destroyed = victim.hull <= 0.0;
     (shield_dmg, hull_dmg, shield_broke, destroyed)
 }
@@ -756,7 +972,7 @@ fn destroy_ship(
 ) {
     ship.alive = false;
     ship.hull = 0.0;
-    ship.shield = 0.0;
+    ship.clear_shields();
     ship.respawn_timer = cfg.respawn_secs;
     let lost = ((ship.cargo as f32) * cfg.cargo_drop_ratio.clamp(0.0, 1.0)).round() as u32;
     ship.cargo = ship.cargo.saturating_sub(lost);
@@ -784,7 +1000,8 @@ fn respawn_ship(
 ) {
     ship.alive = true;
     ship.hull = cfg.max_hull;
-    ship.shield = cfg.max_shield;
+    ship.set_full_shields(cfg.max_shield);
+    ship.roll_rad = 0.0;
     ship.heat = 0.0;
     ship.ammo = cfg.max_ammo;
     ship.reload_timer = 0.0;
@@ -856,7 +1073,7 @@ fn npc_input(
     }
 }
 
-pub const RULES_VERSION: u16 = 4;
+pub const RULES_VERSION: u16 = 5;
 
 impl GameRules for SpaceRules {
     const VERSION: u16 = RULES_VERSION;
@@ -907,11 +1124,17 @@ impl GameRules for SpaceRules {
         input.roll = input.roll.max(-127);
         input.aim_oct_x = input.aim_oct_x.max(-32767);
         input.aim_oct_y = input.aim_oct_y.max(-32767);
-        input.buttons &= BTN_FIRE_LASER
-            | BTN_FIRE_BALLISTIC
-            | BTN_FIRE_MISSILE
-            | BTN_BOOST
-            | BTN_FLIGHT_ASSIST_OFF;
+        let mut buttons = input.buttons
+            & (BTN_FIRE_LASER
+                | BTN_FIRE_BALLISTIC
+                | BTN_FIRE_MISSILE
+                | BTN_BOOST
+                | BTN_FLIGHT_ASSIST_OFF
+                | SHIELD_CMD_MASK);
+        if ((buttons & SHIELD_CMD_MASK) >> SHIELD_CMD_SHIFT) > SHIELD_CMD_RIGHT {
+            buttons &= !SHIELD_CMD_MASK;
+        }
+        input.buttons = buttons;
     }
 
     fn on_join(st: &mut SpaceState, world: &mut World, p: PlayerId, data: &JoinData) {
@@ -1049,7 +1272,7 @@ impl GameRules for SpaceRules {
             if ship.shield_delay > 0.0 {
                 ship.shield_delay = (ship.shield_delay - dt).max(0.0);
             } else if ship.shield < cfg.max_shield {
-                ship.shield = (ship.shield + cfg.shield_regen_per_sec * dt).min(cfg.max_shield);
+                regen_shield_quads(ship, cfg.shield_regen_per_sec * dt, cfg.max_shield);
             }
 
             let Some((prev_pos, mut vel)) =
@@ -1077,6 +1300,9 @@ impl GameRules for SpaceRules {
                 } else if vel.length_squared() > 1.0 {
                     ship.aim_dir = vel.normalize();
                 }
+                ship.roll_rad = (f32::from(input.roll) / 127.0) * std::f32::consts::PI;
+                let shield_cmd = (input.buttons & SHIELD_CMD_MASK) >> SHIELD_CMD_SHIFT;
+                handle_shield_input(ship, shield_cmd, cfg.max_shield);
             } else {
                 // 6DOF angular integration.
                 let dq = Quat::from_euler(
@@ -1148,7 +1374,8 @@ impl GameRules for SpaceRules {
                         crash_damage(impact_speed, cfg)
                     };
                     if raw > 0.0 && !in_safe_zone(collided_pos, &cfg.safe_zones) {
-                        let (_, _, broke, dead) = apply_damage(ship, raw, cfg);
+                        let (_, _, broke, dead) =
+                            apply_damage(ship, collided_pos, vel, None, raw, cfg);
                         if broke {
                             ctx.events.push(SpaceEvent::ShieldBroken { victim: id });
                         }
@@ -1189,7 +1416,8 @@ impl GameRules for SpaceRules {
                         impact_speed,
                     });
                     if impact_speed > 80.0 && !in_safe_zone(collided_pos, &cfg.safe_zones) {
-                        let (_, _, broke, dead) = apply_damage(ship, impact_speed * 0.2, cfg);
+                        let (_, _, broke, dead) =
+                            apply_damage(ship, collided_pos, vel, None, impact_speed * 0.2, cfg);
                         if broke {
                             ctx.events.push(SpaceEvent::ShieldBroken { victim: id });
                         }
@@ -1355,6 +1583,7 @@ impl GameRules for SpaceRules {
         // 2. Resolve hitscan lasers using bounded lag-compensation history.
         for (attacker, origin, dir, rewind_tick) in laser_shots {
             let full_end = origin + dir * cfg.laser_range;
+            let full_len = origin.distance(full_end);
             // Occlude hitscan beam against solid arena obstacles.
             let mut obs_max_t = 1.0_f32;
             for obs in &cfg.obstacles {
@@ -1367,18 +1596,31 @@ impl GameRules for SpaceRules {
                     obs_max_t = obs_max_t.min(t_hit);
                 }
             }
-            let mut max_t = obs_max_t;
-            if cfg.carriers_spawns
-                && let Some(hull) = carriers::raycast_hulls(origin.to_array(), full_end.to_array())
-            {
-                max_t = max_t.min(hull.t);
-            }
+            let nearest_hull = if cfg.carriers_spawns {
+                carriers::raycast_hulls(origin.to_array(), full_end.to_array())
+                    .filter(|h| h.t <= obs_max_t)
+            } else {
+                None
+            };
+            let max_t = nearest_hull.map_or(obs_max_t, |h| h.t);
             let end = origin + (full_end - origin) * max_t;
+            let end_len = origin.distance(end);
             let obs_end = origin + (full_end - origin) * obs_max_t;
             let attacker_team = teams.get(&attacker).copied().unwrap_or(0);
+            let allow_graze =
+                nearest_hull.is_none_or(|h| !allied(attacker_team, carriers::team_of_hull(h.hull)));
+            let rel_hull_t = if obs_max_t > 1e-6 {
+                (max_t / obs_max_t).min(1.0)
+            } else {
+                0.0
+            };
             let mut best: Option<(PlayerId, f32)> = None;
             for (&victim, ship) in &st.ships {
                 if victim == attacker || !ship.alive || allied(attacker_team, ship.team) {
+                    continue;
+                }
+                // Internal carrier core is only damaged via hostile hull contact once unlocked.
+                if cfg.carriers_spawns && ship.kind == KIND_CARRIER_CORE {
                     continue;
                 }
                 let Some(pos) = (if rewind_tick < ctx.tick {
@@ -1393,31 +1635,41 @@ impl GameRules for SpaceRules {
                     continue;
                 }
                 let radius = kind_hit_radius(cfg, ship.kind);
-                let hit_dist = if cfg.carriers_spawns
-                    && (KIND_SHIELD_GEN..=KIND_CARRIER_CORE).contains(&ship.kind)
-                {
-                    let rel_hull_t = if obs_max_t > 1e-6 {
-                        (max_t / obs_max_t).min(1.0)
-                    } else {
-                        0.0
-                    };
+                let hit_dist = if cfg.carriers_spawns && assault::is_outer_subsystem(ship.kind) {
                     assault::subsystem_segment_hit(
                         origin,
                         obs_end,
                         rel_hull_t,
+                        allow_graze,
                         pos,
                         ship.aim_dir,
                         radius,
                     )
-                } else if segment_point_dist_sq(origin, end, pos) <= radius * radius {
-                    Some((pos - origin).length())
                 } else {
-                    None
+                    sphere_sweep_hit(origin, end, pos, radius).map(|(t, _)| t * end_len)
                 };
                 if let Some(dist) = hit_dist
                     && best.is_none_or(|(_, best_d)| dist < best_d)
                 {
                     best = Some((victim, dist));
+                }
+            }
+            if cfg.carriers_spawns
+                && let Some(hull_hit) = nearest_hull
+            {
+                let hit_team = carriers::team_of_hull(hull_hit.hull);
+                if !allied(attacker_team, hit_team)
+                    && assault::core_unlocked(&st.ships, hit_team)
+                    && let Some(core_id) = assault::core_of(&st.ships, hit_team)
+                    && st.ships.get(&core_id).is_some_and(|s| s.alive)
+                {
+                    let contact = origin + (full_end - origin) * hull_hit.t;
+                    let hull_dist = hull_hit.t * full_len;
+                    if !in_safe_zone(contact, &cfg.safe_zones)
+                        && best.is_none_or(|(_, best_d)| hull_dist < best_d)
+                    {
+                        best = Some((core_id, hull_dist));
+                    }
                 }
             }
             if let Some((victim_id, _)) = best
@@ -1442,7 +1694,12 @@ impl GameRules for SpaceRules {
                 && let Some(target) = st.ships.get_mut(&victim_id)
                 && target.alive
             {
-                let (s_dmg, h_dmg, broke, dead) = apply_damage(target, cfg.laser_damage, cfg);
+                let (v_pos, v_vel) = ctx
+                    .world
+                    .get(target.entity)
+                    .map_or((Vec3::ZERO, Vec3::ZERO), |e| (e.position, e.velocity));
+                let (s_dmg, h_dmg, broke, dead) =
+                    apply_damage(target, v_pos, v_vel, Some(origin), cfg.laser_damage, cfg);
                 ctx.emit(SpaceEvent::Hit {
                     attacker,
                     victim: victim_id,
@@ -1490,32 +1747,46 @@ impl GameRules for SpaceRules {
             let prev = proj.position;
             let next = prev + proj.velocity * dt;
             proj.position = next;
+            let seg_len = prev.distance(next);
 
-            // Asteroid obstacle impact check.
-            if cfg.obstacles.iter().any(|o| {
-                !(cfg.carriers_spawns && o.is_station)
-                    && segment_point_dist_sq(prev, next, Vec3::from(o.center))
-                        <= o.radius * o.radius
-            }) {
-                continue;
-            }
-            let hull_t = if cfg.carriers_spawns {
-                carriers::raycast_hulls(prev.to_array(), next.to_array()).map(|h| h.t)
+            // Asteroid / obstacle nearest impact check.
+            let obs_t = cfg
+                .obstacles
+                .iter()
+                .filter(|o| !(cfg.carriers_spawns && o.is_station))
+                .filter_map(|o| {
+                    sphere_sweep_hit(prev, next, Vec3::from(o.center), o.radius).map(|(t, _)| t)
+                })
+                .min_by(f32::total_cmp);
+            let obs_max_t = obs_t.unwrap_or(1.0);
+            let obs_end = prev + (next - prev) * obs_max_t;
+            let nearest_hull = if cfg.carriers_spawns {
+                carriers::raycast_hulls(prev.to_array(), next.to_array())
+                    .filter(|h| h.t <= obs_max_t)
             } else {
                 None
             };
-            let clamped_next = prev + (next - prev) * hull_t.unwrap_or(1.0);
+            let block_t = nearest_hull.map_or(obs_max_t, |h| h.t);
+            let clamped_next = prev + (next - prev) * block_t;
+            let clamped_len = prev.distance(clamped_next);
+            let allow_graze =
+                nearest_hull.is_none_or(|h| !allied(proj.team, carriers::team_of_hull(h.hull)));
+            let rel_hull_t = if obs_max_t > 1e-6 {
+                (block_t / obs_max_t).min(1.0)
+            } else {
+                0.0
+            };
 
-            // Ship hit check via spatial grid around segment midpoint.
-            let mid = (prev + next) * 0.5;
+            // Ship / outer-subsystem nearest surface hit check via spatial grid around segment midpoint.
+            let mid = (prev + obs_end) * 0.5;
             // Subsystems and torpedoes are far larger than ships; the query must reach their centers.
             let max_radius = if cfg.carriers_spawns {
                 assault::MAX_HIT_RADIUS
             } else {
                 cfg.ship_radius
             };
-            let search_r = prev.distance(next) * 0.5 + max_radius + 1.0;
-            let mut hit_victim = None;
+            let search_r = prev.distance(obs_end) * 0.5 + max_radius + 1.0;
+            let mut best: Option<(PlayerId, f32)> = None;
             for raw in st.grid.query_radius(mid, search_r) {
                 let cand = PlayerId(raw as u32);
                 if cand == proj.owner {
@@ -1527,6 +1798,9 @@ impl GameRules for SpaceRules {
                 if !ship.alive || allied(proj.team, ship.team) {
                     continue;
                 }
+                if cfg.carriers_spawns && ship.kind == KIND_CARRIER_CORE {
+                    continue;
+                }
                 let Some(pos) = ctx.world.get(ship.entity).map(|e| e.position) else {
                     continue;
                 };
@@ -1534,30 +1808,44 @@ impl GameRules for SpaceRules {
                     continue;
                 }
                 let radius = kind_hit_radius(cfg, ship.kind);
-                let is_hit = if cfg.carriers_spawns
-                    && (KIND_SHIELD_GEN..=KIND_CARRIER_CORE).contains(&ship.kind)
-                {
+                let hit_dist = if cfg.carriers_spawns && assault::is_outer_subsystem(ship.kind) {
                     assault::subsystem_segment_hit(
                         prev,
-                        next,
-                        hull_t.unwrap_or(1.0),
+                        obs_end,
+                        rel_hull_t,
+                        allow_graze,
                         pos,
                         ship.aim_dir,
                         radius,
                     )
-                    .is_some()
                 } else {
-                    segment_point_dist_sq(prev, clamped_next, pos) <= radius * radius
+                    sphere_sweep_hit(prev, clamped_next, pos, radius).map(|(t, _)| t * clamped_len)
                 };
-                if is_hit {
-                    hit_victim = Some(cand);
-                    break;
+                if let Some(dist) = hit_dist
+                    && best.is_none_or(|(_, best_d)| dist < best_d)
+                {
+                    best = Some((cand, dist));
                 }
             }
-            if hit_victim.is_none() && hull_t.is_some() {
-                continue;
+            if cfg.carriers_spawns
+                && let Some(hull_hit) = nearest_hull
+            {
+                let hit_team = carriers::team_of_hull(hull_hit.hull);
+                if !allied(proj.team, hit_team)
+                    && assault::core_unlocked(&st.ships, hit_team)
+                    && let Some(core_id) = assault::core_of(&st.ships, hit_team)
+                    && st.ships.get(&core_id).is_some_and(|s| s.alive)
+                {
+                    let contact = prev + (next - prev) * hull_hit.t;
+                    let hull_dist = hull_hit.t * seg_len;
+                    if !in_safe_zone(contact, &cfg.safe_zones)
+                        && best.is_none_or(|(_, best_d)| hull_dist < best_d)
+                    {
+                        best = Some((core_id, hull_dist));
+                    }
+                }
             }
-            if let Some(victim_id) = hit_victim {
+            if let Some((victim_id, _)) = best {
                 if st
                     .ships
                     .get(&victim_id)
@@ -1583,7 +1871,12 @@ impl GameRules for SpaceRules {
                         WeaponKind::Missile => cfg.missile_damage,
                         WeaponKind::Laser => cfg.laser_damage,
                     };
-                    let (s_dmg, h_dmg, broke, dead) = apply_damage(target, dmg, cfg);
+                    let (v_pos, v_vel) = ctx
+                        .world
+                        .get(target.entity)
+                        .map_or((Vec3::ZERO, Vec3::ZERO), |e| (e.position, e.velocity));
+                    let (s_dmg, h_dmg, broke, dead) =
+                        apply_damage(target, v_pos, v_vel, Some(prev), dmg, cfg);
                     ctx.emit(SpaceEvent::Hit {
                         attacker: proj.owner,
                         victim: victim_id,
@@ -1607,12 +1900,15 @@ impl GameRules for SpaceRules {
                 }
                 continue;
             }
+            if nearest_hull.is_some() || obs_t.is_some() {
+                continue;
+            }
             surviving.push(proj);
         }
         st.projectiles = surviving;
         assault::step_torpedoes(st, ctx.world, cfg, dt, ctx.events);
         if cfg.carriers_spawns {
-            assault::apply_flak(st, ctx.world, cfg, ctx.tick, ctx.events);
+            assault::step_plasma_flak(st, ctx.world, cfg, dt, &alive_positions, ctx.events);
             assault::update_round(st, ctx.world, cfg, dt, ctx.events);
         }
 
@@ -1633,6 +1929,30 @@ impl GameRules for SpaceRules {
 
     fn write_entity(st: &SpaceState, world: &World, e: EntityId, w: &mut FieldWriter) {
         if let Some(entity) = world.get(e) {
+            if let Some(bolt) = st.assault.bolts.get(&e) {
+                let speed = bolt.vel.length();
+                let dir = if speed > 1e-6 {
+                    bolt.vel / speed
+                } else {
+                    Vec3::NEG_Z
+                };
+                let yaw = dir.z.atan2(dir.x);
+                let pitch = dir.y.clamp(-1.0, 1.0).asin();
+                w.write_f32(entity.position.x);
+                w.write_f32(entity.position.y);
+                w.write_f32(entity.position.z);
+                w.write_u32(bolt.turret.0);
+                w.write_f32(speed);
+                w.write_f32(pitch);
+                w.write_u8(1);
+                w.write_u8(bolt.team);
+                w.write_u8(KIND_PLASMA);
+                w.write_f32(yaw);
+                for _ in 0..4 {
+                    w.write_u8(0);
+                }
+                return;
+            }
             let owner = entity.owner.map_or(0, |p| p.0);
             let ship = entity.owner.and_then(|p| st.ships.get(&p));
             // The match clock rides in the core's (otherwise unused) shield slot.
@@ -1652,6 +1972,15 @@ impl GameRules for SpaceRules {
                 };
                 (s.team, s.kind, dir.z.atan2(dir.x))
             });
+            let quads = ship
+                .filter(|s| {
+                    st.cfg.carriers_spawns && s.kind <= KIND_BOMBER && st.cfg.max_shield > 0.0
+                })
+                .map_or([0u8; 4], |s| {
+                    let quad_max = st.cfg.max_shield * 0.25;
+                    s.shield_quads
+                        .map(|q| (255.0 * (q / quad_max).clamp(0.0, 1.0)).round() as u8)
+                });
             w.write_f32(entity.position.x);
             w.write_f32(entity.position.y);
             w.write_f32(entity.position.z);
@@ -1662,6 +1991,9 @@ impl GameRules for SpaceRules {
             w.write_u8(team);
             w.write_u8(kind);
             w.write_f32(yaw);
+            for q in quads {
+                w.write_u8(q);
+            }
         }
     }
 }
@@ -1678,6 +2010,7 @@ pub struct EntityFields {
     pub team: u8,
     pub kind: u8,
     pub yaw: f32,
+    pub shield_quads: [u8; 4],
 }
 
 pub fn read_entity(r: &mut sim::FieldReader<'_>) -> Option<EntityFields> {
@@ -1692,6 +2025,7 @@ pub fn read_entity(r: &mut sim::FieldReader<'_>) -> Option<EntityFields> {
         team: r.read_u8()?,
         kind: r.read_u8()?,
         yaw: r.read_f32()?,
+        shield_quads: [r.read_u8()?, r.read_u8()?, r.read_u8()?, r.read_u8()?],
     })
 }
 
@@ -1699,21 +2033,21 @@ pub fn read_entity(r: &mut sim::FieldReader<'_>) -> Option<EntityFields> {
 mod tests {
     #[test]
     fn carrier_contact_stops_ship_at_hangar_side_wall() {
-        // Start inside the hangar and cross the inboard wall (carrier-local y = -42), in server axes.
-        let from = carriers::aurora_to_server([0.0, -100.0, 100.0]);
-        let to = carriers::aurora_to_server([0.0, -30.0, 100.0]);
-        let hit = resolve_carrier_contact(from, to, DEFAULT_SHIP_RADIUS).expect("side wall");
+        // Start inside Aurora Bay 01 and cross the rear wall (carrier-local y = -170), in server axes.
+        let from = carriers::aurora_to_server([-465.0, -220.0, -19.0]);
+        let to = carriers::aurora_to_server([-465.0, -150.0, -19.0]);
+        let hit = resolve_carrier_contact(from, to, DEFAULT_SHIP_RADIUS).expect("rear wall");
         assert!(hit.normal.distance(-Vec3::X) < 1e-4, "{:?}", hit.normal);
-        // Wall at local y = -42 minus ship radius (4) and 0.25 skin.
-        let expected_x = carriers::aurora_to_server([0.0, -46.25, 100.0]).x;
+        // Wall at local y = -170 minus ship radius (4) and 0.25 skin.
+        let expected_x = carriers::aurora_to_server([-465.0, -174.25, -19.0]).x;
         assert!(
             (hit.position.x - expected_x).abs() < 1e-3,
             "{:?}",
             hit.position
         );
         assert!(resolve_carrier_contact(hit.position, hit.position, DEFAULT_SHIP_RADIUS).is_none());
-        // Zero-length step already embedded in a hull is still resolved and ejected.
-        let buried = carriers::aurora_to_server([0.0, -100.0, 147.0]);
+        // Zero-length step already embedded in the 80 m divider is still resolved and ejected.
+        let buried = carriers::aurora_to_server([-630.0, -220.0, -19.0]);
         let out = resolve_carrier_contact(buried, buried, DEFAULT_SHIP_RADIUS).expect("embedded");
         assert!(resolve_carrier_contact(out.position, out.position, DEFAULT_SHIP_RADIUS).is_none());
         // Open air far from any hull.
@@ -2307,15 +2641,16 @@ mod tests {
             })
         };
 
-        // Open space: Alice at -Z-facing identity fires at Bob 60 m ahead.
+        // Open space: Alice fires along her spawn aim direction at Bob 60 m ahead.
+        let aim = sim.state.ship_of(ALICE).unwrap().aim_dir;
         let open = Vec3::new(c.x + 600.0, c.y + 700.0, c.z);
         sim.world.get_mut(alice_e).unwrap().position = open;
-        sim.world.get_mut(bob_e).unwrap().position = open + Vec3::new(0.0, 0.0, -60.0);
+        sim.world.get_mut(bob_e).unwrap().position = open + aim * 60.0;
         assert!(laser_hit(&sim.tick(BTreeMap::from([(ALICE, fire)]))));
 
-        // Through the end sphere of the chain: both sides along -Z of the hull sphere.
-        sim.world.get_mut(alice_e).unwrap().position = c + Vec3::new(0.0, 0.0, 190.0);
-        sim.world.get_mut(bob_e).unwrap().position = c + Vec3::new(0.0, 0.0, -190.0);
+        // Through the end sphere of the chain: both sides along Alice's aim axis of the hull sphere.
+        sim.world.get_mut(alice_e).unwrap().position = c - aim * 190.0;
+        sim.world.get_mut(bob_e).unwrap().position = c + aim * 190.0;
         sim.world.get_mut(alice_e).unwrap().velocity = Vec3::ZERO;
         sim.world.get_mut(bob_e).unwrap().velocity = Vec3::ZERO;
         for _ in 0..2 {
@@ -2407,10 +2742,11 @@ mod tests {
                 (team_of(&sim, 1), team_of(&sim, 2), team_of(&sim, 3)),
                 (1, 2, 1)
             );
+            let aim = sim.state.ship_of(ALICE).unwrap().aim_dir;
             let open = open_space();
             place(&mut sim, ALICE, open);
-            place(&mut sim, rival, open + Vec3::new(0.0, 0.0, -2000.0));
-            place(&mut sim, carol, open + Vec3::new(0.0, 0.0, -60.0));
+            place(&mut sim, rival, open + aim * 2000.0);
+            place(&mut sim, carol, open + aim * 60.0);
             let fire = SpaceInput {
                 buttons: button,
                 ..SpaceInput::default()
@@ -2421,8 +2757,8 @@ mod tests {
                 ally_hit |= hits_on(&evs, carol);
             }
             assert!(!ally_hit && sim.state.ship_of(carol).unwrap().shield == 100.0);
-            place(&mut sim, rival, open + Vec3::new(0.0, 0.0, -60.0));
-            place(&mut sim, carol, open + Vec3::new(0.0, 0.0, -2000.0));
+            place(&mut sim, rival, open + aim * 60.0);
+            place(&mut sim, carol, open + aim * 2000.0);
             sim.state.ships.get_mut(&ALICE).unwrap().laser_cd = 0.0;
             sim.state.ships.get_mut(&ALICE).unwrap().missile_cd = 0.0;
             for _ in 0..ticks {
@@ -2490,34 +2826,49 @@ mod tests {
     #[test]
     fn hangar_collisions_slide_without_damage_but_outer_hull_hurts() {
         let boost = BTN_BOOST;
-        // Rear wall, floor, roof and outboard wall of the Aurora hangar at full boost.
-        for dir in [
-            [-1.0, 0.0, 0.0],
-            [0.0, 0.0, -1.0],
-            [0.0, 0.0, 1.0],
-            [0.0, -1.0, 0.0],
-        ] {
-            let mut sim = carriers_sim();
-            join_named(&mut sim, ALICE, "Pilot");
-            let events = fly_at_hull(&mut sim, [-60.0, -100.0, 105.0], dir, 205.0, boost);
-            assert!(
-                events
-                    .iter()
-                    .any(|e| matches!(e, SpaceEvent::Collision { .. })),
-                "{dir:?}"
-            );
-            let ship = sim.state.ship_of(ALICE).unwrap();
-            assert!(
-                ship.alive && ship.shield == 100.0 && ship.hull == 100.0,
-                "{dir:?}"
-            );
-            assert_eq!(ship.collision_stun, 0.0);
-            let d = Vec3::new(dir[1], dir[2], -dir[0]);
-            let vel = sim.world.get(ship.entity).unwrap().velocity;
-            assert!(
-                vel.dot(d).abs() < 1e-2,
-                "{dir:?} still moving into the wall: {vel}"
-            );
+        // Spawned Aurora pilot faces lateral UE -Y (server -X) out of the hangar mouth.
+        let mut facing_sim = carriers_sim();
+        join_named(&mut facing_sim, ALICE, "Pilot");
+        assert!(
+            facing_sim
+                .state
+                .ship_of(ALICE)
+                .unwrap()
+                .aim_dir
+                .distance(-Vec3::X)
+                < 1e-4
+        );
+        // Aft wall, fore wall, floor, roof and rear wall of both Aurora bays at full boost.
+        for bay_x in [-465.0, -795.0] {
+            for dir in [
+                [-1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, -1.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0],
+            ] {
+                let mut sim = carriers_sim();
+                join_named(&mut sim, ALICE, "Pilot");
+                let events = fly_at_hull(&mut sim, [bay_x, -220.0, -19.0], dir, 205.0, boost);
+                assert!(
+                    events
+                        .iter()
+                        .any(|e| matches!(e, SpaceEvent::Collision { .. })),
+                    "{bay_x} {dir:?}"
+                );
+                let ship = sim.state.ship_of(ALICE).unwrap();
+                assert!(
+                    ship.alive && ship.shield == 100.0 && ship.hull == 100.0,
+                    "{bay_x} {dir:?}"
+                );
+                assert_eq!(ship.collision_stun, 0.0);
+                let d = Vec3::new(dir[1], dir[2], -dir[0]);
+                let vel = sim.world.get(ship.entity).unwrap().velocity;
+                assert!(
+                    vel.dot(d).abs() < 1e-2,
+                    "{bay_x} {dir:?} still moving into the wall: {vel}"
+                );
+            }
         }
         let mut sim = carriers_sim();
         join_named(&mut sim, ALICE, "Pilot");
@@ -2529,5 +2880,158 @@ mod tests {
             boost,
         );
         assert!(sim.state.ship_of(ALICE).unwrap().shield < 100.0);
+    }
+
+    #[test]
+    fn sanitize_keeps_valid_shield_cmds_and_clamps_invalid_bits() {
+        let cfg = SpaceConfig::carriers();
+        for cmd in 0..=5u8 {
+            let mut input = SpaceInput {
+                buttons: BTN_FIRE_LASER | (cmd << SHIELD_CMD_SHIFT),
+                roll: 127,
+                ..SpaceInput::default()
+            };
+            SpaceRules::sanitize(&mut input, &cfg);
+            assert_eq!(
+                (input.buttons & SHIELD_CMD_MASK) >> SHIELD_CMD_SHIFT,
+                cmd,
+                "cmd {cmd} must survive sanitize"
+            );
+            assert_ne!(input.buttons & BTN_FIRE_LASER, 0);
+            assert_eq!(input.roll, 127);
+        }
+        for bad in 6..=7u8 {
+            let mut input = SpaceInput {
+                buttons: BTN_BOOST | (bad << SHIELD_CMD_SHIFT),
+                ..SpaceInput::default()
+            };
+            SpaceRules::sanitize(&mut input, &cfg);
+            assert_eq!(
+                (input.buttons & SHIELD_CMD_MASK) >> SHIELD_CMD_SHIFT,
+                0,
+                "invalid shield cmd {bad} must clamp to 0"
+            );
+            assert_ne!(input.buttons & BTN_BOOST, 0);
+        }
+    }
+
+    #[test]
+    fn carriers_shield_quadrants_take_directional_damage_equalize_and_transfer() {
+        let mut sim = carriers_sim();
+        join_named(&mut sim, ALICE, "Alice");
+        join_named(&mut sim, BOB, "Bob");
+        let cfg = sim.state.cfg.clone();
+        let qmax = cfg.max_shield * 0.25;
+        let victim = sim.state.ships.get_mut(&ALICE).unwrap();
+        victim.aim_dir = Vec3::X;
+        victim.roll_rad = 0.0;
+        victim.set_full_shields(cfg.max_shield);
+        assert_eq!(victim.shield_quads, [qmax; 4]);
+        assert_eq!(victim.shield, cfg.max_shield);
+
+        // Hit from directly in front (+X) with damage > quad_max -> overflows directly to hull.
+        let (shield_dmg, hull_dmg, shield_broke, destroyed) = apply_damage(
+            victim,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Some(Vec3::new(100.0, 0.0, 0.0)),
+            qmax + 15.0,
+            &cfg,
+        );
+        assert!((shield_dmg - qmax).abs() < 1e-4);
+        assert!((hull_dmg - 15.0).abs() < 1e-4);
+        assert!(shield_broke);
+        assert!(!destroyed);
+        assert_eq!(victim.shield_quads[0], 0.0);
+        assert_eq!(victim.shield_quads[1], qmax);
+        assert_eq!(victim.shield_quads[2], qmax);
+        assert_eq!(victim.shield_quads[3], qmax);
+        assert!((victim.shield - 3.0 * qmax).abs() < 1e-4);
+        assert!((victim.hull - (cfg.max_hull - 15.0)).abs() < 1e-4);
+
+        // Equalize spreads the remaining 3*qmax evenly across all 4 quadrants.
+        apply_shield_cmd(victim, SHIELD_CMD_EQUALIZE, cfg.max_shield);
+        for q in victim.shield_quads {
+            assert!((q - 0.75 * qmax).abs() < 1e-4);
+        }
+        assert!((victim.shield - 3.0 * qmax).abs() < 1e-4);
+
+        // Transfer to front pulls 25% of quad_max (evenly from the other 3) into front.
+        apply_shield_cmd(victim, SHIELD_CMD_FRONT, cfg.max_shield);
+        assert!((victim.shield_quads[0] - qmax).abs() < 1e-4);
+        let expected_other = 0.75 * qmax - (0.25 * qmax / 3.0);
+        for &idx in &[1usize, 2, 3] {
+            assert!((victim.shield_quads[idx] - expected_other).abs() < 1e-4);
+        }
+        assert!((victim.shield - 3.0 * qmax).abs() < 1e-4);
+
+        // A held/repeated input applies once; release then press applies again.
+        let before = victim.shield_quads;
+        handle_shield_input(victim, SHIELD_CMD_REAR, cfg.max_shield);
+        let after_first = victim.shield_quads;
+        assert_ne!(after_first, before);
+        handle_shield_input(victim, SHIELD_CMD_REAR, cfg.max_shield);
+        assert_eq!(victim.shield_quads, after_first);
+        handle_shield_input(victim, SHIELD_CMD_NONE, cfg.max_shield);
+        handle_shield_input(victim, SHIELD_CMD_REAR, cfg.max_shield);
+        assert_ne!(victim.shield_quads, after_first);
+
+        // Roll by +90 deg (right wing down): a hit from +Y (above world) now hits the left wing (index 2).
+        victim.roll_rad = std::f32::consts::FRAC_PI_2;
+        assert_eq!(
+            hit_quadrant(victim, Vec3::ZERO, Vec3::ZERO, Vec3::new(0.0, 50.0, 0.0)),
+            2
+        );
+    }
+
+    #[test]
+    fn wire_roundtrip_preserves_shield_quads_and_plasma_bolts() {
+        let mut sim = carriers_sim();
+        join_named(&mut sim, ALICE, "Alice");
+        let cfg = sim.state.cfg.clone();
+        let qmax = cfg.max_shield * 0.25;
+        let entity = {
+            let ship = sim.state.ships.get_mut(&ALICE).unwrap();
+            ship.shield_quads = [qmax, qmax * 0.5, qmax * 0.25, 0.0];
+            ship.sync_shield();
+            ship.entity
+        };
+        let mut fw = FieldWriter::default();
+        SpaceRules::write_entity(&sim.state, &sim.world, entity, &mut fw);
+        let fields = read_entity(&mut sim::FieldReader::new(fw.as_bytes())).unwrap();
+        assert_eq!(fields.kind, KIND_FIGHTER);
+        assert_eq!(fields.shield_quads[0], 255);
+        assert!((i16::from(fields.shield_quads[1]) - 128).abs() <= 1);
+        assert!((i16::from(fields.shield_quads[2]) - 64).abs() <= 1);
+        assert_eq!(fields.shield_quads[3], 0);
+
+        // Plasma bolt round-trip.
+        let bolt_vel = Vec3::new(0.0, 325.0, 562.9165);
+        let bolt_ent = sim.world.spawn(sim::Entity {
+            position: Vec3::new(10.0, 20.0, 30.0),
+            velocity: bolt_vel,
+            rotation: glam::Quat::IDENTITY,
+            owner: None,
+            replication: sim::Replication::default(),
+        });
+        sim.state.assault.bolts.insert(
+            bolt_ent,
+            assault::PlasmaBolt {
+                turret: PlayerId(1002),
+                team: TEAM_BASTION,
+                ttl: 1.5,
+                vel: bolt_vel,
+            },
+        );
+        let mut bw = FieldWriter::default();
+        SpaceRules::write_entity(&sim.state, &sim.world, bolt_ent, &mut bw);
+        let bf = read_entity(&mut sim::FieldReader::new(bw.as_bytes())).unwrap();
+        assert!(bf.alive);
+        assert_eq!(bf.kind, KIND_PLASMA);
+        assert_eq!(bf.team, TEAM_BASTION);
+        assert_eq!(bf.owner, 1002);
+        assert!((bf.hull - bolt_vel.length()).abs() < 1e-2);
+        assert!((bf.shield - (bolt_vel.y / bolt_vel.length()).asin()).abs() < 1e-4);
+        assert_eq!(bf.shield_quads, [0; 4]);
     }
 }

@@ -5,6 +5,9 @@ PopGun Space Arena Demo (Unreal Engine) — Asset Credits
 - Kenney Space Kit (CC0 1.0 Public Domain) — https://kenney.nl/assets/space-kit (arena structures in Content/Models/Arena/)
 - Vanguard Player Fleet (Viper Mk III / Nova / Wraith / Bastion / Ally) & Crimson Syndicate Bot Fleet (Wasp / Crimson Raider / Shredder / Juggernaut) — PopGun procedural CC0 1.0 Public Domain ship models (`scripts/generate_ship_models.py`, imported into Content/Models/Ships/)
 
+HUD Font:
+- Barlow Condensed © 2017 The Barlow Project Authors (SIL Open Font License 1.1) — https://github.com/jpt/barlow (Content/UI/BarlowCondensed-*.ttf, license in Content/UI/OFL.txt)
+
 Sound Effects & Engine Layers:
 - Kenney Sci-Fi Sounds (CC0 1.0 Public Domain) — https://kenney.nl/assets/sci-fi-sounds (imported into Content/Audio/SFX/)
 - Procedural lock-on and missile launch synthesizer cues (`scripts/prepare_space_arena_assets.py`, CC0 1.0 Public Domain)

@@ -11,6 +11,10 @@ namespace
 {
 	constexpr float RoundResetSecs = 8.0f;
 	constexpr float ShieldsDownBannerSecs = 3.0f;
+	constexpr int32 ExpectedShieldGensPerHull = 2;
+	constexpr int32 ExpectedTurretsPerHull = 6;
+	constexpr int32 ExpectedEnginesPerHull = 4;
+	constexpr int32 ExpectedOuterPerHull = ExpectedShieldGensPerHull + ExpectedTurretsPerHull + ExpectedEnginesPerHull;
 
 	int32 TeamIndex(int32 Team) { return FMath::Clamp(Team, 0, 2); }
 
@@ -49,9 +53,26 @@ bool ASpaceArenaPawn::IsCarriersAssault() const
 	return GameMode && GameMode->IsCarriersLayout();
 }
 
+bool ASpaceArenaPawn::IsCarrierCoreUnlocked(uint8 Team) const
+{
+	return (Team == 1 || Team == 2) ? Assault.bCoreUnlocked[Team] : false;
+}
+
 bool ASpaceArenaPawn::IsHostileTargetSelectable(const FRemoteShipState& State) const
 {
-	return State.bClientAlive && !State.bIsFriendly && State.Actor.IsValid();
+	if (!State.bClientAlive || State.bIsFriendly || !State.Actor.IsValid() || SpaceArenaAssault::IsProjectile(State.EntityKind))
+	{
+		return false;
+	}
+	if (SpaceArenaAssault::IsSubsystem(State.EntityKind) && State.ClientHp <= 0.0f)
+	{
+		return false;
+	}
+	if (State.EntityKind == SpaceArenaAssault::Core)
+	{
+		return State.Team > 0 && IsCarrierCoreUnlocked(static_cast<uint8>(State.Team));
+	}
+	return true;
 }
 
 void ASpaceArenaPawn::GatherAssaultMarkers(TArray<FDisplayedRemoteShip>& OutMarkers) const
@@ -59,11 +80,12 @@ void ASpaceArenaPawn::GatherAssaultMarkers(TArray<FDisplayedRemoteShip>& OutMark
 	for (const TPair<int64, FRemoteShipState>& Entry : RemoteShips)
 	{
 		const FRemoteShipState& State = Entry.Value;
-		const bool bWantedKind = State.EntityKind == SpaceArenaAssault::Bomber
-			|| State.EntityKind == SpaceArenaAssault::Torpedo
-			|| SpaceArenaAssault::IsSubsystem(State.EntityKind);
+		const bool bSubsystem = SpaceArenaAssault::IsSubsystem(State.EntityKind);
+		const bool bWantedKind = bSubsystem
+			|| State.EntityKind == SpaceArenaAssault::Bomber
+			|| State.EntityKind == SpaceArenaAssault::Torpedo;
 		FDisplayedRemoteShip Marker;
-		if (bWantedKind && State.bClientAlive && State.Actor.IsValid() && TryGetDisplayedRemoteShip(Entry.Key, Marker))
+		if (bWantedKind && (bSubsystem || State.bClientAlive) && State.Actor.IsValid() && TryGetDisplayedRemoteShip(Entry.Key, Marker))
 		{
 			OutMarkers.Add(Marker);
 		}
@@ -174,12 +196,18 @@ void ASpaceArenaPawn::UpdateAssaultState(const TArray<FPopgunEntity>& Entities, 
 {
 	const FCarrierAssaultHud Prev = Assault;
 	FCarrierAssaultHud Next = Prev;
+	int32 ShieldGenSeen[3] = {};
+	int32 ShieldGenAlive[3] = {};
+	int32 EngineSeen[3] = {};
+	int32 EngineAlive[3] = {};
 	for (int32 Team = 0; Team < 3; ++Team)
 	{
 		Next.bShieldGenAlive[Team] = false;
 		Next.bShieldGenSeen[Team] = false;
 		Next.TurretAlive[Team] = 0;
 		Next.TurretTotal[Team] = 0;
+		Next.OuterAlive[Team] = ExpectedOuterPerHull;
+		Next.bCoreUnlocked[Team] = false;
 		Next.CoreHp[Team] = 0.0f;
 		Next.bCoreSeen[Team] = false;
 		Next.bCoreAlive[Team] = false;
@@ -190,13 +218,18 @@ void ASpaceArenaPawn::UpdateAssaultState(const TArray<FPopgunEntity>& Entities, 
 		const int32 Team = TeamIndex(Entity.Team);
 		if (Entity.Character == SpaceArenaAssault::ShieldGen)
 		{
-			Next.bShieldGenSeen[Team] = true;
-			Next.bShieldGenAlive[Team] = Next.bShieldGenAlive[Team] || Entity.bAlive;
+			++ShieldGenSeen[Team];
+			ShieldGenAlive[Team] += Entity.bAlive ? 1 : 0;
 		}
 		else if (Entity.Character == SpaceArenaAssault::Turret)
 		{
 			++Next.TurretTotal[Team];
 			Next.TurretAlive[Team] += Entity.bAlive ? 1 : 0;
+		}
+		else if (Entity.Character == SpaceArenaAssault::Engine)
+		{
+			++EngineSeen[Team];
+			EngineAlive[Team] += Entity.bAlive ? 1 : 0;
 		}
 		else if (Entity.Character == SpaceArenaAssault::Core)
 		{
@@ -206,6 +239,22 @@ void ASpaceArenaPawn::UpdateAssaultState(const TArray<FPopgunEntity>& Entities, 
 			Next.bCoreAlive[Team] = Entity.bAlive;
 			Next.CoreHp[Team] = FMath::Clamp(Entity.Hp / SpaceArenaAssault::MaxHp(SpaceArenaAssault::Core), 0.0f, 1.0f);
 		}
+	}
+
+	for (int32 Team = 1; Team <= 2; ++Team)
+	{
+		// Fail closed: unseen outer subsystems stay alive until all 2 gens, 2 turrets and 4 engines are accounted for.
+		const int32 EffectiveShieldGenAlive = ShieldGenAlive[Team] + FMath::Max(0, ExpectedShieldGensPerHull - ShieldGenSeen[Team]);
+		const int32 EffectiveTurretAlive = Next.TurretAlive[Team] + FMath::Max(0, ExpectedTurretsPerHull - Next.TurretTotal[Team]);
+		const int32 EffectiveEngineAlive = EngineAlive[Team] + FMath::Max(0, ExpectedEnginesPerHull - EngineSeen[Team]);
+		const bool bAllOuterSeen = (ShieldGenSeen[Team] >= ExpectedShieldGensPerHull)
+			&& (Next.TurretTotal[Team] >= ExpectedTurretsPerHull)
+			&& (EngineSeen[Team] >= ExpectedEnginesPerHull);
+
+		Next.OuterAlive[Team] = EffectiveShieldGenAlive + EffectiveTurretAlive + EffectiveEngineAlive;
+		Next.bCoreUnlocked[Team] = bAllOuterSeen && (Next.OuterAlive[Team] == 0);
+		Next.bShieldGenSeen[Team] = (ShieldGenSeen[Team] >= ExpectedShieldGensPerHull);
+		Next.bShieldGenAlive[Team] = (EffectiveShieldGenAlive > 0);
 	}
 
 	const bool bBothCoresSeen = Next.bCoreSeen[1] && Next.bCoreSeen[2];
@@ -296,7 +345,7 @@ void ASpaceArenaPawn::UpdateCarrierLaserHits(
 		return;
 	}
 
-	enum class ESurface : uint8 { None, Entity, EnemyHull, FriendlyHull, Asteroid };
+	enum class ESurface : uint8 { None, Entity, UnlockedCoreHull, EnemyHull, FriendlyHull, Asteroid };
 	ESurface Surface = ESurface::None;
 	float BestT = SegLen;
 	int64 HitEntityId = -1;
@@ -314,22 +363,37 @@ void ASpaceArenaPawn::UpdateCarrierLaserHits(
 	{
 		FRemoteShipState& Target = Entry.Value;
 		float T = 0.0f;
+		// Internal Core is damaged via first hostile carrier hull impact once unlocked, never the center sphere.
+		if (Target.EntityKind == SpaceArenaAssault::Core)
+		{
+			continue;
+		}
 		if (Entry.Key != Bolt.OwnerEntityId && Target.bClientAlive && !Target.bIsFriendly && Target.Actor.IsValid())
 		{
 			const FVector TargetPos = Target.Actor->GetActorLocation();
 			if (SegmentSphereEntry(PrevPos, InOutNextPos, TargetPos, SpaceArenaAssault::HitRadiusCm(Target.EntityKind), T)
 				&& T <= BestT)
 			{
-				const bool bSubsystem = SpaceArenaAssault::IsSubsystem(Target.EntityKind);
-				if (bHasHullHit && T > (bSubsystem ? (HullT + SubsystemHullGrazeCm) : HullT))
+				const bool bOuterSubsystem = SpaceArenaAssault::IsOuterSubsystem(Target.EntityKind);
+				const bool bAllowHullGraze = bOuterSubsystem && (HullTeam == Target.Team);
+				if (bHasHullHit && T > (bAllowHullGraze ? (HullT + SubsystemHullGrazeCm) : HullT))
 				{
 					continue;
 				}
 				const FVector CandidateHitPos = PrevPos + Dir * T;
-				// Match server's outward hit-point check so visual sparks never trigger from underneath the carrier belly
-				if (bSubsystem && (CandidateHitPos - TargetPos).Z < -400.0f)
+				// Match server's outward hit-point check: aft normal for rear engines, ±Z for turrets, dorsal +Z for shield gens.
+				if (bOuterSubsystem)
 				{
-					continue;
+					const FVector OutwardNormal = (Target.EntityKind == SpaceArenaAssault::Engine)
+						? Target.Actor->GetActorForwardVector().GetSafeNormal()
+						: (Target.EntityKind == SpaceArenaAssault::Turret
+							? SpaceArenaAssault::TurretOutwardNormal(Target.Team, TargetPos.Z)
+							: FVector::UpVector);
+					if (!OutwardNormal.IsNearlyZero()
+						&& FVector::DotProduct(CandidateHitPos - TargetPos, OutwardNormal) < -SubsystemHullGrazeCm)
+					{
+						continue;
+					}
 				}
 				BestT = T;
 				Surface = ESurface::Entity;
@@ -342,10 +406,34 @@ void ASpaceArenaPawn::UpdateCarrierLaserHits(
 	if (Surface == ESurface::None && bHasHullHit && HullT <= BestT)
 	{
 		BestT = HullT;
-		Surface = (HullTeam == LocalTeam) ? ESurface::FriendlyHull : ESurface::EnemyHull;
 		HitNormal = HullNormal;
 		HitEntityId = -1;
 		HitState = nullptr;
+		if (HullTeam == LocalTeam)
+		{
+			Surface = ESurface::FriendlyHull;
+		}
+		else
+		{
+			Surface = ESurface::EnemyHull;
+			if (HullTeam > 0 && IsCarrierCoreUnlocked(static_cast<uint8>(HullTeam)))
+			{
+				for (TPair<int64, FRemoteShipState>& Entry : RemoteShips)
+				{
+					FRemoteShipState& Candidate = Entry.Value;
+					if (Candidate.Team == HullTeam
+						&& Candidate.EntityKind == SpaceArenaAssault::Core
+						&& Candidate.bClientAlive
+						&& !Candidate.bIsFriendly)
+					{
+						Surface = ESurface::UnlockedCoreHull;
+						HitEntityId = Entry.Key;
+						HitState = &Candidate;
+						break;
+					}
+				}
+			}
+		}
 	}
 
 	FVector ObstacleHit = FVector::ZeroVector;
@@ -390,6 +478,12 @@ void ASpaceArenaPawn::UpdateCarrierLaserHits(
 		}
 		break;
 	}
+	case ESurface::UnlockedCoreHull:
+		// Core damage lands on the first enemy hull impact once unlocked; server confirms hitmarkers in ReconcileEntities.
+		LastPlayerBoltHitTargetId = HitEntityId;
+		LastPlayerBoltHitWorldTimeSec = World ? World->GetTimeSeconds() : -10.0;
+		if (MutableGameMode) { MutableGameMode->SpawnCarrierSurfaceImpact(HitPos, HitNormal, false, 0.72f, Seed); }
+		break;
 	case ESurface::EnemyHull:
 		if (MutableGameMode) { MutableGameMode->SpawnCarrierSurfaceImpact(HitPos, HitNormal, false, 0.60f, Seed); }
 		if (Audio && DeflectSoundCooldown <= 0.0f) { Audio->PlayCapitalShipHit(World, false, true); DeflectSoundCooldown = 0.14f; }

@@ -244,6 +244,26 @@ pub unsafe extern "C" fn popgun_client_set_missile_input(client: *mut PopgunClie
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn popgun_client_set_space_shield_cmd(client: *mut PopgunClient, cmd: u8) {
+    if client.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        unsafe { &mut *client }.set_space_shield_cmd(cmd);
+    }));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn popgun_client_set_space_roll(client: *mut PopgunClient, roll_rad: f32) {
+    if client.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        unsafe { &mut *client }.set_space_roll(roll_rad);
+    }));
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn popgun_client_set_fps_input(
     client: *mut PopgunClient,
     move_forward: i8,
@@ -814,6 +834,9 @@ mod pump_tests {
         fw.write_u8(1);
         fw.write_u8(0);
         fw.write_f32(0.0);
+        for _ in 0..4 {
+            fw.write_u8(255);
+        }
         EntityState {
             id,
             data: fw.as_bytes().to_vec(),
