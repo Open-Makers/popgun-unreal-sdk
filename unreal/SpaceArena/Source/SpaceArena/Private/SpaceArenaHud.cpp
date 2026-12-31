@@ -4361,18 +4361,19 @@ namespace
 		float ItemGap,
 		float StripPadX,
 		float Alpha,
-		bool bLeftAccentBar = false
+		bool bLeftAccentBar = false,
+		const FLinearColor& AccentColor = CarrierHudDraw::Mint
 	)
 	{
 		const FLinearColor StripBg(0.012f, 0.025f, 0.040f, 0.74f * Alpha);
 		const FLinearColor StripBorder(0.38f, 0.72f, 0.68f, 0.34f * Alpha);
-		const FLinearColor LabelCol = HudWithAlpha(CarrierHudDraw::MintBright, 0.92f * Alpha);
+		const FLinearColor LabelCol = HudWithAlpha(AccentColor.Equals(CarrierHudDraw::Mint) ? CarrierHudDraw::MintBright : AccentColor, 0.92f * Alpha);
 
 		Hud.DrawRect(StripBg, X, Y, StripW, StripH);
 		HudDrawOutline(Hud, X, Y, StripW, StripH, StripBorder, 1.0f);
 		if (bLeftAccentBar)
 		{
-			Hud.DrawRect(HudWithAlpha(CarrierHudDraw::Mint, Alpha), X, Y, 2.5f, StripH);
+			Hud.DrawRect(HudWithAlpha(AccentColor, Alpha), X, Y, 2.5f, StripH);
 		}
 
 		const float CapH = StripH - 6.0f;
@@ -4408,12 +4409,30 @@ namespace
 	}
 }
 
+namespace
+{
+	bool HudTryGetLockedTarget(const ASpaceArenaPawn* Pawn, FDisplayedRemoteShip& OutTarget)
+	{
+		const int64 LockedId = Pawn->GetLockedTargetId();
+		return LockedId >= 0
+			&& Pawn->TryGetDisplayedRemoteShip(LockedId, OutTarget)
+			&& OutTarget.bAlive
+			&& OutTarget.Hp > 0.0f;
+	}
+
+	bool HudIsSubsystemTargetLocked(const ASpaceArenaPawn* Pawn)
+	{
+		FDisplayedRemoteShip Target;
+		return HudTryGetLockedTarget(Pawn, Target) && SpaceArenaAssault::IsSubsystem(Target.EntityKind);
+	}
+}
+
 void ASpaceArenaHud::DrawKeyHints(
 	const ASpaceArenaPawn* Pawn,
 	UFont* Font,
 	float S,
 	bool bCarrierAssault,
-	bool bSuppressShieldHints,
+	bool bCriticalRingWarning,
 	const FVector2D& HoloOrigin
 )
 {
@@ -4445,72 +4464,97 @@ void ASpaceArenaHud::DrawKeyHints(
 	const float StripPadX = 8.0f * S;
 	const float StripH = 26.0f * S;
 
-	// Permanent bottom-left F1 Controls hint (does not fade).
+	auto DrawStrip = [&](const TArray<FHudKeyHintItem>& Items, float X, float Y, float Alpha, bool bAccent, const FLinearColor& Accent)
 	{
-		TArray<FHudKeyHintItem> ControlsBadge;
-		ControlsBadge.Add(FHudKeyHintItem{ { FString(TEXT("F1")) }, FString(TEXT("CONTROLS")) });
-		const float BadgeW = HudMeasureHintStripWidth(Canvas, HudFont, ControlsBadge, FontPt, KeyPadX, KeyGap, KeyToLabelGap, ItemGap, StripPadX);
-		const float BadgeX = 22.0f * S;
-		const float BadgeY = H - StripH - 12.0f * S;
-		HudDrawHintStrip(*this, Canvas, HudFont, BadgeX, BadgeY, BadgeW, StripH, ControlsBadge, FontPt, KeyPadX, KeyGap, KeyToLabelGap, ItemGap, StripPadX, 1.0f, true);
+		const float StripW = HudMeasureHintStripWidth(Canvas, HudFont, Items, FontPt, KeyPadX, KeyGap, KeyToLabelGap, ItemGap, StripPadX);
+		HudDrawHintStrip(*this, Canvas, HudFont, X, Y, StripW, StripH, Items, FontPt, KeyPadX, KeyGap, KeyToLabelGap, ItemGap, StripPadX, Alpha, bAccent, Accent);
+	};
+	auto MeasureStrip = [&](const TArray<FHudKeyHintItem>& Items)
+	{
+		return HudMeasureHintStripWidth(Canvas, HudFont, Items, FontPt, KeyPadX, KeyGap, KeyToLabelGap, ItemGap, StripPadX);
+	};
+
+	// Persistent legend: the essentials stay on screen so nobody has to memorize the bindings.
+	{
+		const TArray<FHudKeyHintItem> Legend = {
+			{ { FString(TEXT("W/S")) }, FString(TEXT("THROTTLE")) },
+			{ { FString(TEXT("A/D")) }, FString(TEXT("STRAFE")) },
+			{ { FString(TEXT("Q/E")) }, FString(TEXT("ROLL")) },
+			{ { FString(TEXT("SHIFT")) }, FString(TEXT("BOOST")) },
+			{ { FString(TEXT("LMB")) }, FString(TEXT("GUNS")) },
+			{ { FString(TEXT("RMB")) }, FString(TEXT("MISSILE")) },
+			{ { FString(TEXT("H")) }, FString(TEXT("NEAREST TARGET")) },
+			{ { FString(TEXT("F1")) }, FString(TEXT("ALL CONTROLS")) },
+		};
+		const float LegendW = MeasureStrip(Legend);
+		DrawStrip(Legend, FMath::Max(8.0f * S, Cx - LegendW * 0.5f), H - StripH - 10.0f * S, 0.9f, true, CarrierHudDraw::Mint);
 	}
 
-	const float HintAlpha = Pawn->GetKeyHintAlpha();
-	if (HintAlpha <= 0.01f)
-	{
-		return;
-	}
-
-	// Critical out-of-bounds warning takes precedence over fading hints in Arena.
-	if (!bCarrierAssault && Pawn->IsOutOfBounds())
+	if (Pawn->IsLocalDead() || (!bCarrierAssault && Pawn->IsOutOfBounds()))
 	{
 		return;
 	}
 
 	const float WingHintY = Cy + 104.0f * S;
+	FDisplayedRemoteShip Target;
+	const bool bHasTarget = HudTryGetLockedTarget(Pawn, Target);
+	const bool bSubsystemTarget = bHasTarget && SpaceArenaAssault::IsSubsystem(Target.EntityKind);
 
-	// Near throttle (left wing).
+	// Left wing (speed block): match speed while chasing a craft.
+	if (bHasTarget && !bSubsystemTarget && !Pawn->IsMatchingTargetSpeed() && !Pawn->IsAutoMatchSpeed())
 	{
-		TArray<FHudKeyHintItem> ThrottleItems;
-		ThrottleItems.Add(FHudKeyHintItem{ { FString(TEXT("W")), FString(TEXT("S")) }, FString(TEXT("THROTTLE")) });
-		ThrottleItems.Add(FHudKeyHintItem{ { FString(TEXT("X")) }, FString(TEXT("STOP · HOLD")) });
-		const float StripW = HudMeasureHintStripWidth(Canvas, HudFont, ThrottleItems, FontPt, KeyPadX, KeyGap, KeyToLabelGap, ItemGap, StripPadX);
-		const float StripX = FMath::Max(16.0f * S, Cx - 262.0f * S - StripW);
-		HudDrawHintStrip(*this, Canvas, HudFont, StripX, WingHintY, StripW, StripH, ThrottleItems, FontPt, KeyPadX, KeyGap, KeyToLabelGap, ItemGap, StripPadX, HintAlpha);
+		const TArray<FHudKeyHintItem> Items = { { { FString(TEXT("M")) }, FString(TEXT("MATCH SPEED")) } };
+		DrawStrip(Items, FMath::Max(16.0f * S, Cx - 262.0f * S - MeasureStrip(Items)), WingHintY, 1.0f, true, CarrierHudDraw::Mint);
 	}
 
-	// Near weapons (right wing).
+	// Right wing (weapons block): fire cue once locked, target pickers when nothing is selected.
+	if (Pawn->IsMissileLocked())
 	{
-		TArray<FHudKeyHintItem> WeaponItems;
-		WeaponItems.Add(FHudKeyHintItem{ { FString(TEXT("LMB")) }, FString(TEXT("GUNS")) });
-		WeaponItems.Add(FHudKeyHintItem{ { FString(TEXT("RMB")) }, FString(TEXT("MISSILE / TORPEDO")) });
-		const float StripW = HudMeasureHintStripWidth(Canvas, HudFont, WeaponItems, FontPt, KeyPadX, KeyGap, KeyToLabelGap, ItemGap, StripPadX);
-		const float StripX = FMath::Min(W - StripW - 16.0f * S, Cx + 262.0f * S);
-		HudDrawHintStrip(*this, Canvas, HudFont, StripX, WingHintY, StripW, StripH, WeaponItems, FontPt, KeyPadX, KeyGap, KeyToLabelGap, ItemGap, StripPadX, HintAlpha);
+		const TArray<FHudKeyHintItem> Items = { { { FString(TEXT("RMB")) }, FString(TEXT("FIRE MISSILE")) } };
+		DrawStrip(Items, FMath::Min(W - MeasureStrip(Items) - 16.0f * S, Cx + 262.0f * S), WingHintY, 1.0f, true, CarrierHudDraw::WarnAmber);
+	}
+	else if (!bHasTarget)
+	{
+		const TArray<FHudKeyHintItem> Items = {
+			{ { FString(TEXT("H")) }, FString(TEXT("NEAREST HOSTILE")) },
+			{ { FString(TEXT("Y")) }, FString(TEXT("TARGET IN RETICLE")) },
+		};
+		DrawStrip(Items, FMath::Min(W - MeasureStrip(Items) - 16.0f * S, Cx + 262.0f * S), WingHintY, 1.0f, false, CarrierHudDraw::Mint);
 	}
 
-	if (bCarrierAssault)
+	if (!bCarrierAssault)
 	{
-		// Under shield display (suppressed when critical shield/hull warnings are shown).
-		if (!bSuppressShieldHints)
-		{
-			TArray<FHudKeyHintItem> ShieldItems;
-			ShieldItems.Add(FHudKeyHintItem{ { FString(TEXT("ARROWS")) }, FString(TEXT("SHIELDS")) });
-			ShieldItems.Add(FHudKeyHintItem{ { FString(TEXT("BACKSPACE")) }, FString(TEXT("EQUALIZE")) });
-			const float StripW = HudMeasureHintStripWidth(Canvas, HudFont, ShieldItems, FontPt, KeyPadX, KeyGap, KeyToLabelGap, ItemGap, StripPadX);
-			const float ShieldHintY = Cy + 162.0f * S + 70.0f * S + 26.0f * S;
-			HudDrawHintStrip(*this, Canvas, HudFont, Cx - StripW * 0.5f, ShieldHintY, StripW, StripH, ShieldItems, FontPt, KeyPadX, KeyGap, KeyToLabelGap, ItemGap, StripPadX, HintAlpha);
-		}
+		return;
+	}
 
-		// Above enemy carrier schematic (reserved by SchematicRect.MinY padding while visible).
-		{
-			TArray<FHudKeyHintItem> SubItems;
-			SubItems.Add(FHudKeyHintItem{ { FString(TEXT("R")) }, FString(TEXT("NEXT SUBSYSTEM")) });
-			const float StripW = HudMeasureHintStripWidth(Canvas, HudFont, SubItems, FontPt, KeyPadX, KeyGap, KeyToLabelGap, ItemGap, StripPadX);
-			const float SubHintX = FMath::Clamp(HoloOrigin.X, 16.0f * S, W - StripW - 16.0f * S);
-			const float SubHintY = FMath::Max(16.0f * S, HoloOrigin.Y - StripH - 8.0f * S);
-			HudDrawHintStrip(*this, Canvas, HudFont, SubHintX, SubHintY, StripW, StripH, SubItems, FontPt, KeyPadX, KeyGap, KeyToLabelGap, ItemGap, StripPadX, HintAlpha);
-		}
+	if (Pawn->GetMissileWarningTimer() > 0.01f)
+	{
+		const TArray<FHudKeyHintItem> Items = { { { FString(TEXT("B")) }, FString(TEXT("TARGET THREAT")) } };
+		DrawStrip(Items, Cx - MeasureStrip(Items) * 0.5f, Cy - 318.0f * S, 1.0f, true, CarrierHudDraw::WarnAmber);
+	}
+
+	float ShieldQuads[4] = {};
+	const bool bShieldsDamaged = Pawn->GetOwnShieldQuads(ShieldQuads)
+		&& FMath::Min(FMath::Min(ShieldQuads[0], ShieldQuads[1]), FMath::Min(ShieldQuads[2], ShieldQuads[3])) < 0.7f;
+	if (bShieldsDamaged)
+	{
+		const TArray<FHudKeyHintItem> Items = {
+			{ { FString(TEXT("ARROWS")) }, FString(TEXT("SHIELDS")) },
+			{ { FString(TEXT("BACKSPACE")) }, FString(TEXT("EQUALIZE")) },
+		};
+		// Drop below the SHIELD DOWN / HULL CRITICAL lines instead of covering them.
+		const float ShieldHintY = Cy + 258.0f * S + (bCriticalRingWarning ? 48.0f * S : 0.0f);
+		DrawStrip(Items, Cx - MeasureStrip(Items) * 0.5f, ShieldHintY, 1.0f, false, CarrierHudDraw::Mint);
+	}
+
+	// Above the enemy carrier schematic (space reserved by SchematicHintPad).
+	if (bSubsystemTarget)
+	{
+		const TArray<FHudKeyHintItem> Items = { { { FString(TEXT("R")) }, FString(TEXT("NEXT SUBSYSTEM")) } };
+		const float StripW = MeasureStrip(Items);
+		const float SubHintX = FMath::Clamp(HoloOrigin.X, 16.0f * S, W - StripW - 16.0f * S);
+		const float SubHintY = FMath::Max(16.0f * S, HoloOrigin.Y - StripH - 8.0f * S);
+		DrawStrip(Items, SubHintX, SubHintY, 1.0f, false, CarrierHudDraw::Mint);
 	}
 }
 
@@ -4861,7 +4905,7 @@ void ASpaceArenaHud::DrawCarrierAssaultFlightHud(
 	const float HoloX = W - HoloW - 56.0f * S;
 	const float HoloY = H - HoloH - 42.0f * S;
 	// Reserve vertical space above the schematic while the [R] NEXT SUBSYSTEM hint is visible.
-	const float SchematicHintPad = (Pawn->GetKeyHintAlpha() > 0.01f) ? (40.0f * S) : 0.0f;
+	const float SchematicHintPad = HudIsSubsystemTargetLocked(Pawn) ? (40.0f * S) : 0.0f;
 	const FHudRect SchematicRect{ HoloX - 14.0f * S, HoloY - 12.0f * S - SchematicHintPad, HoloX + HoloW + 14.0f * S, HoloY + HoloH + 12.0f * S };
 
 	// -------------------------------------------------------------------------
@@ -4880,6 +4924,9 @@ void ASpaceArenaHud::DrawCarrierAssaultFlightHud(
 	FDisplayedRemoteShip LockedTargetDisp;
 	FVector2D LockedTargetScreen = FVector2D::ZeroVector;
 	FString LockedTargetName;
+	bool bLockedTargetSeen = false;
+	FVector LockedTargetWorldPos = FVector::ZeroVector;
+	FString LockedTargetArrowName;
 
 	auto ResolveSubsystemLabel = [&](const FDisplayedRemoteShip& Sub) -> FString
 	{
@@ -4947,6 +4994,13 @@ void ASpaceArenaHud::DrawCarrierAssaultFlightHud(
 				Cand.DistCm = DistCm;
 				ObjectiveCandidates.Add(Cand);
 			}
+		}
+
+		if (bIsLocked)
+		{
+			bLockedTargetSeen = true;
+			LockedTargetWorldPos = Disp.PositionCm;
+			LockedTargetArrowName = IsSubsystem(Disp.EntityKind) ? ResolveSubsystemLabel(Disp) : Pawn->GetRemoteShipDisplayName(Entity.Id).ToUpper();
 		}
 
 		if (bIsLocked && IsSubsystem(Disp.EntityKind) && Disp.Team == EnemyTeam)
@@ -5135,63 +5189,74 @@ void ASpaceArenaHud::DrawCarrierAssaultFlightHud(
 		DrawSegmentedBar(*this, LabelPos.X + 2.0f * S, UnderlineY + 3.5f * S, CalloutW - 4.0f * S, 4.5f * S, 12, HpFrac, CritRed, FLinearColor(0.35f, 0.45f, 0.48f, 0.35f), 2.0f * S);
 	}
 
-	// Off-screen edge arrow for current objective (nearest enemy shield gen, exposed core, or fallback outer subsystem).
+	// Off-screen edge arrows: the locked target (red) and the current objective (nearest enemy shield gen,
+	// exposed core, or fallback outer subsystem).
+	auto DrawOffscreenArrow = [&](const FVector& WorldPos, const FLinearColor& Col, const FString& Label, float Size)
+	{
+		const FVector Delta = WorldPos - CamLoc;
+		const bool bInFront = FVector::DotProduct(CamFwd, Delta) > 0.0f;
+		const FVector Proj = bInFront ? Canvas->Project(WorldPos) : FVector::ZeroVector;
+		const float EdgePad = 42.0f * S;
+		if (bInFront && Proj.X >= EdgePad && Proj.X <= W - EdgePad && Proj.Y >= EdgePad && Proj.Y <= H - EdgePad)
+		{
+			return;
+		}
+		const FVector Local = CamTransform.InverseTransformVectorNoScale(Delta);
+		FVector2D Dir(static_cast<float>(Local.Y), static_cast<float>(-Local.Z));
+		if (!Dir.Normalize())
+		{
+			Dir = FVector2D(0.0f, -1.0f);
+		}
+
+		const float SafeMinX = 48.0f * S;
+		const float SafeMaxX = W - 48.0f * S;
+		const float SafeMinY = (bAnyCoreExposed ? 122.0f : 110.0f) * S;
+		const float SafeMaxY = H - 64.0f * S;
+		float RayT = TNumericLimits<float>::Max();
+		if (Dir.X > 1e-4f)       { RayT = FMath::Min(RayT, (SafeMaxX - Cx) / Dir.X); }
+		else if (Dir.X < -1e-4f) { RayT = FMath::Min(RayT, (SafeMinX - Cx) / Dir.X); }
+		if (Dir.Y > 1e-4f)       { RayT = FMath::Min(RayT, (SafeMaxY - Cy) / Dir.Y); }
+		else if (Dir.Y < -1e-4f) { RayT = FMath::Min(RayT, (SafeMinY - Cy) / Dir.Y); }
+
+		const FVector2D Edge(
+			FMath::Clamp(Cx + Dir.X * FMath::Max(0.0f, RayT), SafeMinX, SafeMaxX),
+			FMath::Clamp(Cy + Dir.Y * FMath::Max(0.0f, RayT), SafeMinY, SafeMaxY)
+		);
+		const FVector2D Perp(-Dir.Y, Dir.X);
+		const float ArrowLen = 12.0f * S * Size;
+		const float ArrowWing = 7.0f * S * Size;
+		const FVector2D ArrowTip = Edge + Dir * (ArrowLen * 0.5f);
+		const FVector2D ArrowLeft = Edge - Dir * (ArrowLen * 0.5f) + Perp * ArrowWing;
+		const FVector2D ArrowRight = Edge - Dir * (ArrowLen * 0.5f) - Perp * ArrowWing;
+		DrawLine(ArrowLeft.X, ArrowLeft.Y, ArrowTip.X, ArrowTip.Y, Col, 2.2f * S * Size);
+		DrawLine(ArrowRight.X, ArrowRight.Y, ArrowTip.X, ArrowTip.Y, Col, 2.2f * S * Size);
+		DrawDiamondOutline(*this, Edge.X - Dir.X * 10.0f * S * Size, Edge.Y - Dir.Y * 10.0f * S * Size, 4.5f * S * Size, Col, 1.4f * S);
+
+		const FVector2D LblPos = Edge - Dir * 28.0f * S * Size;
+		const float LblX = FMath::Clamp(LblPos.X, 72.0f * S, W - 72.0f * S);
+		const float LblY = FMath::Clamp(LblPos.Y - 7.0f * S, SafeMinY, SafeMaxY - 14.0f * S);
+		DrawHudText(Canvas, HudFont, Label, LblX, LblY, 11.0f * S, FName(TEXT("SemiBold")), Col, EAlignH::Center);
+	};
+
+	if (bLockedTargetSeen && !bHasLockedTargetForCallout)
+	{
+		const float LockedDistKm = FVector::Distance(LockedTargetWorldPos, CamLoc) / 100000.0f;
+		DrawOffscreenArrow(LockedTargetWorldPos, CritRed, FString::Printf(TEXT("%s %.1f KM"), *LockedTargetArrowName, LockedDistKm), 1.4f);
+	}
+
 	if (!Battle.bRoundOver)
 	{
-		if (const FHudObjectiveCandidate* CurrentObj = HudSelectCurrentObjective(ObjectiveCandidates, bEnemyCoreUnlocked))
+		const FHudObjectiveCandidate* CurrentObj = HudSelectCurrentObjective(ObjectiveCandidates, bEnemyCoreUnlocked);
+		if (CurrentObj && !(bLockedTargetSeen && CurrentObj->EntityId == LockedId))
 		{
-			const FVector ObjDelta = CurrentObj->PositionCm - CamLoc;
-			const bool bObjInFront = FVector::DotProduct(CamFwd, ObjDelta) > 0.0f;
-			const FVector ObjProj = bObjInFront ? Canvas->Project(CurrentObj->PositionCm) : FVector::ZeroVector;
-			const float ObjEdgePad = 42.0f * S;
-			const bool bObjOnScreen = bObjInFront
-				&& ObjProj.X >= ObjEdgePad && ObjProj.X <= W - ObjEdgePad
-				&& ObjProj.Y >= ObjEdgePad && ObjProj.Y <= H - ObjEdgePad;
-
-			if (!bObjOnScreen)
-			{
-				const FVector ObjLocal = CamTransform.InverseTransformVectorNoScale(ObjDelta);
-				FVector2D ObjDir(static_cast<float>(ObjLocal.Y), static_cast<float>(-ObjLocal.Z));
-				if (!ObjDir.Normalize())
-				{
-					ObjDir = FVector2D(0.0f, -1.0f);
-				}
-
-				const float ObjSafeMinX = 48.0f * S;
-				const float ObjSafeMaxX = W - 48.0f * S;
-				const float ObjSafeMinY = (bAnyCoreExposed ? 122.0f : 110.0f) * S;
-				const float ObjSafeMaxY = H - 64.0f * S;
-				float ObjRayT = TNumericLimits<float>::Max();
-				if (ObjDir.X > 1e-4f)       { ObjRayT = FMath::Min(ObjRayT, (ObjSafeMaxX - Cx) / ObjDir.X); }
-				else if (ObjDir.X < -1e-4f) { ObjRayT = FMath::Min(ObjRayT, (ObjSafeMinX - Cx) / ObjDir.X); }
-				if (ObjDir.Y > 1e-4f)       { ObjRayT = FMath::Min(ObjRayT, (ObjSafeMaxY - Cy) / ObjDir.Y); }
-				else if (ObjDir.Y < -1e-4f) { ObjRayT = FMath::Min(ObjRayT, (ObjSafeMinY - Cy) / ObjDir.Y); }
-
-				const FVector2D ObjEdge(
-					FMath::Clamp(Cx + ObjDir.X * FMath::Max(0.0f, ObjRayT), ObjSafeMinX, ObjSafeMaxX),
-					FMath::Clamp(Cy + ObjDir.Y * FMath::Max(0.0f, ObjRayT), ObjSafeMinY, ObjSafeMaxY)
-				);
-				const FVector2D ObjPerp(-ObjDir.Y, ObjDir.X);
-				const FLinearColor ObjArrowCol = (CurrentObj->Kind == Core) ? CritRed : WarnAmber;
-				const float ArrowLen = 12.0f * S;
-				const float ArrowWing = 7.0f * S;
-				const FVector2D ArrowTip = ObjEdge + ObjDir * (ArrowLen * 0.5f);
-				const FVector2D ArrowLeft = ObjEdge - ObjDir * (ArrowLen * 0.5f) + ObjPerp * ArrowWing;
-				const FVector2D ArrowRight = ObjEdge - ObjDir * (ArrowLen * 0.5f) - ObjPerp * ArrowWing;
-
-				DrawLine(ArrowLeft.X, ArrowLeft.Y, ArrowTip.X, ArrowTip.Y, ObjArrowCol, 2.2f * S);
-				DrawLine(ArrowRight.X, ArrowRight.Y, ArrowTip.X, ArrowTip.Y, ObjArrowCol, 2.2f * S);
-				DrawDiamondOutline(*this, ObjEdge.X - ObjDir.X * 10.0f * S, ObjEdge.Y - ObjDir.Y * 10.0f * S, 4.5f * S, ObjArrowCol, 1.4f * S);
-
-				const TCHAR* ObjTag = (CurrentObj->Kind == Core)
-					? TEXT("CORE")
-					: ((CurrentObj->Kind == ShieldGen) ? TEXT("SHIELD GEN") : TEXT("OBJECTIVE"));
-				const FString ObjDistTxt = FString::Printf(TEXT("%s %.1f KM"), ObjTag, CurrentObj->DistCm / 100000.0f);
-				const FVector2D ObjLblPos = ObjEdge - ObjDir * 28.0f * S;
-				const float ObjLblX = FMath::Clamp(ObjLblPos.X, 72.0f * S, W - 72.0f * S);
-				const float ObjLblY = FMath::Clamp(ObjLblPos.Y - 7.0f * S, ObjSafeMinY, ObjSafeMaxY - 14.0f * S);
-				DrawHudText(Canvas, HudFont, ObjDistTxt, ObjLblX, ObjLblY, 11.0f * S, FName(TEXT("SemiBold")), ObjArrowCol, EAlignH::Center);
-			}
+			const TCHAR* ObjTag = (CurrentObj->Kind == Core)
+				? TEXT("CORE")
+				: ((CurrentObj->Kind == ShieldGen) ? TEXT("SHIELD GEN") : TEXT("OBJECTIVE"));
+			DrawOffscreenArrow(
+				CurrentObj->PositionCm,
+				(CurrentObj->Kind == Core) ? CritRed : WarnAmber,
+				FString::Printf(TEXT("%s %.1f KM"), ObjTag, CurrentObj->DistCm / 100000.0f),
+				1.0f);
 		}
 	}
 

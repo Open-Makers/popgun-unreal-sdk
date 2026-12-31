@@ -113,7 +113,6 @@ public:
 	const FString& GetPilotName() const { return PilotName; }
 	bool IsTelemetryVisible() const { return bShowTelemetry; }
 	bool IsControlsOverlayVisible() const { return bShowControlsOverlay; }
-	float GetKeyHintAlpha() const;
 	bool IsMouseCaptured() const { return bMouseCaptured; }
 	uint64 GetMacMouseEventCount() const;
 	FVector2D GetLastConsumedMouseDelta() const { return LastConsumedMouseDelta; }
@@ -295,6 +294,7 @@ private:
 		float MaxHp = 100.0f;
 		float MaxShield = 100.0f;
 		float NextDamageSparkTime = 0.0f;
+		float NextDamageSmokeTime = 0.0f;
 		uint8 DockPhase = SpaceArenaDock::DockPhaseNone;
 		float GearAlpha = 0.0f;
 		float GearSettleMaxCm = 0.0f;
@@ -342,6 +342,15 @@ private:
 		float Age = 0.0f;
 		float Lifetime = 0.65f;
 		float MaxScale = 18.0f;
+	};
+
+	struct FCarrierDeathSequence
+	{
+		FVector CoreCm = FVector::ZeroVector;
+		TArray<FVector> BlastPointsCm;
+		float ElapsedSec = 0.0f;
+		float NextBlastSec = 0.0f;
+		bool bFinalBlastDone = false;
 	};
 
 	void LoadUserPreferences();
@@ -397,7 +406,10 @@ private:
 	void TryFireHomingMissile();
 	void UpdateHomingMissiles(float DeltaSeconds);
 	void SpawnHitSparks(const FVector& LocationCm, const FLinearColor& Color, int32 Count = 8);
-	void SpawnExplosionVfx(const FVector& LocationCm, const FLinearColor& CoreColor);
+	void EmitSubsystemDamagePlume(FRemoteShipState& State, const FPopgunEntity& Entity, const AActor& SubsystemActor, double NowSec);
+	void SpawnExplosionVfx(const FVector& LocationCm, const FLinearColor& CoreColor, float Size = 1.0f);
+	void StartCarrierDeathSequence(int32 Team, const FVector& CoreCm);
+	void StepCarrierDeathSequence(float DeltaSeconds);
 	void UpdateTransientVfx(float DeltaSeconds);
 	void ReconcileEntities(float DeltaSeconds);
 	void UpdateAssaultState(const TArray<FPopgunEntity>& Entities, float DeltaSeconds);
@@ -482,6 +494,7 @@ private:
 	TArray<FHomingMissileState> ActiveMissiles;
 	TArray<FSparkParticleState> ActiveSparks;
 	TArray<FShockwaveState> ActiveShockwaves;
+	TOptional<FCarrierDeathSequence> CarrierDeath;
 
 	struct FPlasmaBoltPoolSlot
 	{
@@ -664,7 +677,6 @@ private:
 	bool bMenuVisible = true;
 	bool bHasLocalPosition = false;
 	bool bWasConnected = false;
-	float KeyHintElapsedSec = 0.0f;
 
 	FVector2D LastConsumedMouseDelta = FVector2D::ZeroVector;
 #if PLATFORM_MAC

@@ -1,4 +1,5 @@
 #include "SpaceArenaPawn.h"
+#include "Camera/CameraComponent.h"
 #include "Engine/World.h"
 #include "PopgunClientComponent.h"
 #include "PopgunTypes.h"
@@ -152,6 +153,74 @@ void ASpaceArenaPawn::RegisterHitFeedback(SpaceArenaAssault::EHitFeedback Kind, 
 	if (Kind != SpaceArenaAssault::EHitFeedback::DeflectedArmor)
 	{
 		HitmarkerAlpha = 1.0f;
+	}
+}
+
+void ASpaceArenaPawn::StartCarrierDeathSequence(int32 Team, const FVector& CoreCm)
+{
+	FCarrierDeathSequence Sequence;
+	Sequence.CoreCm = CoreCm;
+	for (const TPair<int64, FRemoteShipState>& Entry : RemoteShips)
+	{
+		const FRemoteShipState& State = Entry.Value;
+		if (State.Team == Team && SpaceArenaAssault::IsOuterSubsystem(State.EntityKind) && State.Actor.IsValid())
+		{
+			Sequence.BlastPointsCm.Add(State.Actor->GetActorLocation());
+		}
+	}
+	CarrierDeath = MoveTemp(Sequence);
+}
+
+// Secondary blasts race across the hull with a quickening rhythm, then the reactor goes up in one huge flash.
+void ASpaceArenaPawn::StepCarrierDeathSequence(float DeltaSeconds)
+{
+	if (!CarrierDeath.IsSet())
+	{
+		return;
+	}
+	constexpr float FinalBlastSec = 3.6f;
+	constexpr float SequenceEndSec = FinalBlastSec + 3.0f;
+	FCarrierDeathSequence& Sequence = CarrierDeath.GetValue();
+	Sequence.ElapsedSec += DeltaSeconds;
+	UWorld* World = GetWorld();
+	USpaceArenaAudioSubsystem* Audio = World ? USpaceArenaAudioSubsystem::Get(World) : nullptr;
+	auto ShakeFrom = [this](const FVector& BlastCm, float Strength)
+	{
+		const float Falloff = FMath::Clamp(1.0f - FVector::Dist(GetActorLocation(), BlastCm) / 400000.0f, 0.2f, 1.0f);
+		CameraShake = FMath::Min(1.0f, CameraShake + Strength * Falloff);
+	};
+
+	while (Sequence.NextBlastSec < FinalBlastSec && Sequence.ElapsedSec >= Sequence.NextBlastSec)
+	{
+		const FVector Base = Sequence.BlastPointsCm.Num() > 0
+			? Sequence.BlastPointsCm[FMath::RandHelper(Sequence.BlastPointsCm.Num())]
+			: Sequence.CoreCm;
+		const FVector BlastCm = Base + FMath::VRand() * FMath::FRandRange(0.0f, 4000.0f);
+		SpawnExplosionVfx(BlastCm, FLinearColor(1.0f, 0.5f, 0.15f), FMath::FRandRange(6.0f, 10.0f));
+		if (Audio)
+		{
+			Audio->PlayExplosion3D(World, BlastCm, false);
+		}
+		ShakeFrom(BlastCm, 0.2f);
+		Sequence.NextBlastSec += FMath::Lerp(0.45f, 0.12f, Sequence.NextBlastSec / FinalBlastSec);
+	}
+
+	if (!Sequence.bFinalBlastDone && Sequence.ElapsedSec >= FinalBlastSec)
+	{
+		Sequence.bFinalBlastDone = true;
+		SpawnExplosionVfx(Sequence.CoreCm, FLinearColor(1.0f, 0.4f, 0.1f), 22.0f);
+		SpawnExplosionVfx(Sequence.CoreCm, FLinearColor(1.0f, 0.85f, 0.55f), 36.0f);
+		if (Audio)
+		{
+			// 2D so the reactor blast is heard across the whole battlefield.
+			Audio->PlayExplosion3D(World, Sequence.CoreCm, true);
+		}
+		ShakeFrom(Sequence.CoreCm, 1.0f);
+	}
+
+	if (Sequence.ElapsedSec >= SequenceEndSec)
+	{
+		CarrierDeath.Reset();
 	}
 }
 
@@ -453,7 +522,7 @@ void ASpaceArenaPawn::UpdateCarrierLaserHits(
 	bOutHit = true;
 	const FVector HitPos = PrevPos + Dir * BestT;
 	InOutNextPos = HitPos;
-	const uint32 Seed = static_cast<uint32>(GFrameCounter);
+	const uint32 Seed = static_cast<uint32>(GFrameCounter) ^ GetTypeHash(HitPos);
 
 	using SpaceArenaAssault::EHitFeedback;
 	switch (Surface)
@@ -474,7 +543,7 @@ void ASpaceArenaPawn::UpdateCarrierLaserHits(
 		}
 		else
 		{
-			if (MutableGameMode) { MutableGameMode->SpawnCarrierSurfaceImpact(HitPos, -Dir, false, 0.50f, Seed); }
+			SpawnHitSparks(HitPos, FLinearColor(1.0f, 0.62f, 0.22f), 6);
 		}
 		break;
 	}
@@ -494,5 +563,49 @@ void ASpaceArenaPawn::UpdateCarrierLaserHits(
 	default:
 		SpawnHitSparks(HitPos, Bolt.Color, 4);
 		break;
+	}
+}
+
+// Damaged subsystems smoke below 50% HP, also burn below 25%, and wrecks keep burning (emission thins with camera distance)
+void ASpaceArenaPawn::EmitSubsystemDamagePlume(FRemoteShipState& State, const FPopgunEntity& Entity, const AActor& SubsystemActor, double NowSec)
+{
+	const bool bWreck = !State.bClientAlive;
+	const float HpFrac = State.MaxHp > 0.0f ? State.ClientHp / State.MaxHp : 1.0f;
+	if (!bWreck && HpFrac >= 0.5f)
+	{
+		return;
+	}
+	UWorld* World = GetWorld();
+	ASpaceArenaGameMode* GameMode = World ? Cast<ASpaceArenaGameMode>(World->GetAuthGameMode()) : nullptr;
+	if (!GameMode || !Camera)
+	{
+		return;
+	}
+	const FVector ActorPos = SubsystemActor.GetActorLocation();
+	const float CameraDistCm = static_cast<float>(FVector::Dist(ActorPos, Camera->GetComponentLocation()));
+	constexpr float MaxPlumeDistCm = 80000.0f;
+	if (CameraDistCm > MaxPlumeDistCm)
+	{
+		return;
+	}
+	const float IntervalScale = FMath::Max(1.0f, CameraDistCm / 25000.0f);
+	const FVector Normal = (Entity.Character == SpaceArenaAssault::Engine)
+		? SubsystemActor.GetActorForwardVector()
+		: (Entity.Character == SpaceArenaAssault::Turret
+			? SpaceArenaAssault::TurretOutwardNormal(Entity.Team, ActorPos.Z)
+			: (Entity.Character == SpaceArenaAssault::ShieldGen
+				? SpaceArenaAssault::ShieldGenOutwardNormal(Entity.Team, ActorPos)
+				: FVector::UpVector));
+	const FVector Origin = ActorPos + Normal * (SpaceArenaAssault::HitRadiusCm(Entity.Character) * 0.6f);
+	const uint32 Seed = HashCombine(GetTypeHash(Entity.Id), static_cast<uint32>(GFrameCounter));
+	if ((bWreck || HpFrac < 0.25f) && NowSec >= State.NextDamageSparkTime)
+	{
+		State.NextDamageSparkTime = static_cast<float>(NowSec) + (bWreck ? 0.2f : 0.09f) * IntervalScale;
+		GameMode->SpawnCarrierDamagePlume(Origin, Normal, true, Seed);
+	}
+	if (NowSec >= State.NextDamageSmokeTime)
+	{
+		State.NextDamageSmokeTime = static_cast<float>(NowSec) + (bWreck ? 0.6f : 0.3f) * IntervalScale;
+		GameMode->SpawnCarrierDamagePlume(Origin, Normal, false, Seed ^ 0x9e3779b9u);
 	}
 }

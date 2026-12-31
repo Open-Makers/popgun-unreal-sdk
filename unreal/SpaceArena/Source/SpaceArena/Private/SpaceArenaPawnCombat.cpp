@@ -1794,9 +1794,11 @@ void ASpaceArenaPawn::UpdateMissileLockAndRack(float DeltaSeconds)
 		}
 	}
 
-	// If current target is not lock-eligible (and not manually pinned via R/T/H), auto-switch to any hostile under the reticle
+	// If current target is not lock-eligible (and not manually pinned via R/T/H), auto-switch to any hostile under the reticle.
+	// A live craft target is never stolen (FS2): subsystems near the reticle used to grab fighters every frame.
 	bool bEligible = IsSelectedTargetMissileLockEligible();
-	if (!bEligible && !bManualTargetPinned && !bLocalDead && bHasLocalPosition && IsFiniteVector(LocalPos))
+	const bool bCraftTarget = TargetState && !SpaceArenaAssault::IsSubsystem(TargetState->EntityKind);
+	if (!bEligible && !bManualTargetPinned && !bCraftTarget && !bLocalDead && bHasLocalPosition && IsFiniteVector(LocalPos))
 	{
 		const bool bCarriers = IsCarriersAssault();
 		const ASpaceArenaGameMode* GameMode = World ? Cast<ASpaceArenaGameMode>(World->GetAuthGameMode()) : nullptr;
@@ -2377,7 +2379,7 @@ void ASpaceArenaPawn::SpawnHitSparks(const FVector& LocationCm, const FLinearCol
 	}
 }
 
-void ASpaceArenaPawn::SpawnExplosionVfx(const FVector& LocationCm, const FLinearColor& CoreColor)
+void ASpaceArenaPawn::SpawnExplosionVfx(const FVector& LocationCm, const FLinearColor& CoreColor, float Size)
 {
 	UWorld* World = GetWorld();
 	const USpaceArenaVisualAssets* Assets = GetDefault<USpaceArenaVisualAssets>();
@@ -2411,7 +2413,7 @@ void ASpaceArenaPawn::SpawnExplosionVfx(const FVector& LocationCm, const FLinear
 			Comp->SetStaticMesh(Assets->SphereMesh);
 			Comp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 			Comp->SetCastShadow(false);
-			Comp->SetRelativeScale3D(FVector(3.8f));
+			Comp->SetRelativeScale3D(FVector(3.8f * Size));
 			UMaterialInstanceDynamic* CoreMat = (CoreColor.B > CoreColor.R) ? ShieldSparkMat.Get() : HullSparkMat.Get();
 			if (CoreMat)
 			{
@@ -2425,8 +2427,8 @@ void ASpaceArenaPawn::SpawnExplosionVfx(const FVector& LocationCm, const FLinear
 			Core.Actor = CoreActor;
 			Core.PositionCm = LocationCm;
 			Core.VelocityCm = FVector::ZeroVector;
-			Core.InitialScale = 4.2f;
-			Core.Lifetime = 0.50f;
+			Core.InitialScale = 4.2f * Size;
+			Core.Lifetime = 0.50f * FMath::Sqrt(Size);
 			ActiveSparks.Add(Core);
 		}
 	}
@@ -2476,8 +2478,8 @@ void ASpaceArenaPawn::SpawnExplosionVfx(const FVector& LocationCm, const FLinear
 			FShockwaveState Wave;
 			Wave.Actor = RingActor;
 			Wave.Material = RingMat;
-			Wave.Lifetime = 0.70f;
-			Wave.MaxScale = 26.0f;
+			Wave.Lifetime = 0.70f * FMath::Sqrt(Size);
+			Wave.MaxScale = 26.0f * Size;
 			ActiveShockwaves.Add(Wave);
 		}
 	}
@@ -2507,7 +2509,7 @@ void ASpaceArenaPawn::SpawnExplosionVfx(const FVector& LocationCm, const FLinear
 			Comp->SetStaticMesh(Assets->SphereMesh);
 			Comp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 			Comp->SetCastShadow(false);
-			const float InitScale = FMath::FRandRange(0.45f, 0.85f);
+			const float InitScale = FMath::FRandRange(0.45f, 0.85f) * Size;
 			Comp->SetRelativeScale3D(FVector(InitScale));
 			if (EmberMat)
 			{
@@ -2520,9 +2522,9 @@ void ASpaceArenaPawn::SpawnExplosionVfx(const FVector& LocationCm, const FLinear
 			FSparkParticleState Ember;
 			Ember.Actor = EmberActor;
 			Ember.PositionCm = LocationCm;
-			Ember.VelocityCm = FMath::VRand() * FMath::FRandRange(1200.0f, 3400.0f);
+			Ember.VelocityCm = FMath::VRand() * FMath::FRandRange(1200.0f, 3400.0f) * Size;
 			Ember.InitialScale = InitScale;
-			Ember.Lifetime = FMath::FRandRange(0.55f, 0.75f);
+			Ember.Lifetime = FMath::FRandRange(0.55f, 0.75f) * FMath::Sqrt(Size);
 			ActiveSparks.Add(Ember);
 		}
 	}
@@ -2531,6 +2533,7 @@ void ASpaceArenaPawn::SpawnExplosionVfx(const FVector& LocationCm, const FLinear
 void ASpaceArenaPawn::UpdateTransientVfx(float DeltaSeconds)
 {
 	UpdatePlasmaImpactPool(DeltaSeconds);
+	StepCarrierDeathSequence(DeltaSeconds);
 
 	for (int32 Index = ActiveSparks.Num() - 1; Index >= 0; --Index)
 	{

@@ -99,6 +99,8 @@ public:
 		const FLinearColor& HaloColor,
 		float Intensity = 0.55f
 	);
+	// Null when M_FireVolume has not been imported (no opaque fallback for translucent fire)
+	static UMaterialInstanceDynamic* CreateFireVolumeMaterial(UObject* Outer);
 	static UMaterialInstanceDynamic* CreateHollowRingMaterial(
 		UObject* Outer,
 		const FLinearColor& Color,

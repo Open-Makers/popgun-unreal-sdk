@@ -46,7 +46,6 @@ namespace SpaceArenaAssault
 		constexpr float TurretMuzzleFlashPeakIntensity = 4.5f;
 
 		const FLinearColor TurretHeatColor(1.0f, 0.076f, 0.007f);
-		const FLinearColor SubsystemFireColor(1.0f, 0.15f, 0.009f);
 
 		struct FShieldBreathKey
 		{
@@ -740,10 +739,6 @@ namespace SpaceArenaAssault
 				}
 			}
 
-			OutVisual.Fire = AddEmissivePart(
-				Actor, DeckMount, Assets->ConeMesh, SubsystemFireColor, 3.5f,
-				FVector(3.0f, 3.0f, 6.0f), FRotator::ZeroRotator, FVector(-500.0f, 300.0f, 1100.0f)
-			);
 			OutVisual.WreckMat.Reset(CreateDarkWreckMaterial(Actor));
 		}
 		else if (Kind == Turret)
@@ -843,10 +838,6 @@ namespace SpaceArenaAssault
 				}
 			}
 
-			OutVisual.Fire = AddEmissivePart(
-				Actor, DeckMount, Assets->ConeMesh, SubsystemFireColor, 3.5f,
-				FVector(3.0f, 3.0f, 6.0f), FRotator::ZeroRotator, FVector(0.0f, 300.0f, 400.0f)
-			);
 			OutVisual.WreckMat.Reset(CreateDarkWreckMaterial(Actor));
 		}
 		else if (Kind == Engine)
@@ -872,19 +863,11 @@ namespace SpaceArenaAssault
 					OutVisual.ReactorMat = GlowMat;
 				}
 			}
-			OutVisual.Fire = AddGlowPart(
-				Actor, Root, Assets->SphereMesh, FLinearColor(1.0f, 0.35f, 0.05f),
-				2.5f, FVector(22.0f), FVector(600.0f, 0.0f, 0.0f)
-			);
 			OutVisual.WreckMat.Reset(CreateDarkWreckMaterial(Actor));
 		}
 		else if (Kind == Core)
 		{
 			// Internal core at hull center: keep actor root only with no exposed mesh.
-		}
-		if (UStaticMeshComponent* Fire = OutVisual.Fire.Get())
-		{
-			Fire->SetVisibility(false);
 		}
 		return Actor;
 	}
@@ -931,12 +914,6 @@ namespace SpaceArenaAssault
 				{
 					WashMat->SetScalarParameterValue(TEXT("Intensity"), 0.0f);
 				}
-				if (UStaticMeshComponent* Fire = Visual.Fire.Get())
-				{
-					Fire->SetVisibility(true);
-					const float Flicker = 1.0f + 0.14f * FMath::Sin(TimeSec * 19.0f);
-					Fire->SetRelativeScale3D(FVector(3.0f * Flicker, 3.0f * Flicker, 6.0f * Flicker));
-				}
 				return;
 			}
 
@@ -959,11 +936,6 @@ namespace SpaceArenaAssault
 						Mast->SetVisibility(true);
 					}
 				}
-			}
-
-			if (UStaticMeshComponent* Fire = Visual.Fire.Get())
-			{
-				Fire->SetVisibility(false);
 			}
 
 			float ScaleFactor = 0.52f;
@@ -1054,12 +1026,6 @@ namespace SpaceArenaAssault
 				{
 					FlashMat->SetScalarParameterValue(TEXT("Intensity"), 0.0f);
 				}
-				if (UStaticMeshComponent* Fire = Visual.Fire.Get())
-				{
-					Fire->SetVisibility(true);
-					const float Flicker = 1.0f + 0.14f * FMath::Sin(TimeSec * 21.0f);
-					Fire->SetRelativeScale3D(FVector(3.0f * Flicker, 3.0f * Flicker, 6.0f * Flicker));
-				}
 				return;
 			}
 
@@ -1099,11 +1065,6 @@ namespace SpaceArenaAssault
 				Visual.TurretState = FTurretAnimState{};
 				Visual.LastTargetSec = -100.0f;
 				Visual.LastShotSec = -100.0f;
-			}
-
-			if (UStaticMeshComponent* Fire = Visual.Fire.Get())
-			{
-				Fire->SetVisibility(false);
 			}
 
 			const bool bHasReplicatedAim = (EngagedAimDirUe != nullptr) && !EngagedAimDirUe->IsNearlyZero();
@@ -1210,12 +1171,9 @@ namespace SpaceArenaAssault
 				Visual.bWreck = true;
 				ApplyWreckMaterialsOnce(Visual);
 			}
-			for (TWeakObjectPtr<UStaticMeshComponent> Part : { Visual.Reactor, Visual.Fire })
+			if (UStaticMeshComponent* Reactor = Visual.Reactor.Get())
 			{
-				if (UStaticMeshComponent* Comp = Part.Get())
-				{
-					Comp->SetVisibility(false);
-				}
+				Reactor->SetVisibility(false);
 			}
 			if (UMaterialInstanceDynamic* Mat = Visual.ReactorMat.Get())
 			{
@@ -1227,10 +1185,6 @@ namespace SpaceArenaAssault
 		{
 			Visual.bWreck = false;
 			RestoreOriginalMaterials(Visual);
-		}
-		if (UStaticMeshComponent* Fire = Visual.Fire.Get())
-		{
-			Fire->SetVisibility(HpFraction < 0.33f);
 		}
 		if (Kind == Engine)
 		{
@@ -1543,7 +1497,6 @@ bool FSpaceArenaEngineAndCoreVisualsTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Core visual has no body parts"), CoreVis.Body.IsEmpty());
 	TestFalse(TEXT("Core visual has no reactor mesh"), CoreVis.Reactor.IsValid());
 	TestFalse(TEXT("Core visual has no shutter mesh"), CoreVis.Shutter.IsValid());
-	TestFalse(TEXT("Core visual has no fire mesh"), CoreVis.Fire.IsValid());
 
 	// Engines extinguish individually when dead while sibling engines stay lit.
 	FObjectiveVisual EngineAVis;
@@ -1566,10 +1519,6 @@ bool FSpaceArenaEngineAndCoreVisualsTest::RunTest(const FString& Parameters)
 	if (UStaticMeshComponent* ReactorB = EngineBVis.Reactor.Get())
 	{
 		TestTrue(TEXT("Alive sibling Engine B aperture stays lit"), ReactorB->IsVisible());
-	}
-	if (UStaticMeshComponent* FireA = EngineAVis.Fire.Get())
-	{
-		TestFalse(TEXT("Dead Engine A fire is hidden"), FireA->IsVisible());
 	}
 
 	// Reviving Engine A (round reset) restores its plasma glow.
@@ -1707,18 +1656,10 @@ bool FSpaceArenaSubsystemVisualsTest::RunTest(const FString& Parameters)
 		// Destroy -> wreck
 		UpdateObjectiveVisual(DorsalVis, Turret, 0.0f, false, 6.0f, 0.05f);
 		TestTrue(TEXT("Destroyed turret enters wreck state"), DorsalVis.bWreck);
-		if (UStaticMeshComponent* Fire = DorsalVis.Fire.Get())
-		{
-			TestTrue(TEXT("Destroyed turret shows fire"), Fire->IsVisible());
-		}
 
 		// Revive -> restore
 		UpdateObjectiveVisual(DorsalVis, Turret, 1.0f, true, 7.0f, 0.05f);
 		TestFalse(TEXT("Revived turret clears wreck state"), DorsalVis.bWreck);
-		if (UStaticMeshComponent* Fire = DorsalVis.Fire.Get())
-		{
-			TestFalse(TEXT("Revived turret hides fire"), Fire->IsVisible());
-		}
 		for (int32 Idx = 0; Idx < InitialMats.Num(); ++Idx)
 		{
 			UStaticMeshComponent* Comp = DorsalVis.Body[Idx].Get();
@@ -1775,19 +1716,11 @@ bool FSpaceArenaSubsystemVisualsTest::RunTest(const FString& Parameters)
 	{
 		TestFalse(TEXT("Destroyed ShieldGen hides Reactor field wash"), ShieldVis.Reactor->IsVisible());
 	}
-	if (ShieldVis.Fire.IsValid())
-	{
-		TestTrue(TEXT("Destroyed ShieldGen shows fire"), ShieldVis.Fire->IsVisible());
-	}
 	UpdateObjectiveVisual(ShieldVis, ShieldGen, 1.0f, true, 3.0f, 0.05f);
 	TestFalse(TEXT("Revived ShieldGen clears wreck state"), ShieldVis.bWreck);
 	if (ShieldVis.Reactor.IsValid())
 	{
 		TestTrue(TEXT("Revived ShieldGen restores Reactor field wash"), ShieldVis.Reactor->IsVisible());
-	}
-	if (ShieldVis.Fire.IsValid())
-	{
-		TestFalse(TEXT("Revived ShieldGen hides fire"), ShieldVis.Fire->IsVisible());
 	}
 
 	TestWorld->DestroyWorld(false);

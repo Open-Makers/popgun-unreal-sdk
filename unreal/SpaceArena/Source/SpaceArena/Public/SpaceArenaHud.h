@@ -80,7 +80,7 @@ private:
 	void DrawCockpitOverlay(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float S, bool bHoloRadarOnly = false);
 	void DrawCenterReticle(const ASpaceArenaPawn* Pawn, APlayerController* PC, const UPopgunClientComponent* Client);
 	void DrawChaseGauges(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float S);
-	void DrawKeyHints(const ASpaceArenaPawn* Pawn, UFont* Font, float S, bool bCarrierAssault, bool bSuppressShieldHints, const FVector2D& HoloOrigin);
+	void DrawKeyHints(const ASpaceArenaPawn* Pawn, UFont* Font, float S, bool bCarrierAssault, bool bCriticalRingWarning, const FVector2D& HoloOrigin);
 	void DrawControlsOverlay(const ASpaceArenaPawn* Pawn, UFont* Font);
 	void DrawTopBar(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float S);
 	void DrawGravidar(const ASpaceArenaPawn* Pawn, const UPopgunClientComponent* Client, UFont* Font, float CenterX, float CenterY, float S);

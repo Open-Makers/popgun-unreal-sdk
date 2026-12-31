@@ -22,12 +22,12 @@ namespace SpaceArenaKeybinds
 
 	inline constexpr FBinding Bindings[] = {
 		{ ECategory::Flight, TEXT("MOUSE"), TEXT("Aim - hold ring at edge to keep turning") },
-		{ ECategory::Flight, TEXT("A / D"), TEXT("Roll") },
+		{ ECategory::Flight, TEXT("A / D"), TEXT("Strafe left / right") },
 		{ ECategory::Flight, TEXT("W / S"), TEXT("Throttle up / down") },
 		{ ECategory::Flight, TEXT("WHEEL"), TEXT("Throttle +/-10%") },
 		{ ECategory::Flight, TEXT("X"), TEXT("Stop + tight turn (hold)") },
 		{ ECategory::Flight, TEXT("L SHIFT"), TEXT("Afterburner") },
-		{ ECategory::Flight, TEXT("Q / E"), TEXT("Strafe left / right") },
+		{ ECategory::Flight, TEXT("Q / E"), TEXT("Roll") },
 		{ ECategory::Flight, TEXT("SPACE / L CTRL"), TEXT("Strafe up / down") },
 		{ ECategory::Flight, TEXT("L ALT"), TEXT("Drift") },
 		{ ECategory::Flight, TEXT("M / ALT+M"), TEXT("Match speed / auto-match") },

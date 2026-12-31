@@ -92,7 +92,6 @@ namespace SpaceArenaAssault
 		TStrongObjectPtr<UMaterialInstanceDynamic> WreckMat;
 		TWeakObjectPtr<UStaticMeshComponent> Shutter;
 		TWeakObjectPtr<UStaticMeshComponent> Reactor;
-		TWeakObjectPtr<UStaticMeshComponent> Fire;
 		TWeakObjectPtr<UMaterialInstanceDynamic> ReactorMat;
 
 		// Shield generator animated/damageable parts

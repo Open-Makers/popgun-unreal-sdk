@@ -511,6 +511,19 @@ UMaterialInstanceDynamic* USpaceArenaVisualAssets::CreateHollowRingMaterial(
 	return Dyn;
 }
 
+UMaterialInstanceDynamic* USpaceArenaVisualAssets::CreateFireVolumeMaterial(UObject* Outer)
+{
+	UMaterialInterface* Base = LoadMaterialLazy(
+		TEXT("/Game/Materials/M_FireVolume"),
+		TEXT("/Game/Materials/M_FireVolume.M_FireVolume")
+	);
+	if (!Base || !Outer || Base == GetDefault<USpaceArenaVisualAssets>()->BasicMaterial.Get())
+	{
+		return nullptr;
+	}
+	return UMaterialInstanceDynamic::Create(Base, Outer);
+}
+
 UMaterialInstanceDynamic* USpaceArenaVisualAssets::CreateGasGiantMaterial(
 	UObject* Outer,
 	const FVector& UeSunDir,

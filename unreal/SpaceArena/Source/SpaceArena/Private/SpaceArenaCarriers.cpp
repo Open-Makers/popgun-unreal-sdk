@@ -1,10 +1,12 @@
 #include "SpaceArenaGameMode.h"
+#include "Camera/PlayerCameraManager.h"
 #include "Components/PointLightComponent.h"
 #include "Components/SceneComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
+#include "GameFramework/PlayerController.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Misc/AutomationTest.h"
 #include "Misc/PackageName.h"
@@ -200,6 +202,10 @@ namespace SpaceArenaCarriers
 	constexpr int32 LightPoolSize = 8;
 	constexpr int32 ScorchPoolSize = 16;
 	constexpr int32 PendingBurstPoolSize = 24;
+	constexpr int32 FirePuffPoolSize = 160;
+	constexpr int32 SmokePuffPoolSize = 128;
+	constexpr float FirePuffGrowthRate = 5.0f;
+	constexpr float SmokePuffGrowthRate = 1.6f;
 
 	// Shared by rings (Axis = surface normal), sparks (Axis = travel direction) and scorches (Axis = surface normal)
 	struct FImpactFx
@@ -214,6 +220,22 @@ namespace SpaceArenaCarriers
 		float SizeCm = 1000.0f;
 		float SpeedCmPerSec = 0.0f;
 		FLinearColor Color = FLinearColor::White;
+	};
+
+	// Noise-shaded sphere (M_FireVolume) that grows, drifts and cools from white-hot fire to grey smoke
+	struct FPuffFx
+	{
+		TWeakObjectPtr<UStaticMeshComponent> Component;
+		TWeakObjectPtr<UMaterialInstanceDynamic> Material;
+		bool bActive = false;
+		double StartSec = 0.0;
+		float DurationSec = 1.0f;
+		FVector Location = FVector::ZeroVector;
+		FVector Velocity = FVector::ZeroVector;
+		float Size0Cm = 100.0f;
+		float Size1Cm = 1000.0f;
+		float Heat0 = 1.0f;
+		float Seed01 = 0.0f;
 	};
 
 	struct FLightFx
@@ -277,6 +299,8 @@ struct FCarrierBattleState
 	TArray<SpaceArenaCarriers::FImpactFx> Sparks;
 	TArray<SpaceArenaCarriers::FImpactFx> Scorches;
 	TArray<SpaceArenaCarriers::FLightFx> Lights;
+	TArray<SpaceArenaCarriers::FPuffFx> FirePuffs;
+	TArray<SpaceArenaCarriers::FPuffFx> SmokePuffs;
 	TArray<SpaceArenaCarriers::FPendingBurst> PendingBursts;
 	TArray<SpaceArenaCarriers::FHangarFieldFx> HangarFields;
 	double LocalEffectSec = 0.0;
@@ -510,6 +534,8 @@ namespace SpaceArenaCarriers
 		HideAll(State.Sparks);
 		HideAll(State.Scorches);
 		HideAll(State.Lights);
+		HideAll(State.FirePuffs);
+		HideAll(State.SmokePuffs);
 		for (FPendingBurst& Burst : State.PendingBursts)
 		{
 			Burst.bActive = false;
@@ -548,6 +574,27 @@ namespace SpaceArenaCarriers
 			Fx->SizeCm = SizeCm;
 			Fx->SpeedCmPerSec = SpeedCmPerSec;
 			Fx->Color = Color;
+		}
+	}
+
+	void StartPuff(TArray<FPuffFx>& Pool, double StartSec, float DurationSec, const FVector& Location, const FVector& Velocity,
+		float Size0Cm, float Size1Cm, float Heat0, float Seed01)
+	{
+		if (FPuffFx* Puff = AcquireSlot(Pool))
+		{
+			Puff->bActive = true;
+			Puff->StartSec = StartSec;
+			Puff->DurationSec = DurationSec;
+			Puff->Location = Location;
+			Puff->Velocity = Velocity;
+			Puff->Size0Cm = Size0Cm;
+			Puff->Size1Cm = Size1Cm;
+			Puff->Heat0 = Heat0;
+			Puff->Seed01 = Seed01;
+			if (UStaticMeshComponent* Comp = Puff->Component.Get())
+			{
+				Comp->SetVisibility(false);
+			}
 		}
 	}
 
@@ -617,12 +664,46 @@ namespace SpaceArenaCarriers
 		}
 		StartImpactFx(State.Scorches, PosCm + Normal * 25.0f, Normal, NowSec, FMath::Lerp(3.0f, 5.0f, NextRand(Rng)),
 			FMath::Lerp(600.0f, 900.0f, NextRand(Rng)) * Scale, 0.0f, FLinearColor::White);
+
+		const int32 FireCount = 3 + static_cast<int32>(NextRand(Rng) * 2.0f);
+		for (int32 Idx = 0; Idx < FireCount; ++Idx)
+		{
+			const FVector Tangent = TangentAround(Normal, NextRand(Rng));
+			const FVector Origin = PosCm + (Normal * FMath::Lerp(150.0f, 500.0f, NextRand(Rng)) + Tangent * FMath::Lerp(0.0f, 450.0f, NextRand(Rng))) * Scale;
+			const FVector Drift = (Normal * FMath::Lerp(300.0f, 700.0f, NextRand(Rng)) + Tangent * 200.0f) * Scale;
+			StartPuff(State.FirePuffs, NowSec + Idx * 0.03, FMath::Lerp(0.6f, 1.0f, NextRand(Rng)), Origin, Drift,
+				400.0f * Scale, FMath::Lerp(1100.0f, 1600.0f, NextRand(Rng)) * Scale, FMath::Lerp(0.9f, 1.1f, NextRand(Rng)), NextRand(Rng));
+		}
+		for (int32 Idx = 0; Idx < 2; ++Idx)
+		{
+			const FVector Tangent = TangentAround(Normal, NextRand(Rng));
+			const FVector Origin = PosCm + (Normal * FMath::Lerp(300.0f, 600.0f, NextRand(Rng)) + Tangent * 250.0f) * Scale;
+			StartPuff(State.SmokePuffs, NowSec + 0.25 + Idx * 0.1, FMath::Lerp(2.0f, 2.8f, NextRand(Rng)), Origin,
+				(Normal * 300.0f + Tangent * 80.0f) * Scale, 600.0f * Scale, 2200.0f * Scale, 0.12f, NextRand(Rng));
+		}
+	}
+
+	// Rising damage plume on a subsystem: flickering fire jet when bFire, else a slow smoke column
+	void SpawnDamagePlume(FCarrierBattleState& State, const FVector& PosCm, const FVector& Normal, bool bFire, uint32 Seed, double NowSec)
+	{
+		uint32 Rng = HashMix(Seed ^ 0x2c1b3c6du);
+		const FVector Tangent = TangentAround(Normal, NextRand(Rng));
+		if (bFire)
+		{
+			StartPuff(State.FirePuffs, NowSec, FMath::Lerp(0.5f, 0.7f, NextRand(Rng)), PosCm + Tangent * FMath::Lerp(0.0f, 120.0f, NextRand(Rng)),
+				Normal * 1500.0f + Tangent * 150.0f, 300.0f, 900.0f, 0.95f, NextRand(Rng));
+			return;
+		}
+		StartPuff(State.SmokePuffs, NowSec, FMath::Lerp(2.3f, 2.9f, NextRand(Rng)), PosCm + Normal * 200.0f,
+			Normal * 600.0f + Tangent * 120.0f, 500.0f, 2500.0f, 0.08f, NextRand(Rng));
 	}
 
 	void FireBurst(FCarrierBattleState& State, const FPendingBurst& Burst)
 	{
 		uint32 Rng = Burst.Seed;
 		SpawnSparkStreaks(State, Burst.Location, Burst.Normal, Burst.StartSec, 2, 0.4f, 1.0f, Burst.Scale * 0.6f, FLinearColor(1.0f, 0.62f, 0.22f), Rng);
+		StartPuff(State.FirePuffs, Burst.StartSec, 0.5f, Burst.Location + Burst.Normal * 150.0f * Burst.Scale, Burst.Normal * 400.0f * Burst.Scale,
+			200.0f * Burst.Scale, 700.0f * Burst.Scale, 1.0f, NextRand(Rng));
 	}
 
 	// Returns progress in [0, 1) or -1 after retiring the effect
@@ -642,7 +723,49 @@ namespace SpaceArenaCarriers
 		return FMath::Max(T, 0.0f);
 	}
 
-	void UpdateImpactFx(FCarrierBattleState& State, double NowSec)
+	// CameraLoc fades puffs out as the camera enters them (one-sided sphere would otherwise pop)
+	void UpdatePuffs(TArray<FPuffFx>& Pool, double NowSec, const FVector* CameraLoc, float GrowthRate, float Glow)
+	{
+		for (FPuffFx& Puff : Pool)
+		{
+			if (!Puff.bActive)
+			{
+				continue;
+			}
+			UStaticMeshComponent* Comp = Puff.Component.Get();
+			if (Comp && NowSec < Puff.StartSec)
+			{
+				Comp->SetVisibility(false);
+				continue;
+			}
+			const float T = ProgressOrRetire(Puff, NowSec);
+			if (T < 0.0f)
+			{
+				continue;
+			}
+			const float Age = static_cast<float>(NowSec - Puff.StartSec);
+			const float SizeCm = Puff.Size0Cm + (Puff.Size1Cm - Puff.Size0Cm) * (1.0f - FMath::Exp(-GrowthRate * Age));
+			const FVector Location = Puff.Location + Puff.Velocity * Age;
+			float Opacity = FMath::SmoothStep(0.0f, 0.08f, T) * (1.0f - FMath::SmoothStep(0.5f, 1.0f, T));
+			if (CameraLoc)
+			{
+				const float RadiusCm = SizeCm * 0.5f;
+				Opacity *= FMath::SmoothStep(RadiusCm, RadiusCm * 1.6f, static_cast<float>(FVector::Dist(Location, *CameraLoc)));
+			}
+			Comp->SetWorldLocation(Location);
+			Comp->SetWorldScale3D(FVector(SizeCm / 100.0f));
+			Comp->SetVisibility(Opacity > 0.01f);
+			if (UMaterialInstanceDynamic* Mat = Puff.Material.Get())
+			{
+				Mat->SetScalarParameterValue(TEXT("Heat"), Puff.Heat0 * FMath::Exp(-2.1f * Age));
+				Mat->SetScalarParameterValue(TEXT("Opacity"), Opacity);
+				Mat->SetScalarParameterValue(TEXT("Seed"), Puff.Seed01);
+				Mat->SetScalarParameterValue(TEXT("Glow"), Glow);
+			}
+		}
+	}
+
+	void UpdateImpactFx(FCarrierBattleState& State, double NowSec, const FVector* CameraLoc = nullptr)
 	{
 		for (FPendingBurst& Burst : State.PendingBursts)
 		{
@@ -730,6 +853,9 @@ namespace SpaceArenaCarriers
 			Comp->SetIntensity(12.0f * FMath::Square(1.0f - T));
 			Comp->SetVisibility(true);
 		}
+
+		UpdatePuffs(State.FirePuffs, NowSec, CameraLoc, FirePuffGrowthRate, 6.0f);
+		UpdatePuffs(State.SmokePuffs, NowSec, CameraLoc, SmokePuffGrowthRate, 6.0f);
 	}
 
 	void BuildEffectPools(FCarrierBattleState& State, AActor* FxActor, const USpaceArenaVisualAssets* Assets)
@@ -769,6 +895,23 @@ namespace SpaceArenaCarriers
 			State.Lights.AddDefaulted_GetRef().Component = Light;
 		}
 		State.PendingBursts.SetNum(PendingBurstPoolSize);
+
+		auto AddPuffs = [&](TArray<FPuffFx>& Pool, int32 Count)
+		{
+			for (int32 Idx = 0; Assets->SphereMesh && Idx < Count; ++Idx)
+			{
+				UMaterialInstanceDynamic* Mat = USpaceArenaVisualAssets::CreateFireVolumeMaterial(FxActor);
+				if (!Mat)
+				{
+					break;
+				}
+				FPuffFx& Puff = Pool.AddDefaulted_GetRef();
+				Puff.Material = Mat;
+				Puff.Component = CreateFxComponent(FxActor, Assets->SphereMesh, Mat);
+			}
+		};
+		AddPuffs(State.FirePuffs, FirePuffPoolSize);
+		AddPuffs(State.SmokePuffs, SmokePuffPoolSize);
 	}
 }
 
@@ -936,6 +1079,16 @@ void ASpaceArenaGameMode::SpawnCarrierSurfaceImpact(const FVector& PosCm, const 
 	SpaceArenaCarriers::SpawnSurfaceImpact(State, PosCm, Normal, bShieldHit, FMath::Clamp(Scale, 0.2f, 3.0f), Seed, State.LocalEffectSec);
 }
 
+void ASpaceArenaGameMode::SpawnCarrierDamagePlume(const FVector& PosCm, const FVector& NormalUe, bool bFire, uint32 Seed)
+{
+	if (!bCarriersLayout || !CarrierBattle.IsValid() || !CarrierBattle->FxActor.IsValid())
+	{
+		return;
+	}
+	FCarrierBattleState& State = *CarrierBattle;
+	SpaceArenaCarriers::SpawnDamagePlume(State, PosCm, NormalUe.GetSafeNormal(UE_SMALL_NUMBER, FVector::UpVector), bFire, Seed, State.LocalEffectSec);
+}
+
 void ASpaceArenaGameMode::UpdateCarrierSalvos(float DeltaSeconds)
 {
 	using namespace SpaceArenaCarriers;
@@ -945,7 +1098,9 @@ void ASpaceArenaGameMode::UpdateCarrierSalvos(float DeltaSeconds)
 	}
 	FCarrierBattleState& State = *CarrierBattle;
 	State.LocalEffectSec += DeltaSeconds;
-	UpdateImpactFx(State, State.LocalEffectSec);
+	const APlayerController* PC = GetWorld() ? GetWorld()->GetFirstPlayerController() : nullptr;
+	const FVector CameraLoc = (PC && PC->PlayerCameraManager) ? PC->PlayerCameraManager->GetCameraLocation() : FVector::ZeroVector;
+	UpdateImpactFx(State, State.LocalEffectSec, (PC && PC->PlayerCameraManager) ? &CameraLoc : nullptr);
 	UpdateHangarFields(State, State.LocalEffectSec);
 }
 
@@ -1168,6 +1323,26 @@ bool FSpaceArenaCarrierSurfaceImpactTest::RunTest(const FString& Parameters)
 	}
 	TestTrue(TEXT("Same seed gives identical impact state"), bSame);
 	TestTrue(TEXT("Different seed varies the impact"), bDiffer);
+
+	if (FPackageName::DoesPackageExist(TEXT("/Game/Materials/M_FireVolume")))
+	{
+		TestEqual(TEXT("Fire puff pool built"), A.FirePuffs.Num(), FirePuffPoolSize);
+		TestTrue(TEXT("Hull impact emits fire puffs"), A.FirePuffs.FilterByPredicate([](const FPuffFx& Puff) { return Puff.bActive; }).Num() >= 3);
+		UpdateImpactFx(A, 5.05);
+		int32 QueuedSmoke = 0;
+		bool bSmokeHidden = true;
+		for (const FPuffFx& Smoke : A.SmokePuffs)
+		{
+			if (Smoke.bActive)
+			{
+				++QueuedSmoke;
+				bSmokeHidden &= !Smoke.Component->IsVisible();
+			}
+		}
+		TestEqual(TEXT("Hull impact queues two smoke puffs"), QueuedSmoke, 2);
+		TestTrue(TEXT("Delayed smoke stays hidden before its start"), bSmokeHidden);
+		TestTrue(TEXT("Fire puff shows right after impact"), A.FirePuffs[0].Component->IsVisible());
+	}
 
 	const int32 ComponentCount = FxA->GetComponents().Num();
 	for (int32 Idx = 0; Idx < 200; ++Idx)

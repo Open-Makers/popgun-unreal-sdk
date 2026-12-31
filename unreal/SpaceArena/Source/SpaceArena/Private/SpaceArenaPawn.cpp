@@ -848,7 +848,6 @@ void ASpaceArenaPawn::ConnectToServer(const FString& Address)
 		ConfiguredServerAddress = Trimmed;
 	}
 	SaveUserPreferences();
-	KeyHintElapsedSec = 0.0f;
 
 	if (PopgunClient)
 	{
@@ -895,27 +894,11 @@ void ASpaceArenaPawn::DisconnectFromServer()
 	PlayerSpawnInvulnTimer = 1.8f;
 	bLocalDead = false;
 	RespawnTimer = 0.0f;
-	KeyHintElapsedSec = 0.0f;
 	CruiseThrottle = 0.0f;
 	EffectiveThrottle = 0.0f;
 	ResetSteeringAndCameraState(true);
 	ResetMissileLock(-1);
 	UpdateCockpitMeshVisibility();
-}
-
-float ASpaceArenaPawn::GetKeyHintAlpha() const
-{
-	constexpr float HoldSec = 50.0f;
-	constexpr float FadeEndSec = 60.0f;
-	if (KeyHintElapsedSec <= HoldSec)
-	{
-		return 1.0f;
-	}
-	if (KeyHintElapsedSec >= FadeEndSec)
-	{
-		return 0.0f;
-	}
-	return 1.0f - (KeyHintElapsedSec - HoldSec) / (FadeEndSec - HoldSec);
 }
 
 void ASpaceArenaPawn::GatherRadarContacts(TArray<FSpaceArenaRadarContact>& OutContacts) const
@@ -1695,21 +1678,22 @@ void ASpaceArenaPawn::ApplyLandingCinematicCamera(float SafeDt)
 	ApplyLandingGearVisual(OwnLandingGearRoot.Get(), OwnGearAlpha, true);
 	UpdateCockpitMeshVisibility();
 
-	// High rear three-quarter view looking down on the deck with a slow 20-degree drift.
-	const float Ease = FMath::SmoothStep(0.0f, 6.0f, LandingCinematicSec);
+	// Low rear three-quarter view on a long lens: a high, close, wide-angle camera reads as a miniature, so the
+	// camera sinks to just above deck level and looks slightly up at the ship as it settles.
+	const float Ease = FMath::SmoothStep(0.0f, 8.0f, LandingCinematicSec);
 	const float ShipYaw = ShipQuat.Rotator().Yaw;
-	const FQuat TargetQuat = FRotator(-FMath::Lerp(18.0f, 26.0f, Ease), ShipYaw + FMath::Lerp(28.0f, 48.0f, Ease), 0.0f).Quaternion();
+	const FQuat TargetQuat = FRotator(FMath::Lerp(-10.0f, 3.0f, Ease), ShipYaw + FMath::Lerp(32.0f, 42.0f, Ease), 0.0f).Quaternion();
 	ChaseCamQuat = FQuat::Slerp(ChaseCamQuat, TargetQuat, 1.0f - FMath::Exp(-SafeDt * 1.6f)).GetNormalized();
 	if (!ChaseCamQuat.ContainsNaN())
 	{
 		CameraBoom->SetRelativeRotation(ChaseCamQuat);
 	}
-	CameraBoom->TargetArmLength = FMath::FInterpTo(CameraBoom->TargetArmLength, 1150.0f, SafeDt, 1.2f);
+	CameraBoom->TargetArmLength = FMath::FInterpTo(CameraBoom->TargetArmLength, 1800.0f, SafeDt, 1.0f);
 	CameraBoom->SocketOffset = FMath::VInterpTo(CameraBoom->SocketOffset, FVector::ZeroVector, SafeDt, 2.0f);
-	CameraBoom->TargetOffset = FMath::VInterpTo(CameraBoom->TargetOffset, FVector(0.0f, 0.0f, -OwnGearSettleCm * 0.8f), SafeDt, 2.0f);
+	CameraBoom->TargetOffset = FMath::VInterpTo(CameraBoom->TargetOffset, FVector::ZeroVector, SafeDt, 2.0f);
 	Camera->SetRelativeLocation(FVector::ZeroVector);
 	Camera->SetRelativeRotation(FRotator::ZeroRotator);
-	Camera->SetFieldOfView(FMath::FInterpTo(Camera->FieldOfView, 66.0f, SafeDt, 1.4f));
+	Camera->SetFieldOfView(FMath::FInterpTo(Camera->FieldOfView, 46.0f, SafeDt, 1.0f));
 }
 
 void ASpaceArenaPawn::ApplyCameraMode(float DeltaSeconds)
@@ -2059,7 +2043,6 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 	if (bIsConnected && !bWasConnected)
 	{
 		bWasConnected = true;
-		KeyHintElapsedSec = 0.0f;
 		if (GameMode)
 		{
 			GameMode->NotifyServerSessionStarted();
@@ -2087,7 +2070,6 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 	if (GameMode && GameMode->ConsumeCarrierSpawnFacingReset())
 	{
 		// Carriers spawn faces world -Y (Aurora) or toward Aurora (Bastion)
-		KeyHintElapsedSec = 0.0f;
 		ApplyLaunchFacing();
 		LocalVelocityCm = FVector::ZeroVector;
 		ResetSteeringAndCameraState(true);
@@ -2145,11 +2127,6 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 			GameMode->SyncBackdropToCamera(Camera->GetComponentLocation());
 		}
 		return;
-	}
-
-	if (!bLocalDead)
-	{
-		KeyHintElapsedSec = FMath::Min(60.0f, KeyHintElapsedSec + SafeDt);
 	}
 
 	bMissileQueuedThisTick = false;
@@ -2357,15 +2334,15 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 			}
 		}
 
-		// A / D = FreeSpace 2-style Roll Left / Right around forward axis
+		// Q / E = Roll Left / Right around forward axis
 		float RollCmd = 0.0f;
 		if (!bLocalDead && !bOwnDocked)
 		{
-			if (PC->IsInputKeyDown(EKeys::A))
+			if (PC->IsInputKeyDown(EKeys::Q))
 			{
 				RollCmd -= 1.0f;
 			}
-			if (PC->IsInputKeyDown(EKeys::D))
+			if (PC->IsInputKeyDown(EKeys::E))
 			{
 				RollCmd += 1.0f;
 			}
@@ -2373,12 +2350,12 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 
 		if (!bOwnDocked)
 		{
-			// Q / E = Lateral Strafe Left / Right
-			if (PC->IsInputKeyDown(EKeys::Q))
+			// A / D = Lateral Strafe Left / Right
+			if (PC->IsInputKeyDown(EKeys::A))
 			{
 				RightCmd -= 1.0f;
 			}
-			if (PC->IsInputKeyDown(EKeys::E))
+			if (PC->IsInputKeyDown(EKeys::D))
 			{
 				RightCmd += 1.0f;
 			}
@@ -2434,7 +2411,7 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 		{
 			FQuat NextShipQuat = (ShipQuat * LocalYaw * LocalPitch * LocalRoll).GetNormalized();
 
-			// Horizon auto-level keeps the ship upright in the arena plane; suspended while A/D roll is active.
+			// Horizon auto-level keeps the ship upright in the arena plane; suspended while Q/E roll is active.
 			const bool bRollingActive = !FMath::IsNearlyZero(RollCmd) || (FMath::Abs(SmoothedRollRateDeg) > 0.5f);
 			if (!bRollingActive)
 			{
@@ -3438,7 +3415,6 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 				}
 				bLocalDead = false;
 				RespawnTimer = 0.0f;
-				KeyHintElapsedSec = 0.0f;
 				ClientPlayerShield = 100.0f;
 				ClientPlayerHp = 100.0f;
 				PendingLocalDamage = 0.0f;
@@ -3986,6 +3962,10 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 					{
 						Audio->PlayExplosion3D(World, DeathPos, false);
 					}
+					if (Entity.Character == SpaceArenaAssault::Core)
+					{
+						StartCarrierDeathSequence(State.Team, DeathPos);
+					}
 				}
 				if (!State.bIsFriendly && State.bHitByPlayer && !State.bKillCountedThisLife && Entity.Character <= SpaceArenaAssault::Bomber)
 				{
@@ -4041,15 +4021,9 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 					State.bClientAlive, static_cast<float>(NowSec), SafeDt,
 					bTurretEngaged ? &TurretAimDirUe : nullptr
 				);
-				if (!bHiddenCore && State.bClientAlive && State.ClientHp < State.MaxHp * 0.66f && NowSec >= State.NextDamageSparkTime)
+				if (!bHiddenCore)
 				{
-					State.NextDamageSparkTime = static_cast<float>(NowSec) + 0.45f;
-					const FVector SparkOffset = (Entity.Character == SpaceArenaAssault::Engine)
-						? (RemoteActor->GetActorForwardVector() * (SpaceArenaAssault::HitRadiusCm(Entity.Character) * 0.5f))
-						: (Entity.Character == SpaceArenaAssault::Turret
-							? (SpaceArenaAssault::TurretOutwardNormal(Entity.Team, RemoteActor->GetActorLocation().Z) * (SpaceArenaAssault::HitRadiusCm(Entity.Character) * 0.6f))
-							: FVector(0.0f, 0.0f, SpaceArenaAssault::HitRadiusCm(Entity.Character) * 0.6f));
-					SpawnHitSparks(RemoteActor->GetActorLocation() + SparkOffset, FLinearColor(1.0f, 0.6f, 0.2f), 3);
+					EmitSubsystemDamagePlume(State, Entity, *RemoteActor, NowSec);
 				}
 				continue;
 			}
@@ -4338,7 +4312,7 @@ bool FSpaceArenaVirtualStickSteeringTest::RunTest(const FString& Parameters)
 		FMath::IsNearlyEqual(CruiseMaxSpeedCm(true) * BoostSpeedMultiplier(true), 20500.0f, 0.1f) &&
 		FMath::IsNearlyEqual(CruiseMaxSpeedCm(false), 25000.0f));
 
-	// Keyboard A/D now rolls around the forward axis instead of yawing; verify ComputeShipRollRad sign convention (right wing down > 0)
+	// Keyboard Q/E rolls around the forward axis instead of yawing; verify ComputeShipRollRad sign convention (right wing down > 0)
 	const FQuat LevelQuat = FQuat::Identity;
 	TestTrue(TEXT("Level ship has zero roll"), FMath::IsNearlyZero(ComputeShipRollRad(LevelQuat), 1e-4f));
 	const FQuat RightWingDownQuat = (LevelQuat * FQuat(FVector::ForwardVector, -FMath::DegreesToRadians(35.0f))).GetNormalized();

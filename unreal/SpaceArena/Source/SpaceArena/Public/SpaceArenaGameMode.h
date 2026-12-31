@@ -31,6 +31,8 @@ public:
 
 	// Pooled, deterministic carrier hull/shield impact effect (no-op outside the carriers layout)
 	void SpawnCarrierSurfaceImpact(const FVector& PosCm, const FVector& NormalUe, bool bShieldHit, float Scale = 1.0f, uint32 Seed = 0);
+	// Pooled subsystem damage plume: one fire-jet puff when bFire, else one smoke-column puff
+	void SpawnCarrierDamagePlume(const FVector& PosCm, const FVector& NormalUe, bool bFire, uint32 Seed);
 	bool RaycastObstacle(const FVector& StartCm, const FVector& EndCm, FVector& OutHitCm) const;
 	// Exact carrier hull ray (carriers layout + FFI export only); OutHullTeam is 1 Aurora / 2 Bastion
 	bool RaycastCarrierHull(const FVector& StartCm, const FVector& EndCm, FVector& OutHitCm, FVector& OutNormalUe, int32& OutHullTeam) const;
