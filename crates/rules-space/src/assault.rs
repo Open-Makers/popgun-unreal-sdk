@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use glam::{Quat, Vec3};
+use serde::{Deserialize, Serialize};
 use sim::{Entity, EntityId, PlayerId, Replication, World};
 
 use crate::{
@@ -20,54 +21,265 @@ const TORPEDO_ID_BASE: u32 = 0x9000_0000;
 const TORPEDO_ID_MASK: u32 = 0x0FFF_FFFF;
 
 pub const MATCH_SECS: f32 = 540.0;
-const ROUND_RESET_SECS: f32 = 8.0;
-
 pub const TORPEDO_MAX_AMMO: u8 = 6;
 pub const TORPEDO_COOLDOWN: f32 = 4.0;
-const TORPEDO_SPEED: f32 = 170.0;
-const TORPEDO_TURN_RATE: f32 = 1.8;
-const TORPEDO_HP: f32 = 30.0;
-const TORPEDO_DAMAGE: f32 = 300.0;
-const TORPEDO_TTL: f32 = 9.4;
-const TORPEDO_LOCK_COS: f32 = 0.80;
-const TORPEDO_LOCK_RANGE: f32 = 900.0;
-const TORPEDO_BODY_RADIUS: f32 = 2.0;
-const RESUPPLY_RANGE: f32 = 180.0;
+/// Largest default `kind_hit_radius`; kept for external callers (bot AI / Unreal client).
+pub const MAX_HIT_RADIUS: f32 = 45.0;
 
-const FLAK_RANGE: f32 = 960.0;
-const PLASMA_SPEED: f32 = 650.0;
-const PLASMA_TTL: f32 = FLAK_RANGE / PLASMA_SPEED + 0.3;
-const PLASMA_DAMAGE: f32 = 10.0;
-const TURRET_COOLDOWN: f32 = 0.75;
-const TURRET_SLEW_RAD_S: f32 = 0.6;
 const TURRET_PIVOT_LIFT: f32 = 7.0;
 const TURRET_BARREL_LEN: f32 = 20.0;
 const PLASMA_HIT_PAD: f32 = 1.5;
-const MAX_TURRETS_PER_TARGET: usize = 3;
-const LEAD_FACTOR_MIN: f32 = 0.88;
-const LEAD_FACTOR_MAX: f32 = 1.06;
-
-const LASER_CORE_ARMOR: f32 = 0.35;
-const LASER_SHIELD_GEN_ARMOR: f32 = 0.8;
-const LASER_TURRET_ARMOR: f32 = 0.65;
-const LASER_ENGINE_ARMOR: f32 = 0.60;
 /// Grazing tolerance (metres) so shots landing on an outer subsystem sphere are not eaten by the
 /// adjacent hull plate beneath/behind its mount.
 const SUBSYSTEM_HULL_GRAZE_M: f32 = 4.0;
-
-/// Largest `kind_hit_radius`; spatial queries must reach this far to find any entity.
-pub const MAX_HIT_RADIUS: f32 = 45.0;
-
 /// Hitscan laser hit sphere radius (metres) for fighters and bombers in Carrier Assault.
 const CARRIERS_LASER_SHIP_RADIUS: f32 = 6.0;
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AssaultConfig {
+    pub match_secs: f32,
+    pub round_reset_secs: f32,
+    pub resupply_range: f32,
+    pub torpedo: TorpedoConfig,
+    pub flak: FlakConfig,
+    pub subsystems: SubsystemStats,
+}
+
+impl Default for AssaultConfig {
+    fn default() -> Self {
+        Self {
+            match_secs: MATCH_SECS,
+            round_reset_secs: 8.0,
+            resupply_range: 180.0,
+            torpedo: TorpedoConfig::default(),
+            flak: FlakConfig::default(),
+            subsystems: SubsystemStats::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TorpedoConfig {
+    pub max_ammo: u8,
+    pub cooldown: f32,
+    pub speed: f32,
+    pub turn_rate: f32,
+    pub hp: f32,
+    pub hit_radius: f32,
+    pub damage: f32,
+    pub ttl: f32,
+    pub lock_cos: f32,
+    pub lock_range: f32,
+    pub body_radius: f32,
+}
+
+impl Default for TorpedoConfig {
+    fn default() -> Self {
+        Self {
+            max_ammo: TORPEDO_MAX_AMMO,
+            cooldown: TORPEDO_COOLDOWN,
+            speed: 170.0,
+            turn_rate: 1.8,
+            hp: 30.0,
+            hit_radius: 8.0,
+            damage: 300.0,
+            ttl: 9.4,
+            lock_cos: 0.80,
+            lock_range: 900.0,
+            body_radius: 2.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FlakConfig {
+    pub range: f32,
+    pub plasma_speed: f32,
+    pub plasma_damage: f32,
+    pub cooldown: f32,
+    pub slew_rad_s: f32,
+    pub max_per_target: u32,
+    pub lead_factor_min: f32,
+    pub lead_factor_max: f32,
+}
+
+impl Default for FlakConfig {
+    fn default() -> Self {
+        Self {
+            range: 960.0,
+            plasma_speed: 650.0,
+            plasma_damage: 10.0,
+            cooldown: 0.75,
+            slew_rad_s: 0.6,
+            max_per_target: 3,
+            lead_factor_min: 0.88,
+            lead_factor_max: 1.06,
+        }
+    }
+}
+
+impl FlakConfig {
+    pub fn plasma_ttl(&self) -> f32 {
+        self.range / self.plasma_speed + 0.3
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KindStats {
+    pub hp: f32,
+    pub hit_radius: f32,
+    pub laser_armor: f32,
+}
+
+impl Default for KindStats {
+    fn default() -> Self {
+        Self {
+            hp: 500.0,
+            hit_radius: 30.0,
+            laser_armor: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubsystemStats {
+    pub shield_gen: KindStats,
+    pub turret: KindStats,
+    pub engine: KindStats,
+    pub core: KindStats,
+}
+
+impl Default for SubsystemStats {
+    fn default() -> Self {
+        Self {
+            shield_gen: KindStats {
+                hp: 600.0,
+                hit_radius: 35.0,
+                laser_armor: 0.8,
+            },
+            turret: KindStats {
+                hp: 350.0,
+                hit_radius: 28.0,
+                laser_armor: 0.65,
+            },
+            engine: KindStats {
+                hp: 500.0,
+                hit_radius: 32.0,
+                laser_armor: 0.60,
+            },
+            core: KindStats {
+                hp: 2800.0,
+                hit_radius: MAX_HIT_RADIUS,
+                laser_armor: 0.35,
+            },
+        }
+    }
+}
+
+impl AssaultConfig {
+    /// Largest hit sphere radius across subsystems, torpedoes and `ship_radius` (spatial broadphase bound).
+    pub fn max_hit_radius(&self, ship_radius: f32) -> f32 {
+        [
+            ship_radius,
+            self.torpedo.hit_radius,
+            self.subsystems.shield_gen.hit_radius,
+            self.subsystems.turret.hit_radius,
+            self.subsystems.engine.hit_radius,
+            self.subsystems.core.hit_radius,
+        ]
+        .into_iter()
+        .fold(0.0_f32, f32::max)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let pos = |name: &str, v: f32| {
+            if v.is_finite() && v > 0.0 {
+                Ok(())
+            } else {
+                Err(format!("{name} must be > 0"))
+            }
+        };
+        let non_neg = |name: &str, v: f32| {
+            if v.is_finite() && v >= 0.0 {
+                Ok(())
+            } else {
+                Err(format!("{name} must be >= 0"))
+            }
+        };
+        let range = |name: &str, v: f32, lo: f32, hi: f32| {
+            if v.is_finite() && (lo..=hi).contains(&v) {
+                Ok(())
+            } else {
+                Err(format!("{name} must be in [{lo}, {hi}]"))
+            }
+        };
+        let hit_radius = |name: &str, v: f32| {
+            if v.is_finite() && v > 0.0 && v <= 250.0 {
+                Ok(())
+            } else {
+                Err(format!("{name} must be in (0, 250]"))
+            }
+        };
+        let kind_stats = |prefix: &str, s: &KindStats| {
+            pos(&format!("{prefix}.hp"), s.hp)?;
+            hit_radius(&format!("{prefix}.hit_radius"), s.hit_radius)?;
+            range(&format!("{prefix}.laser_armor"), s.laser_armor, 0.0, 10.0)
+        };
+
+        pos("assault.match_secs", self.match_secs)?;
+        non_neg("assault.round_reset_secs", self.round_reset_secs)?;
+        non_neg("assault.resupply_range", self.resupply_range)?;
+
+        let t = &self.torpedo;
+        pos("assault.torpedo.cooldown", t.cooldown)?;
+        pos("assault.torpedo.speed", t.speed)?;
+        pos("assault.torpedo.turn_rate", t.turn_rate)?;
+        pos("assault.torpedo.hp", t.hp)?;
+        hit_radius("assault.torpedo.hit_radius", t.hit_radius)?;
+        non_neg("assault.torpedo.damage", t.damage)?;
+        pos("assault.torpedo.ttl", t.ttl)?;
+        range("assault.torpedo.lock_cos", t.lock_cos, -1.0, 1.0)?;
+        pos("assault.torpedo.lock_range", t.lock_range)?;
+        hit_radius("assault.torpedo.body_radius", t.body_radius)?;
+
+        let f = &self.flak;
+        pos("assault.flak.range", f.range)?;
+        pos("assault.flak.plasma_speed", f.plasma_speed)?;
+        non_neg("assault.flak.plasma_damage", f.plasma_damage)?;
+        pos("assault.flak.cooldown", f.cooldown)?;
+        pos("assault.flak.slew_rad_s", f.slew_rad_s)?;
+        if f.max_per_target < 1 {
+            return Err("assault.flak.max_per_target must be >= 1".into());
+        }
+        non_neg("assault.flak.lead_factor_min", f.lead_factor_min)?;
+        non_neg("assault.flak.lead_factor_max", f.lead_factor_max)?;
+        if f.lead_factor_min > f.lead_factor_max {
+            return Err(
+                "assault.flak.lead_factor_min must be <= assault.flak.lead_factor_max".into(),
+            );
+        }
+
+        kind_stats("assault.subsystems.shield_gen", &self.subsystems.shield_gen)?;
+        kind_stats("assault.subsystems.turret", &self.subsystems.turret)?;
+        kind_stats("assault.subsystems.engine", &self.subsystems.engine)?;
+        kind_stats("assault.subsystems.core", &self.subsystems.core)?;
+        Ok(())
+    }
+}
+
 pub fn kind_hit_radius(cfg: &SpaceConfig, kind: u8) -> f32 {
+    let sub = &cfg.assault.subsystems;
     match kind {
-        KIND_SHIELD_GEN => 35.0,
-        KIND_CARRIER_TURRET => 28.0,
-        KIND_CARRIER_ENGINE => 32.0,
-        KIND_CARRIER_CORE => MAX_HIT_RADIUS,
-        KIND_TORPEDO => 8.0,
+        KIND_SHIELD_GEN => sub.shield_gen.hit_radius,
+        KIND_CARRIER_TURRET => sub.turret.hit_radius,
+        KIND_CARRIER_ENGINE => sub.engine.hit_radius,
+        KIND_CARRIER_CORE => sub.core.hit_radius,
+        KIND_TORPEDO => cfg.assault.torpedo.hit_radius,
         _ => cfg.ship_radius,
     }
 }
@@ -81,12 +293,13 @@ pub fn laser_hit_radius(cfg: &SpaceConfig, kind: u8) -> f32 {
 }
 
 pub fn kind_max_hp(cfg: &SpaceConfig, kind: u8) -> f32 {
+    let sub = &cfg.assault.subsystems;
     match kind {
-        KIND_SHIELD_GEN => 600.0,
-        KIND_CARRIER_TURRET => 350.0,
-        KIND_CARRIER_ENGINE => 500.0,
-        KIND_CARRIER_CORE => 2800.0,
-        KIND_TORPEDO => TORPEDO_HP,
+        KIND_SHIELD_GEN => sub.shield_gen.hp,
+        KIND_CARRIER_TURRET => sub.turret.hp,
+        KIND_CARRIER_ENGINE => sub.engine.hp,
+        KIND_CARRIER_CORE => sub.core.hp,
+        KIND_TORPEDO => cfg.assault.torpedo.hp,
         _ => cfg.max_hull,
     }
 }
@@ -187,8 +400,14 @@ pub(crate) struct Assault {
 
 impl Default for Assault {
     fn default() -> Self {
+        Self::new(&AssaultConfig::default())
+    }
+}
+
+impl Assault {
+    pub fn new(cfg: &AssaultConfig) -> Self {
         Self {
-            remaining_match_secs: MATCH_SECS,
+            remaining_match_secs: cfg.match_secs,
             round_reset_timer: None,
             torpedoes: BTreeMap::new(),
             turrets: BTreeMap::new(),
@@ -197,9 +416,7 @@ impl Default for Assault {
             flak_tick: 0,
         }
     }
-}
 
-impl Assault {
     pub fn frozen(&self) -> bool {
         self.round_reset_timer.is_some()
     }
@@ -276,7 +493,7 @@ pub(crate) fn hit_static(
         return;
     };
     let (raw, weapon) = match strike {
-        Strike::Torpedo => (TORPEDO_DAMAGE, WeaponKind::Missile),
+        Strike::Torpedo => (cfg.assault.torpedo.damage, WeaponKind::Missile),
         Strike::Weapon(w) => (
             match w {
                 WeaponKind::Laser => cfg.laser_damage,
@@ -287,18 +504,19 @@ pub(crate) fn hit_static(
         ),
     };
     // Primary (laser and ballistic) fire is armored; missiles and torpedoes are not.
+    let sub = &cfg.assault.subsystems;
     let armor = match (kind, strike) {
         (KIND_CARRIER_TURRET, Strike::Weapon(WeaponKind::Laser | WeaponKind::Ballistic)) => {
-            LASER_TURRET_ARMOR
+            sub.turret.laser_armor
         }
         (KIND_SHIELD_GEN, Strike::Weapon(WeaponKind::Laser | WeaponKind::Ballistic)) => {
-            LASER_SHIELD_GEN_ARMOR
+            sub.shield_gen.laser_armor
         }
         (KIND_CARRIER_ENGINE, Strike::Weapon(WeaponKind::Laser | WeaponKind::Ballistic)) => {
-            LASER_ENGINE_ARMOR
+            sub.engine.laser_armor
         }
         (KIND_CARRIER_CORE, Strike::Weapon(WeaponKind::Laser | WeaponKind::Ballistic)) => {
-            LASER_CORE_ARMOR
+            sub.core.laser_armor
         }
         _ => 1.0,
     };
@@ -395,13 +613,15 @@ pub(crate) fn pick_torpedo_target(
     aim: Vec3,
 ) -> Option<TorpedoTarget> {
     let aim = aim.normalize_or_zero();
+    let lock_range = cfg.assault.torpedo.lock_range;
+    let lock_cos = cfg.assault.torpedo.lock_cos;
     targets
         .iter()
         .filter(|t| t.team != team)
         .filter_map(|&t| {
             if t.kind == KIND_CARRIER_CORE {
                 let target_hull = carriers::hull_of_team(t.team);
-                let ray_end = from + aim * TORPEDO_LOCK_RANGE;
+                let ray_end = from + aim * lock_range;
                 if let Some(hit) = carriers::raycast_hulls(from.to_array(), ray_end.to_array())
                     && hit.hull == target_hull
                 {
@@ -424,7 +644,7 @@ pub(crate) fn pick_torpedo_target(
                     let dist = to.length();
                     let cos = aim.dot(to / dist.max(1e-3));
                     let clear = !asteroid_blocks(cfg, from, contact, 0.0);
-                    if dist <= TORPEDO_LOCK_RANGE && cos >= TORPEDO_LOCK_COS && clear {
+                    if dist <= lock_range && cos >= lock_cos && clear {
                         return Some((
                             cos,
                             TorpedoTarget {
@@ -441,7 +661,7 @@ pub(crate) fn pick_torpedo_target(
             let cos = aim.dot(to / dist.max(1e-3));
             let clear = carriers::raycast_hulls(from.to_array(), t.los_target.to_array()).is_none()
                 && !asteroid_blocks(cfg, from, t.los_target, 0.0);
-            (dist <= TORPEDO_LOCK_RANGE && cos >= TORPEDO_LOCK_COS && clear).then_some((cos, t))
+            (dist <= lock_range && cos >= lock_cos && clear).then_some((cos, t))
         })
         .max_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, t)| t)
@@ -476,7 +696,8 @@ pub(crate) fn spawn_torpedo(
     } else {
         aim_dir
     };
-    let launch_speed = TORPEDO_SPEED.max(shooter_vel.dot(launch_dir) + 30.0);
+    let torp = &cfg.assault.torpedo;
+    let launch_speed = torp.speed.max(shooter_vel.dot(launch_dir) + 30.0);
     let a = &mut st.assault;
     let owner = loop {
         let candidate = PlayerId(TORPEDO_ID_BASE + (a.next_torpedo_seq & TORPEDO_ID_MASK));
@@ -496,7 +717,7 @@ pub(crate) fn spawn_torpedo(
     let mut ship = Ship::new(entity, cfg, None);
     ship.kind = KIND_TORPEDO;
     ship.team = team;
-    ship.hull = TORPEDO_HP;
+    ship.hull = torp.hp;
     ship.clear_shields();
     ship.aim_dir = launch_dir;
     st.grid.upsert(u64::from(owner.0), start);
@@ -509,15 +730,15 @@ pub(crate) fn spawn_torpedo(
             target: target.entity,
             target_pos: target.aim_point,
             speed: launch_speed,
-            ttl: TORPEDO_TTL,
+            ttl: torp.ttl,
         },
     );
 }
 
 /// Refills torpedoes of an alive pilot flying near its own carrier spawn or inside its own hangar.
-pub(crate) fn resupply(ship: &mut Ship, pos: Vec3) {
-    if carriers::is_in_team_resupply_zone(ship.team, pos, RESUPPLY_RANGE) {
-        ship.torpedo_ammo = TORPEDO_MAX_AMMO;
+pub(crate) fn resupply(ship: &mut Ship, pos: Vec3, cfg: &SpaceConfig) {
+    if carriers::is_in_team_resupply_zone(ship.team, pos, cfg.assault.resupply_range) {
+        ship.torpedo_ammo = cfg.assault.torpedo.max_ammo;
         ship.torpedo_cooldown_timer = 0.0;
     }
 }
@@ -568,6 +789,7 @@ pub(crate) fn step_torpedoes(
             remove_torpedo(st, world, entity, flight.owner);
             continue;
         }
+        let torp = &cfg.assault.torpedo;
         let mut dir = vel.normalize_or_zero();
         if st
             .ships
@@ -577,25 +799,20 @@ pub(crate) fn step_torpedoes(
             dir = turn_toward(
                 dir,
                 (flight.target_pos - pos).normalize_or_zero(),
-                TORPEDO_TURN_RATE * dt,
+                torp.turn_rate * dt,
             );
         }
         let next = pos + dir * flight.speed * dt;
 
-        let hull_hit = carriers::sweep_hulls(pos, next, TORPEDO_BODY_RADIUS);
+        let hull_hit = carriers::sweep_hulls(pos, next, torp.body_radius);
         let hull_t = hull_hit.map_or(f32::INFINITY, |c| c.t);
         let obs_t = cfg
             .obstacles
             .iter()
             .filter(|o| !o.is_station)
             .filter_map(|o| {
-                sphere_sweep_hit(
-                    pos,
-                    next,
-                    Vec3::from(o.center),
-                    o.radius + TORPEDO_BODY_RADIUS,
-                )
-                .map(|(t, _)| t)
+                sphere_sweep_hit(pos, next, Vec3::from(o.center), o.radius + torp.body_radius)
+                    .map(|(t, _)| t)
             })
             .min_by(f32::total_cmp)
             .unwrap_or(f32::INFINITY);
@@ -662,12 +879,17 @@ pub(crate) fn step_torpedoes(
 }
 
 /// Whether a carrier turret at `turret_pos` (deck normal `turret_up`) can hit `target_pos`
-/// with AA flak: within `FLAK_RANGE`, above the firing hemisphere (allowing `-0.15` deck-edge
+/// with AA flak: within `flak.range`, above the firing hemisphere (allowing `-0.15` deck-edge
 /// depression), and with clear line of sight past carrier hulls.
-pub fn turret_can_hit_flak(turret_pos: Vec3, turret_up: Vec3, target_pos: Vec3) -> bool {
+pub fn turret_can_hit_flak(
+    flak: &FlakConfig,
+    turret_pos: Vec3,
+    turret_up: Vec3,
+    target_pos: Vec3,
+) -> bool {
     let delta = target_pos - turret_pos;
     let dist_sq = delta.length_squared();
-    if dist_sq > FLAK_RANGE * FLAK_RANGE {
+    if dist_sq > flak.range * flak.range {
         return false;
     }
     let dist = dist_sq.sqrt();
@@ -704,16 +926,16 @@ fn solve_intercept_time(dp: Vec3, v_t: Vec3, speed: f32) -> Option<f32> {
     }
 }
 
-/// Deterministic per-shot lead-time multiplier in `[LEAD_FACTOR_MIN, LEAD_FACTOR_MAX]` derived
-/// from `(flak_tick, turret_id)` via SplitMix64 finalizer (pure, no wall-clock or thread RNG).
-fn turret_lead_factor(flak_tick: u32, turret_id: PlayerId) -> f32 {
+/// Deterministic per-shot lead-time multiplier in `[flak.lead_factor_min, flak.lead_factor_max]`
+/// derived from `(flak_tick, turret_id)` via SplitMix64 finalizer (pure, no wall-clock or RNG).
+fn turret_lead_factor(flak_tick: u32, turret_id: PlayerId, flak: &FlakConfig) -> f32 {
     let mut x = (u64::from(flak_tick) << 32) ^ u64::from(turret_id.0);
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^= x >> 31;
     let u = ((x >> 40) as f32) / ((1u32 << 24) as f32);
-    LEAD_FACTOR_MIN + u * (LEAD_FACTOR_MAX - LEAD_FACTOR_MIN)
+    flak.lead_factor_min + u * (flak.lead_factor_max - flak.lead_factor_min)
 }
 
 /// Server plasma AA flak: steps existing plasma bolts with relative-motion swept hit tests, then
@@ -726,6 +948,9 @@ pub(crate) fn step_plasma_flak(
     prev_positions: &BTreeMap<PlayerId, Vec3>,
     events: &mut Vec<SpaceEvent>,
 ) {
+    let flak = &cfg.assault.flak;
+    let plasma_ttl = flak.plasma_ttl();
+    let max_per_target = flak.max_per_target as usize;
     // 1. Advance existing plasma bolts in deterministic EntityId order.
     let hit_radius = cfg.ship_radius + PLASMA_HIT_PAD;
     let bolts: Vec<(EntityId, PlasmaBolt)> =
@@ -777,8 +1002,14 @@ pub(crate) fn step_plasma_flak(
             if let Some(target) = st.ships.get_mut(&victim_id)
                 && target.alive
             {
-                let (shield_damage, hull_damage, broke, dead) =
-                    apply_damage(target, v_pos, v_vel, Some(prev_bolt), PLASMA_DAMAGE, cfg);
+                let (shield_damage, hull_damage, broke, dead) = apply_damage(
+                    target,
+                    v_pos,
+                    v_vel,
+                    Some(prev_bolt),
+                    flak.plasma_damage,
+                    cfg,
+                );
                 events.push(SpaceEvent::Hit {
                     attacker: bolt.turret,
                     victim: victim_id,
@@ -852,7 +1083,7 @@ pub(crate) fn step_plasma_flak(
             let mut valid: Vec<(f32, PlayerId)> = targets
                 .iter()
                 .filter(|&(_, &(t_team, t_pos, _))| {
-                    t_team != team && turret_can_hit_flak(pos, mount_normal, t_pos)
+                    t_team != team && turret_can_hit_flak(flak, pos, mount_normal, t_pos)
                 })
                 .map(|(&tid, &(_, t_pos, _))| (t_pos.distance_squared(pos), tid))
                 .collect();
@@ -892,40 +1123,41 @@ pub(crate) fn step_plasma_flak(
         // the closest uncapped target.
         let sticky_ok = ts.target.filter(|&tid| {
             valid.iter().any(|&(_, vid)| vid == tid)
-                && *engaged.get(&(turret_team, tid)).unwrap_or(&0) < MAX_TURRETS_PER_TARGET
+                && *engaged.get(&(turret_team, tid)).unwrap_or(&0) < max_per_target
         });
         ts.target = sticky_ok.or_else(|| {
-            valid.iter().map(|&(_, tid)| tid).find(|&tid| {
-                *engaged.get(&(turret_team, tid)).unwrap_or(&0) < MAX_TURRETS_PER_TARGET
-            })
+            valid
+                .iter()
+                .map(|&(_, tid)| tid)
+                .find(|&tid| *engaged.get(&(turret_team, tid)).unwrap_or(&0) < max_per_target)
         });
         if let Some(tid) = ts.target {
             *engaged.entry((turret_team, tid)).or_insert(0) += 1;
         }
 
         let Some(tid) = ts.target else {
-            ts.aim = turn_toward(ts.aim, mount_normal, TURRET_SLEW_RAD_S * dt);
+            ts.aim = turn_toward(ts.aim, mount_normal, flak.slew_rad_s * dt);
             continue;
         };
         let &(_, target_pos, target_vel) = &targets[&tid];
         let pivot = turret_pos + mount_normal * TURRET_PIVOT_LIFT;
         let dp = target_pos - pivot;
-        let intercept_t = solve_intercept_time(dp, target_vel, PLASMA_SPEED);
+        let intercept_t = solve_intercept_time(dp, target_vel, flak.plasma_speed);
         let lead_pos = intercept_t.map_or(target_pos, |t| target_pos + target_vel * t);
         let desired = (lead_pos - pivot).normalize_or_zero();
-        ts.aim = turn_toward(ts.aim, desired, TURRET_SLEW_RAD_S * dt);
+        ts.aim = turn_toward(ts.aim, desired, flak.slew_rad_s * dt);
         let muzzle = pivot + ts.aim * TURRET_BARREL_LEN;
 
         if ts.cooldown <= 0.0
             && let Some(t_int) = intercept_t
-            && t_int <= PLASMA_TTL
+            && t_int <= plasma_ttl
             && ts.aim.dot(mount_normal) >= -0.15
             && carriers::raycast_hulls(pivot.to_array(), muzzle.to_array()).is_none()
         {
             let angle_err = ts.aim.dot(desired).clamp(-1.0, 1.0).acos();
             let dist = (lead_pos - pivot).length();
             if angle_err * dist <= 1.5 * hit_radius {
-                let lead_factor = turret_lead_factor(flak_tick, turret_id);
+                let lead_factor = turret_lead_factor(flak_tick, turret_id, flak);
                 let shot_pos = target_pos + target_vel * (t_int * lead_factor);
                 let shot_dir = (shot_pos - pivot).normalize_or_zero();
                 let fire_dir = if shot_dir.length_squared() > 0.5 {
@@ -933,7 +1165,7 @@ pub(crate) fn step_plasma_flak(
                 } else {
                     ts.aim
                 };
-                let vel = fire_dir * PLASMA_SPEED;
+                let vel = fire_dir * flak.plasma_speed;
                 let bolt_entity = world.spawn(Entity {
                     owner: None,
                     position: muzzle,
@@ -946,11 +1178,11 @@ pub(crate) fn step_plasma_flak(
                     PlasmaBolt {
                         turret: turret_id,
                         team: turret_team,
-                        ttl: PLASMA_TTL,
+                        ttl: plasma_ttl,
                         vel,
                     },
                 );
-                ts.cooldown = TURRET_COOLDOWN;
+                ts.cooldown = flak.cooldown;
             }
         }
     }
@@ -1029,7 +1261,7 @@ pub(crate) fn update_round(
     } else if !core_down {
         return;
     }
-    st.assault.round_reset_timer = Some(ROUND_RESET_SECS);
+    st.assault.round_reset_timer = Some(cfg.assault.round_reset_secs);
 }
 
 fn reset_round(
@@ -1068,7 +1300,7 @@ fn reset_round(
         let pad = st.carriers_pads.get(&id).copied();
         respawn_ship(id, ship, spawn, pad, true, world, &mut st.grid, cfg, events);
     }
-    st.assault.remaining_match_secs = MATCH_SECS;
+    st.assault.remaining_match_secs = cfg.assault.match_secs;
     st.assault.round_reset_timer = None;
 }
 
@@ -1424,7 +1656,10 @@ mod tests {
             hit(&mut sim, core, Strike::Weapon(WeaponKind::Missile)).0,
             cfg.missile_damage
         );
-        assert_eq!(hit(&mut sim, core, Strike::Torpedo).0, TORPEDO_DAMAGE);
+        assert_eq!(
+            hit(&mut sim, core, Strike::Torpedo).0,
+            cfg.assault.torpedo.damage
+        );
     }
 
     #[test]
@@ -1443,11 +1678,11 @@ mod tests {
             };
             let core_id = subsystem(&sim, target_team, KIND_CARRIER_CORE);
             let engines = subsystems_of_kind(&sim, target_team, KIND_CARRIER_ENGINE);
-            // Bow hull target far from carrier center [0,0,0] (> laser_range and > TORPEDO_LOCK_RANGE).
+            // Bow hull target far from carrier center [0,0,0] (> laser_range and > torpedo.lock_range).
             let bow_hull = to_server([950.0, 0.0, 0.0]);
             let shooter_pos = bow_hull + Vec3::Y * 320.0;
             assert!(shooter_pos.distance(pos_of(&sim, core_id)) > cfg.laser_range);
-            assert!(shooter_pos.distance(pos_of(&sim, core_id)) > TORPEDO_LOCK_RANGE);
+            assert!(shooter_pos.distance(pos_of(&sim, core_id)) > cfg.assault.torpedo.lock_range);
 
             // Keep defender far away while testing hull contact.
             place(&mut sim, defender, Vec3::new(0.0, 2500.0, 0.0));
@@ -1573,9 +1808,10 @@ mod tests {
                     break;
                 }
             }
+            let torp_dmg = cfg.assault.torpedo.damage;
             assert!(
-                (before_torp - hp(&sim, core_id) - TORPEDO_DAMAGE).abs() < 1e-3,
-                "team {target_team} torpedo on unlocked bow hull should deal {TORPEDO_DAMAGE}"
+                (before_torp - hp(&sim, core_id) - torp_dmg).abs() < 1e-3,
+                "team {target_team} torpedo on unlocked bow hull should deal {torp_dmg}"
             );
 
             // 6) Asteroid between shooter and bow hull blocks laser, ballistic, and torpedo lock.
@@ -1735,11 +1971,12 @@ mod tests {
         ));
 
         // Aurora ship inside Bastion's bay or at the 80 m divider must NOT resupply.
+        let cfg = sim.state.cfg.clone();
         for blocked in [bastion_bay, aurora_divider] {
             let alice = sim.state.ships.get_mut(&ALICE).unwrap();
             alice.torpedo_ammo = 0;
             alice.torpedo_cooldown_timer = TORPEDO_COOLDOWN;
-            resupply(alice, blocked);
+            resupply(alice, blocked, &cfg);
             assert_eq!(
                 alice.torpedo_ammo, 0,
                 "Aurora must not resupply at {blocked}"
@@ -1752,7 +1989,7 @@ mod tests {
             let alice = sim.state.ships.get_mut(&ALICE).unwrap();
             alice.torpedo_ammo = 0;
             alice.torpedo_cooldown_timer = TORPEDO_COOLDOWN;
-            resupply(alice, allowed);
+            resupply(alice, allowed, &cfg);
             assert_eq!(alice.torpedo_ammo, TORPEDO_MAX_AMMO, "at {allowed}");
             assert_eq!(alice.torpedo_cooldown_timer, 0.0, "at {allowed}");
         }
@@ -1847,9 +2084,10 @@ mod tests {
             &[(BOB, aim_at(from, target_pos, BTN_FIRE_MISSILE))],
         );
         let owner = sim.state.assault.torpedoes.values().next().unwrap().owner;
+        let torp_hp = sim.state.cfg.assault.torpedo.hp;
         for _ in 0..90 {
             tick_with(&mut sim, &[]);
-            assert_eq!(hp(&sim, owner), TORPEDO_HP);
+            assert_eq!(hp(&sim, owner), torp_hp);
         }
     }
 
@@ -1987,7 +2225,10 @@ mod tests {
         for _ in 0..300 {
             tick_with(&mut sim, &[]);
         }
-        assert_eq!(hp(&sim, target), 600.0 - TORPEDO_DAMAGE);
+        assert_eq!(
+            hp(&sim, target),
+            600.0 - sim.state.cfg.assault.torpedo.damage
+        );
         assert!(sim.state.ships[&target].alive);
         assert!(sim.state.assault.torpedoes.is_empty() && sim.world.get(entity).is_none());
 
@@ -2050,8 +2291,8 @@ mod tests {
             launched_vel.normalize()
         );
         assert!(
-            flight.speed >= TORPEDO_SPEED,
-            "launch speed must be at least TORPEDO_SPEED"
+            flight.speed >= sim.state.cfg.assault.torpedo.speed,
+            "launch speed must be at least torpedo.speed"
         );
 
         // Case 2: velocity > 10 m/s but > 60 deg from aim_dir -> launches along aim_dir.
@@ -2383,10 +2624,11 @@ mod tests {
                 ("starboard", to_server([0.0, 800.0, 0.0])),
                 ("aft", to_server([stern_x - 800.0, 0.0, 0.0])),
             ];
+            let flak = FlakConfig::default();
             for (label, probe) in probes {
                 let hitters = turrets
                     .iter()
-                    .filter(|&&(pos, normal)| turret_can_hit_flak(pos, normal, probe))
+                    .filter(|&&(pos, normal)| turret_can_hit_flak(&flak, pos, normal, probe))
                     .count();
                 assert!(
                     hitters >= 2,
@@ -2398,6 +2640,7 @@ mod tests {
 
     #[test]
     fn shield_generators_have_reachable_attack_positions_under_low_flak() {
+        let flak = FlakConfig::default();
         for hull in [carriers::Hull::Aurora, carriers::Hull::Bastion] {
             let anchors = carriers::subsystem_anchors(hull);
             let turrets = &anchors[carriers::ANCHOR_TURRETS];
@@ -2420,7 +2663,7 @@ mod tests {
                         }
                         let hitters = turrets
                             .iter()
-                            .filter(|&&(tpos, tn)| turret_can_hit_flak(tpos, tn, pos))
+                            .filter(|&&(tpos, tn)| turret_can_hit_flak(&flak, tpos, tn, pos))
                             .count();
                         if hitters <= 3 {
                             found = true;
@@ -2442,18 +2685,20 @@ mod tests {
     #[test]
     fn turret_engagement_cap_limits_simultaneous_fire_to_three_per_target() {
         let mut sim = duel();
+        let flak = sim.state.cfg.assault.flak.clone();
+        let max_per_target = flak.max_per_target as usize;
         let turrets = subsystems_of_kind(&sim, TEAM_BASTION, KIND_CARRIER_TURRET);
         // Position above Bastion mid-deck where all 4 dorsal turrets have clear LOS.
         let probe = carriers::bastion_to_server([0.0, 0.0, 700.0]);
         let los_count = turrets
             .iter()
             .filter(|&&id| {
-                turret_can_hit_flak(pos_of(&sim, id), sim.state.ships[&id].aim_dir, probe)
+                turret_can_hit_flak(&flak, pos_of(&sim, id), sim.state.ships[&id].aim_dir, probe)
             })
             .count();
         assert!(
-            los_count > MAX_TURRETS_PER_TARGET,
-            "test setup needs > {MAX_TURRETS_PER_TARGET} turrets with LOS, got {los_count}"
+            los_count > max_per_target,
+            "test setup needs > {max_per_target} turrets with LOS, got {los_count}"
         );
 
         place(&mut sim, ALICE, probe);
@@ -2494,12 +2739,12 @@ mod tests {
             }
         }
         assert!(
-            max_engaged_tick <= MAX_TURRETS_PER_TARGET,
-            "at most {MAX_TURRETS_PER_TARGET} turrets may engage Alice at once, saw {max_engaged_tick}"
+            max_engaged_tick <= max_per_target,
+            "at most {max_per_target} turrets may engage Alice at once, saw {max_engaged_tick}"
         );
         assert!(
-            !distinct_shooters.is_empty() && distinct_shooters.len() <= MAX_TURRETS_PER_TARGET,
-            "at most {MAX_TURRETS_PER_TARGET} turrets may fire per volley window, saw {}",
+            !distinct_shooters.is_empty() && distinct_shooters.len() <= max_per_target,
+            "at most {max_per_target} turrets may fire per volley window, saw {}",
             distinct_shooters.len()
         );
     }
@@ -2579,5 +2824,17 @@ mod tests {
             jink_frac <= 0.40,
             "jinking hit fraction ({jink_frac:.2}) must be <= 0.40"
         );
+    }
+
+    #[test]
+    fn assault_config_overrides_core_hp_and_match_timer() {
+        let mut cfg = SpaceConfig::carriers();
+        cfg.assault.subsystems.core.hp = 4200.0;
+        cfg.assault.match_secs = 180.0;
+        let sim = Sim::<SpaceRules>::new(&MapData::default(), cfg, 1, 30);
+        let core = subsystem(&sim, TEAM_BASTION, KIND_CARRIER_CORE);
+        assert_eq!(hp(&sim, core), 4200.0);
+        assert_eq!(kind_max_hp(&sim.state.cfg, KIND_CARRIER_CORE), 4200.0);
+        assert_eq!(sim.state.assault.remaining_match_secs, 180.0);
     }
 }

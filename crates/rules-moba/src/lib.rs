@@ -344,6 +344,154 @@ pub struct MobaConfig {
 
 impl Schema for MobaConfig {}
 
+pub const MAX_STARTING_GOLD: u32 = 1_000_000;
+pub const MAX_BOUNTY: u32 = 100_000;
+pub const MAX_NAV_EDGES: usize = 16_384;
+
+impl MobaConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        check_positive("map_half_extent", self.map_half_extent)?;
+        check_positive("hero_base_hp", self.hero_base_hp)?;
+        check_non_negative("hero_base_mana", self.hero_base_mana)?;
+        check_non_negative("hero_mana_regen", self.hero_mana_regen)?;
+        check_positive("hero_base_speed", self.hero_base_speed)?;
+        check_positive("hero_base_damage", self.hero_base_damage)?;
+        check_max_u32("starting_gold", self.starting_gold, MAX_STARTING_GOLD)?;
+        check_positive("hero_attack_range", self.hero_attack_range)?;
+        check_positive("hero_attack_cooldown", self.hero_attack_cooldown)?;
+        check_positive("hero_vision_radius", self.hero_vision_radius)?;
+        check_positive("minion_hp", self.minion_hp)?;
+        check_positive("minion_damage", self.minion_damage)?;
+        check_positive("minion_speed", self.minion_speed)?;
+        check_positive("minion_vision_radius", self.minion_vision_radius)?;
+        check_max_u32("minion_gold_bounty", self.minion_gold_bounty, MAX_BOUNTY)?;
+        check_max_u32("minion_xp_bounty", self.minion_xp_bounty, MAX_BOUNTY)?;
+        check_max_u32("hero_gold_bounty", self.hero_gold_bounty, MAX_BOUNTY)?;
+        check_max_u32("hero_xp_bounty", self.hero_xp_bounty, MAX_BOUNTY)?;
+        check_positive("wave_interval_secs", self.wave_interval_secs)?;
+        if self.minions_per_lane > 16 {
+            return Err(format!(
+                "minions_per_lane must be <= 16 (got {})",
+                self.minions_per_lane
+            ));
+        }
+        check_positive("tower_hp", self.tower_hp)?;
+        check_positive("tower_damage", self.tower_damage)?;
+        check_positive("tower_range", self.tower_range)?;
+        check_positive("tower_cooldown", self.tower_cooldown)?;
+        check_positive("tower_vision_radius", self.tower_vision_radius)?;
+        check_positive("core_hp", self.core_hp)?;
+        check_non_negative("rematch_delay_secs", self.rematch_delay_secs)?;
+        check_positive("avoidance_radius", self.avoidance_radius)?;
+
+        if self.abilities.len() > 4 {
+            return Err(format!(
+                "abilities: at most 4 entries (got {})",
+                self.abilities.len()
+            ));
+        }
+        for (i, ab) in self.abilities.iter().enumerate() {
+            check_positive(&format!("abilities[{i}].cooldown_secs"), ab.cooldown_secs)?;
+            check_non_negative(&format!("abilities[{i}].cast_time_secs"), ab.cast_time_secs)?;
+            check_positive(&format!("abilities[{i}].range"), ab.range)?;
+            check_non_negative(&format!("abilities[{i}].aoe_radius"), ab.aoe_radius)?;
+            check_non_negative(&format!("abilities[{i}].damage"), ab.damage)?;
+            check_non_negative(&format!("abilities[{i}].mana_cost"), ab.mana_cost)?;
+            match ab.status {
+                AbilityStatus::None => {}
+                AbilityStatus::Stun { duration } => {
+                    check_positive(&format!("abilities[{i}].status.duration"), duration)?;
+                }
+                AbilityStatus::Slow { duration, factor } => {
+                    check_positive(&format!("abilities[{i}].status.duration"), duration)?;
+                    if !factor.is_finite() || factor <= 0.0 || factor > 1.0 {
+                        return Err(format!(
+                            "abilities[{i}].status.factor must be in (0, 1] (got {factor})"
+                        ));
+                    }
+                }
+            }
+        }
+
+        if self.items.len() > 64 {
+            return Err(format!(
+                "items: at most 64 entries (got {})",
+                self.items.len()
+            ));
+        }
+        let mut seen_ids = std::collections::BTreeSet::new();
+        for (i, item) in self.items.iter().enumerate() {
+            if item.id == 0 {
+                return Err(format!("items[{i}].id must be > 0"));
+            }
+            if !seen_ids.insert(item.id) {
+                return Err(format!("items[{i}].id duplicate id {}", item.id));
+            }
+            check_non_negative(&format!("items[{i}].bonus_hp"), item.bonus_hp)?;
+            check_non_negative(&format!("items[{i}].bonus_damage"), item.bonus_damage)?;
+            check_non_negative(&format!("items[{i}].bonus_speed"), item.bonus_speed)?;
+            check_non_negative(&format!("items[{i}].bonus_mana"), item.bonus_mana)?;
+            if !item.cdr_pct.is_finite() || !(0.0..=1.0).contains(&item.cdr_pct) {
+                return Err(format!(
+                    "items[{i}].cdr_pct must be in 0..=1 (got {})",
+                    item.cdr_pct
+                ));
+            }
+        }
+
+        if self.nav.nodes.len() > 2048 {
+            return Err(format!(
+                "nav.nodes: at most 2048 entries (got {})",
+                self.nav.nodes.len()
+            ));
+        }
+        if self.nav.edges.len() > MAX_NAV_EDGES {
+            return Err(format!(
+                "nav.edges: at most {MAX_NAV_EDGES} entries (got {})",
+                self.nav.edges.len()
+            ));
+        }
+        for (i, n) in self.nav.nodes.iter().enumerate() {
+            if !n[0].is_finite() || !n[1].is_finite() {
+                return Err(format!("nav.nodes[{i}] must have finite coordinates"));
+            }
+        }
+        let node_count = self.nav.nodes.len();
+        for (i, &(a, b)) in self.nav.edges.iter().enumerate() {
+            if a >= node_count || b >= node_count {
+                return Err(format!(
+                    "nav.edges[{i}] references out-of-range node ({a}, {b}) for {node_count} nodes"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_max_u32(name: &str, v: u32, max: u32) -> Result<(), String> {
+    if v <= max {
+        Ok(())
+    } else {
+        Err(format!("{name} must be <= {max} (got {v})"))
+    }
+}
+
+fn check_positive(name: &str, v: f32) -> Result<(), String> {
+    if v.is_finite() && v > 0.0 {
+        Ok(())
+    } else {
+        Err(format!("{name} must be finite and > 0 (got {v})"))
+    }
+}
+
+fn check_non_negative(name: &str, v: f32) -> Result<(), String> {
+    if v.is_finite() && v >= 0.0 {
+        Ok(())
+    } else {
+        Err(format!("{name} must be finite and >= 0 (got {v})"))
+    }
+}
+
 impl Default for MobaConfig {
     fn default() -> Self {
         Self {
@@ -1192,9 +1340,9 @@ impl GameRules for MobaRules {
                 if let Some(att) = st.units.get_mut(&attacker_id)
                     && att.kind == UnitKind::Hero
                 {
-                    att.gold += gold;
-                    att.xp += xp;
-                    while att.xp >= u32::from(att.level) * 200 {
+                    att.gold = att.gold.saturating_add(gold);
+                    att.xp = att.xp.saturating_add(xp);
+                    while att.level < u8::MAX && att.xp >= u32::from(att.level) * 200 {
                         att.xp -= u32::from(att.level) * 200;
                         att.level += 1;
                         att.max_hp += 80.0;
@@ -2273,5 +2421,77 @@ mod tests {
             .as_ref()
             .expect("clamped boundary cast accepted");
         assert!((pc.target.x - 14.0).abs() < 1e-3 && pc.target.y.abs() < 1e-3);
+    }
+
+    #[test]
+    fn config_validate_default_and_invalid_cases() {
+        assert!(MobaConfig::default().validate().is_ok());
+
+        let mut cfg = MobaConfig::default();
+        let extra = cfg.abilities[0].clone();
+        cfg.abilities.push(extra);
+        let err = cfg.validate().unwrap_err();
+        assert!(err.contains("abilities"), "unexpected err: {err}");
+
+        let mut cfg = MobaConfig::default();
+        cfg.nav.edges.push((0, cfg.nav.nodes.len()));
+        let err = cfg.validate().unwrap_err();
+        assert!(err.contains("nav.edges"), "unexpected err: {err}");
+
+        let mut cfg = MobaConfig::default();
+        cfg.items[1].id = cfg.items[0].id;
+        let err = cfg.validate().unwrap_err();
+        assert!(err.contains("items[1].id"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn config_validate_rejects_oversized_bounties_and_starting_gold() {
+        assert!(MobaConfig::default().validate().is_ok());
+
+        for (field, cfg) in [
+            (
+                "hero_xp_bounty",
+                MobaConfig {
+                    hero_xp_bounty: MAX_BOUNTY + 1,
+                    ..MobaConfig::default()
+                },
+            ),
+            (
+                "minion_xp_bounty",
+                MobaConfig {
+                    minion_xp_bounty: MAX_BOUNTY + 1,
+                    ..MobaConfig::default()
+                },
+            ),
+            (
+                "hero_gold_bounty",
+                MobaConfig {
+                    hero_gold_bounty: MAX_BOUNTY + 1,
+                    ..MobaConfig::default()
+                },
+            ),
+            (
+                "minion_gold_bounty",
+                MobaConfig {
+                    minion_gold_bounty: MAX_BOUNTY + 1,
+                    ..MobaConfig::default()
+                },
+            ),
+            (
+                "starting_gold",
+                MobaConfig {
+                    starting_gold: MAX_STARTING_GOLD + 1,
+                    ..MobaConfig::default()
+                },
+            ),
+        ] {
+            let err = cfg.validate().unwrap_err();
+            assert!(err.contains(field), "unexpected err for {field}: {err}");
+        }
+
+        let mut cfg = MobaConfig::default();
+        cfg.nav.edges = vec![(0, 1); MAX_NAV_EDGES + 1];
+        let err = cfg.validate().unwrap_err();
+        assert!(err.contains("nav.edges"), "unexpected err: {err}");
     }
 }

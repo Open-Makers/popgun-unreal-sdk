@@ -460,6 +460,7 @@ dependencies = [
  "serde",
  "sim",
  "spatial",
+ "toml",
 ]
 
 [[package]]

@@ -293,20 +293,30 @@ impl PopgunClient {
             any(feature = "genre-space", feature = "genre-moba"),
             not(target_arch = "wasm32")
         ))]
-        {
-            for mut bot in self.bots.drain(..) {
-                bot.session.disconnect();
-            }
+        let mut closing_bots = {
             self.bot_retry_at = None;
-        }
-        if let Some(mut session) = self.session.take() {
-            let emit_orphan_leave = session.hello_sent
-                && session.net.pump().is_some()
-                && !session.net.is_disconnected();
-            session.disconnect();
-            if emit_orphan_leave {
-                self.orphan_leave_tx = Some(protocol::encode(&Control::Leave));
+            std::mem::take(&mut self.bots)
+        };
+        let mut closing_session = self.session.take();
+        let emit_orphan_leave = closing_session.as_ref().is_some_and(|session| {
+            session.hello_sent && session.net.pump().is_some() && !session.net.is_disconnected()
+        });
+        {
+            let mut sessions: Vec<&mut Session> = Vec::new();
+            #[cfg(all(
+                any(feature = "genre-space", feature = "genre-moba"),
+                not(target_arch = "wasm32")
+            ))]
+            for bot in &mut closing_bots {
+                sessions.push(&mut bot.session);
             }
+            if let Some(session) = closing_session.as_mut() {
+                sessions.push(session);
+            }
+            Session::disconnect_many(&mut sessions);
+        }
+        if emit_orphan_leave {
+            self.orphan_leave_tx = Some(protocol::encode(&Control::Leave));
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -505,10 +515,11 @@ impl PopgunClient {
         if !supports_bots {
             return;
         }
-        while self.bots.len() > self.desired_bot_count {
-            if let Some(mut bot) = self.bots.pop() {
-                bot.session.disconnect();
-            }
+        if self.bots.len() > self.desired_bot_count {
+            let mut removed: Vec<_> = self.bots.drain(self.desired_bot_count..).collect();
+            let mut sessions: Vec<&mut Session> =
+                removed.iter_mut().map(|bot| &mut bot.session).collect();
+            Session::disconnect_many(&mut sessions);
         }
         if let Some(retry_at) = self.bot_retry_at {
             if Instant::now() < retry_at {
@@ -678,28 +689,32 @@ impl PopgunClient {
                 not(target_arch = "wasm32")
             ))]
             {
-                let mut pruned_any = false;
-                self.bots.retain_mut(|bot| {
-                    if bot.session.net.update(clamped_dt).is_err()
+                let mut pruned = Vec::new();
+                let mut i = 0;
+                while i < self.bots.len() {
+                    let bot = &mut self.bots[i];
+                    let should_prune = if bot.session.net.update(clamped_dt).is_err()
                         || bot.session.net.is_disconnected()
                     {
-                        bot.session.disconnect();
-                        pruned_any = true;
-                        return false;
+                        true
+                    } else {
+                        if bot.session.net.is_connected() && !bot.session.hello_sent {
+                            bot.session.send_hello();
+                            bot.session.hello_sent = true;
+                        }
+                        bot.session.handle_controls();
+                        bot.session.rejected.is_some()
+                    };
+                    if should_prune {
+                        pruned.push(self.bots.remove(i));
+                    } else {
+                        i += 1;
                     }
-                    if bot.session.net.is_connected() && !bot.session.hello_sent {
-                        bot.session.send_hello();
-                        bot.session.hello_sent = true;
-                    }
-                    bot.session.handle_controls();
-                    if bot.session.rejected.is_some() {
-                        bot.session.disconnect();
-                        pruned_any = true;
-                        return false;
-                    }
-                    true
-                });
-                if pruned_any {
+                }
+                if !pruned.is_empty() {
+                    let mut sessions: Vec<&mut Session> =
+                        pruned.iter_mut().map(|bot| &mut bot.session).collect();
+                    Session::disconnect_many(&mut sessions);
                     self.bot_retry_at = Some(Instant::now() + BOT_RETRY_COOLDOWN);
                 }
                 if self.is_connected() && self.bots.len() != self.desired_bot_count {

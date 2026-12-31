@@ -220,20 +220,19 @@ fn canonical_f32_bits(v: f32) -> u32 {
 }
 
 impl FpsMap {
-    pub fn from_toml(src: &str) -> Result<Self, FpsMapError> {
-        let map: Self = toml::from_str(src)?;
-        if !map.half_extent.is_finite() || map.half_extent <= 0.0 {
-            return Err(FpsMapError::InvalidHalfExtent(map.half_extent));
+    pub fn validate(&self) -> Result<(), FpsMapError> {
+        if !self.half_extent.is_finite() || self.half_extent <= 0.0 {
+            return Err(FpsMapError::InvalidHalfExtent(self.half_extent));
         }
-        if map.spawns.is_empty() {
-            return Err(FpsMapError::NoSpawns(map.name));
+        if self.spawns.is_empty() {
+            return Err(FpsMapError::NoSpawns(self.name.clone()));
         }
-        for s in &map.spawns {
+        for s in &self.spawns {
             if !s.position.iter().all(|v| v.is_finite()) {
                 return Err(FpsMapError::InvalidSpawn);
             }
         }
-        for b in &map.obstacles {
+        for b in &self.obstacles {
             if !b.min.iter().chain(&b.max).all(|v| v.is_finite())
                 || b.min[0] > b.max[0]
                 || b.min[1] > b.max[1]
@@ -242,6 +241,12 @@ impl FpsMap {
                 return Err(FpsMapError::InvalidAabb);
             }
         }
+        Ok(())
+    }
+
+    pub fn from_toml(src: &str) -> Result<Self, FpsMapError> {
+        let map: Self = toml::from_str(src)?;
+        map.validate()?;
         Ok(map)
     }
 
@@ -376,6 +381,80 @@ impl FpsConfig {
         self.geometry
             .as_ref()
             .map_or_else(|| self.map.content_hash(), |g| g.content_hash)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        check_positive("walk_speed", self.walk_speed)?;
+        check_positive("sprint_speed", self.sprint_speed)?;
+        check_positive("crouch_speed", self.crouch_speed)?;
+        check_non_negative("air_control", self.air_control)?;
+        check_positive("jump_velocity", self.jump_velocity)?;
+        check_positive("gravity", self.gravity)?;
+        check_positive("capsule_radius", self.capsule_radius)?;
+        check_positive("capsule_height", self.capsule_height)?;
+        check_positive("crouch_capsule_height", self.crouch_capsule_height)?;
+        if self.crouch_capsule_height > self.capsule_height {
+            return Err(format!(
+                "crouch_capsule_height ({}) must be <= capsule_height ({})",
+                self.crouch_capsule_height, self.capsule_height
+            ));
+        }
+        check_positive("eye_height", self.eye_height)?;
+        if self.eye_height > self.capsule_height {
+            return Err(format!(
+                "eye_height ({}) must be <= capsule_height ({})",
+                self.eye_height, self.capsule_height
+            ));
+        }
+        check_positive("crouch_eye_height", self.crouch_eye_height)?;
+        if self.crouch_eye_height > self.crouch_capsule_height {
+            return Err(format!(
+                "crouch_eye_height ({}) must be <= crouch_capsule_height ({})",
+                self.crouch_eye_height, self.crouch_capsule_height
+            ));
+        }
+        check_positive("max_health", self.max_health)?;
+        check_non_negative("start_armor", self.start_armor)?;
+        if !self.armor_absorption.is_finite() || !(0.0..=1.0).contains(&self.armor_absorption) {
+            return Err(format!(
+                "armor_absorption must be in 0..=1 (got {})",
+                self.armor_absorption
+            ));
+        }
+        check_non_negative("respawn_delay_secs", self.respawn_delay_secs)?;
+        if self.max_rewind_ms > 5_000 {
+            return Err(format!(
+                "max_rewind_ms must be <= 5000 (got {})",
+                self.max_rewind_ms
+            ));
+        }
+        if self.score_limit == 0 {
+            return Err("score_limit must be > 0".into());
+        }
+        self.map.validate().map_err(|e| format!("map: {e}"))?;
+        if self.capsule_radius >= self.map.half_extent {
+            return Err(format!(
+                "capsule_radius ({}) must be < map.half_extent ({})",
+                self.capsule_radius, self.map.half_extent
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn check_positive(name: &str, v: f32) -> Result<(), String> {
+    if v.is_finite() && v > 0.0 {
+        Ok(())
+    } else {
+        Err(format!("{name} must be finite and > 0 (got {v})"))
+    }
+}
+
+fn check_non_negative(name: &str, v: f32) -> Result<(), String> {
+    if v.is_finite() && v >= 0.0 {
+        Ok(())
+    } else {
+        Err(format!("{name} must be finite and >= 0 (got {v})"))
     }
 }
 
@@ -2457,5 +2536,27 @@ team = 0
             read_entity(&mut sim::FieldReader::new(w_dead.as_bytes())).expect("decode dead entity");
         assert!(!decoded_dead.alive);
         assert!(!decoded_dead.crouched);
+    }
+
+    #[test]
+    fn config_validate_default_and_invalid_cases() {
+        assert!(FpsConfig::default().validate().is_ok());
+
+        let cfg = FpsConfig {
+            walk_speed: 0.0,
+            ..Default::default()
+        };
+        let err = cfg.validate().unwrap_err();
+        assert!(err.contains("walk_speed"), "unexpected err: {err}");
+
+        let mut cfg = FpsConfig::default();
+        cfg.map.spawns.clear();
+        let err = cfg.validate().unwrap_err();
+        assert!(err.contains("map"), "unexpected err: {err}");
+
+        let mut cfg = FpsConfig::default();
+        cfg.capsule_radius = cfg.map.half_extent;
+        let err = cfg.validate().unwrap_err();
+        assert!(err.contains("capsule_radius"), "unexpected err: {err}");
     }
 }

@@ -4,7 +4,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::abi::PopgunMobaHud;
 use crate::genre::{BasicInput, FpsControlInput, GenreCodec, InputBuffer, lookup_genre};
@@ -15,6 +15,10 @@ use protocol::{CORE_VERSION, Control, FullSnapshot, Hello, Tick};
 pub(crate) const DEFAULT_RULES_NAME: &str = "space";
 #[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_PORT: u16 = 7777;
+#[cfg(not(target_arch = "wasm32"))]
+const LEAVE_GRACE: Duration = Duration::from_millis(300);
+#[cfg(not(target_arch = "wasm32"))]
+const LEAVE_PUMP_STEP: Duration = Duration::from_millis(10);
 const TELEMETRY_WINDOW_SECS: f64 = 0.5;
 const TELEMETRY_EMA_ALPHA: f64 = 0.35;
 
@@ -531,13 +535,66 @@ impl Session {
         })
     }
 
-    pub(crate) fn disconnect(&mut self) {
-        if self.hello_sent {
-            self.send_control(&Control::Leave);
-            self.net.flush();
+    pub(crate) fn disconnect_many(sessions: &mut [&mut Self]) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut awaiting_close: Vec<usize> = Vec::new();
+            for (idx, session) in sessions.iter_mut().enumerate() {
+                if session.hello_sent
+                    && session.welcomed
+                    && session.rejected.is_none()
+                    && session.net.pump().is_none()
+                    && session.net.is_connected()
+                    && !session.net.is_disconnected()
+                {
+                    session.send_control(&Control::Leave);
+                    session.net.flush();
+                    awaiting_close.push(idx);
+                } else {
+                    if session.hello_sent {
+                        session.send_control(&Control::Leave);
+                        session.net.flush();
+                    }
+                    session.net.disconnect();
+                    session.net.flush();
+                }
+            }
+
+            if !awaiting_close.is_empty() {
+                let deadline = Instant::now() + LEAVE_GRACE;
+                let mut last = Instant::now();
+                while Instant::now() < deadline && !awaiting_close.is_empty() {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(LEAVE_PUMP_STEP.min(remaining));
+                    let now = Instant::now();
+                    let dt = now.saturating_duration_since(last).as_secs_f64();
+                    last = now;
+                    awaiting_close.retain(|&idx| {
+                        let session = &mut sessions[idx];
+                        if session.net.update(dt).is_err() || session.net.is_disconnected() {
+                            return false;
+                        }
+                        session.net.flush();
+                        true
+                    });
+                }
+                for idx in awaiting_close {
+                    sessions[idx].net.disconnect();
+                    sessions[idx].net.flush();
+                }
+            }
         }
-        self.net.disconnect();
-        self.net.flush();
+        #[cfg(target_arch = "wasm32")]
+        {
+            for session in sessions.iter_mut() {
+                if session.hello_sent {
+                    session.send_control(&Control::Leave);
+                    session.net.flush();
+                }
+                session.net.disconnect();
+                session.net.flush();
+            }
+        }
     }
 
     pub(crate) fn send_control(&mut self, msg: &Control) {
@@ -677,5 +734,168 @@ impl Session {
             self.net.send(ChannelKind::Unreliable, payload);
             self.telemetry.record_input();
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "genre-space"))]
+mod tests {
+    use super::*;
+    use net::{NetServer, ServerNetEvent};
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    #[test]
+    fn udp_disconnect_delivers_leave_before_transport_close() {
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let mut server =
+            NetServer::bind(loopback, vec![], DEV_PROTOCOL_ID, DEV_PRIVATE_KEY).expect("bind");
+        let addr = server.local_addr().expect("addr");
+
+        let mut session = Session::connect(addr, "space", "bot-1").expect("connect");
+        let dt = Duration::from_millis(16);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut client_id = None;
+        let mut saw_hello = false;
+
+        while !saw_hello && Instant::now() < deadline {
+            session.net.update(dt.as_secs_f64()).expect("client update");
+            if session.net.is_connected() && !session.hello_sent {
+                session.send_hello();
+                session.hello_sent = true;
+            }
+            session.net.flush();
+
+            for ev in server.update(dt).expect("server update") {
+                if let ServerNetEvent::Connected(cid) = ev {
+                    client_id = Some(cid);
+                }
+            }
+            if let Some(cid) = client_id {
+                while let Some(bytes) = server.receive(cid, Channel::ReliableOrdered) {
+                    if matches!(protocol::decode::<Control>(&bytes), Ok(Control::Hello(_))) {
+                        saw_hello = true;
+                    }
+                }
+            }
+            server.flush();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_hello, "client should complete Hello");
+        session.welcomed = true;
+
+        let saw_leave = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let saw_leave_srv = Arc::clone(&saw_leave);
+        let stop_srv = Arc::clone(&stop);
+
+        // Run a 30 Hz server loop on a background thread while the client calls disconnect_many().
+        let server_thread = std::thread::spawn(move || {
+            let tick = Duration::from_millis(33);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !stop_srv.load(Ordering::Relaxed) && Instant::now() < deadline {
+                let _ = server.update(tick);
+                for cid in server.clients() {
+                    while let Some(bytes) = server.receive(cid, Channel::ReliableOrdered) {
+                        if matches!(protocol::decode::<Control>(&bytes), Ok(Control::Leave)) {
+                            saw_leave_srv.store(true, Ordering::SeqCst);
+                            server.disconnect(cid);
+                        }
+                    }
+                }
+                server.flush();
+                std::thread::sleep(tick);
+            }
+        });
+
+        Session::disconnect_many(&mut [&mut session]);
+        stop.store(true, Ordering::Relaxed);
+        server_thread.join().expect("server thread");
+
+        assert!(
+            saw_leave.load(Ordering::SeqCst),
+            "server must receive Control::Leave before the UDP connection closes"
+        );
+        assert!(
+            session.net.is_disconnected(),
+            "client transport must be disconnected after disconnect_many()"
+        );
+    }
+
+    #[test]
+    fn udp_disconnect_is_bounded_when_server_is_silent() {
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let mut server =
+            NetServer::bind(loopback, vec![], DEV_PROTOCOL_ID, DEV_PRIVATE_KEY).expect("bind");
+        let addr = server.local_addr().expect("addr");
+
+        let mut session = Session::connect(addr, "space", "bot-2").expect("connect");
+        let dt = Duration::from_millis(16);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !session.hello_sent && Instant::now() < deadline {
+            session.net.update(dt.as_secs_f64()).expect("client update");
+            if session.net.is_connected() && !session.hello_sent {
+                session.send_hello();
+                session.hello_sent = true;
+            }
+            session.net.flush();
+            let _ = server.update(dt);
+            server.flush();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(session.hello_sent, "client should connect");
+        session.welcomed = true;
+
+        // Drop the server so nobody replies to Control::Leave.
+        drop(server);
+
+        let start = Instant::now();
+        Session::disconnect_many(&mut [&mut session]);
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "disconnect_many() must not block indefinitely, took {elapsed:?}"
+        );
+        assert!(session.net.is_disconnected());
+    }
+
+    #[test]
+    fn udp_disconnect_skips_grace_wait_when_rejected() {
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let mut server =
+            NetServer::bind(loopback, vec![], DEV_PROTOCOL_ID, DEV_PRIVATE_KEY).expect("bind");
+        let addr = server.local_addr().expect("addr");
+
+        let mut session = Session::connect(addr, "space", "bot-3").expect("connect");
+        let dt = Duration::from_millis(16);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !session.hello_sent && Instant::now() < deadline {
+            session.net.update(dt.as_secs_f64()).expect("client update");
+            if session.net.is_connected() && !session.hello_sent {
+                session.send_hello();
+                session.hello_sent = true;
+            }
+            session.net.flush();
+            let _ = server.update(dt);
+            server.flush();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(session.hello_sent, "client should connect");
+        session.rejected = Some("ServerFull".to_owned());
+
+        // Drop the server so it stays silent after rejecting the bot.
+        drop(server);
+
+        let start = Instant::now();
+        Session::disconnect_many(&mut [&mut session]);
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "rejected session must skip grace wait, took {elapsed:?}"
+        );
+        assert!(session.net.is_disconnected());
     }
 }

@@ -237,6 +237,98 @@ const fn default_max_chunks_per_tick() -> usize {
 
 impl Schema for SurvivalConfig {}
 
+const fn is_valid_item_id(id: u8) -> bool {
+    matches!(
+        id,
+        1..=19
+            | ITEM_CUTLASS
+            | ITEM_FLINTLOCK
+            | ITEM_TOOL
+            | ITEM_PROVISIONS
+            | ITEM_SHOVEL
+            | ITEM_PICKAXE
+    )
+}
+
+fn check_positive(name: &str, v: f32) -> Result<(), String> {
+    if v.is_finite() && v > 0.0 {
+        Ok(())
+    } else {
+        Err(format!("{name} must be finite and > 0 (got {v})"))
+    }
+}
+
+impl SurvivalConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(0..=8).contains(&self.world_radius_chunks) {
+            return Err(format!(
+                "world_radius_chunks must be in 0..=8 (got {})",
+                self.world_radius_chunks
+            ));
+        }
+        if !(1..=6).contains(&self.view_radius_chunks) {
+            return Err(format!(
+                "view_radius_chunks must be in 1..=6 (got {})",
+                self.view_radius_chunks
+            ));
+        }
+        if !(1..=8).contains(&self.max_chunks_per_tick) {
+            return Err(format!(
+                "max_chunks_per_tick must be in 1..=8 (got {})",
+                self.max_chunks_per_tick
+            ));
+        }
+        check_positive("move_speed", self.move_speed)?;
+        check_positive("jump_speed", self.jump_speed)?;
+        check_positive("gravity", self.gravity)?;
+        check_positive("reach_distance", self.reach_distance)?;
+        if !(1..=16).contains(&self.max_support_distance) {
+            return Err(format!(
+                "max_support_distance must be in 1..=16 (got {})",
+                self.max_support_distance
+            ));
+        }
+        check_positive("max_hp", self.max_hp)?;
+        check_positive("max_stamina", self.max_stamina)?;
+
+        if self.recipes.len() > 256 {
+            return Err(format!(
+                "recipes: at most 256 entries (got {})",
+                self.recipes.len()
+            ));
+        }
+        let mut seen_ids = BTreeSet::new();
+        for (i, recipe) in self.recipes.iter().enumerate() {
+            if !seen_ids.insert(recipe.id) {
+                return Err(format!("recipes[{i}].id duplicate id {}", recipe.id));
+            }
+            if recipe.inputs.is_empty() {
+                return Err(format!("recipes[{i}].inputs must not be empty"));
+            }
+            for (j, &(block_id, count)) in recipe.inputs.iter().enumerate() {
+                if !is_valid_item_id(block_id) {
+                    return Err(format!(
+                        "recipes[{i}].inputs[{j}]: invalid block/item id {block_id}"
+                    ));
+                }
+                if count == 0 {
+                    return Err(format!("recipes[{i}].inputs[{j}]: count must be > 0"));
+                }
+            }
+            if !is_valid_item_id(recipe.output_block) {
+                return Err(format!(
+                    "recipes[{i}].output_block: invalid block/item id {}",
+                    recipe.output_block
+                ));
+            }
+            if recipe.output_count == 0 {
+                return Err(format!("recipes[{i}].output_count must be > 0"));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Default for SurvivalConfig {
     fn default() -> Self {
         Self {
@@ -4317,5 +4409,35 @@ mod tests {
                 "torch must never go out at tick {tick}"
             );
         }
+    }
+
+    #[test]
+    fn config_validate_default_and_invalid_cases() {
+        assert!(SurvivalConfig::default().validate().is_ok());
+
+        let cfg = SurvivalConfig {
+            view_radius_chunks: 9,
+            ..Default::default()
+        };
+        let err = cfg.validate().unwrap_err();
+        assert!(err.contains("view_radius_chunks"), "unexpected err: {err}");
+
+        let mut cfg = SurvivalConfig::default();
+        cfg.recipes[0].output_block = 250;
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            err.contains("recipes[0].output_block"),
+            "unexpected err: {err}"
+        );
+
+        let cfg = SurvivalConfig {
+            max_support_distance: 0,
+            ..Default::default()
+        };
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            err.contains("max_support_distance"),
+            "unexpected err: {err}"
+        );
     }
 }

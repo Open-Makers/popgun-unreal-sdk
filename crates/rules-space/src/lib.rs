@@ -26,7 +26,8 @@ pub mod assault;
 pub mod carriers;
 
 pub use assault::{
-    TORPEDO_COOLDOWN, TORPEDO_MAX_AMMO, kind_hit_radius, kind_max_hp, laser_hit_radius,
+    AssaultConfig, FlakConfig, KindStats, SubsystemStats, TORPEDO_COOLDOWN, TORPEDO_MAX_AMMO,
+    TorpedoConfig, kind_hit_radius, kind_max_hp, laser_hit_radius,
 };
 
 /// Max primary-fire gimbal angle from the ship nose in Carrier Assault (24° client + 2° tolerance).
@@ -324,6 +325,126 @@ pub struct SpaceConfig {
     /// Server-authoritative carriers spawn roles; set only by [`SpaceConfig::carriers`].
     #[serde(default)]
     pub carriers_spawns: bool,
+    /// Carrier Assault balance parameters (timers, torpedoes, flak, subsystem stats).
+    #[serde(default)]
+    pub assault: assault::AssaultConfig,
+}
+
+/// Upper bound on lag-compensation rewind window in milliseconds (matches `rules-fps`).
+const MAX_REWIND_MS: u32 = 5_000;
+/// Upper bound on ship collision radius in metres (matches `assault::AssaultConfig::validate`).
+const MAX_SHIP_RADIUS: f32 = 250.0;
+/// Upper bound on map-scale distances and projectile speeds that feed spatial broadphase queries.
+const MAX_MAP_RANGE: f32 = 20_000.0;
+/// Upper bound on total NPC ships (`npc_patrols + npc_pirates`) spawned during `init`.
+const MAX_NPCS: u32 = 256;
+/// Upper bound on static arena obstacles iterated per ship/projectile/laser each tick.
+const MAX_OBSTACLES: usize = 512;
+/// Upper bound on safe zones iterated per ship/projectile/laser each tick.
+const MAX_SAFE_ZONES: usize = 64;
+
+impl SpaceConfig {
+    /// Rejects non-finite, non-positive, or out-of-range values that could cause NaN,
+    /// division-by-zero, panics, or oversized spatial broadphase queries.
+    pub fn validate(&self) -> Result<(), String> {
+        let pos = |name: &str, v: f32| {
+            if v.is_finite() && v > 0.0 {
+                Ok(())
+            } else {
+                Err(format!("{name} must be > 0"))
+            }
+        };
+        let non_neg = |name: &str, v: f32| {
+            if v.is_finite() && v >= 0.0 {
+                Ok(())
+            } else {
+                Err(format!("{name} must be >= 0"))
+            }
+        };
+        let pos_max = |name: &str, v: f32, max: f32| {
+            if v.is_finite() && v > 0.0 && v <= max {
+                Ok(())
+            } else {
+                Err(format!("{name} must be in (0, {max}]"))
+            }
+        };
+        let non_neg_max = |name: &str, v: f32, max: f32| {
+            if v.is_finite() && v >= 0.0 && v <= max {
+                Ok(())
+            } else {
+                Err(format!("{name} must be in [0, {max}]"))
+            }
+        };
+
+        pos("max_speed", self.max_speed)?;
+        pos("thrust_accel", self.thrust_accel)?;
+        non_neg("damping", self.damping)?;
+        pos("rot_speed", self.rot_speed)?;
+        if !self.boost_multiplier.is_finite() || self.boost_multiplier < 1.0 {
+            return Err("boost_multiplier must be >= 1".into());
+        }
+        pos_max("ship_radius", self.ship_radius, MAX_SHIP_RADIUS)?;
+        pos_max("laser_range", self.laser_range, MAX_MAP_RANGE)?;
+        pos_max("missile_lock_range", self.missile_lock_range, MAX_MAP_RANGE)?;
+        non_neg("laser_damage", self.laser_damage)?;
+        pos("laser_cooldown", self.laser_cooldown)?;
+        non_neg("laser_heat", self.laser_heat)?;
+        non_neg("ballistic_damage", self.ballistic_damage)?;
+        pos_max("ballistic_speed", self.ballistic_speed, MAX_MAP_RANGE)?;
+        pos("ballistic_cooldown", self.ballistic_cooldown)?;
+        pos("ballistic_ttl", self.ballistic_ttl)?;
+        non_neg("missile_damage", self.missile_damage)?;
+        pos_max("missile_speed", self.missile_speed, MAX_MAP_RANGE)?;
+        pos("missile_turn_rate", self.missile_turn_rate)?;
+        pos("missile_cooldown", self.missile_cooldown)?;
+        pos("missile_ttl", self.missile_ttl)?;
+        pos("max_heat", self.max_heat)?;
+        non_neg("heat_cool_rate", self.heat_cool_rate)?;
+        non_neg("reload_secs", self.reload_secs)?;
+        if self.rewind_max_ms > MAX_REWIND_MS {
+            return Err(format!(
+                "rewind_max_ms must be <= {MAX_REWIND_MS} (got {})",
+                self.rewind_max_ms
+            ));
+        }
+        pos("max_hull", self.max_hull)?;
+        pos("max_shield", self.max_shield)?;
+        non_neg("shield_regen_per_sec", self.shield_regen_per_sec)?;
+        non_neg("shield_regen_delay", self.shield_regen_delay)?;
+        non_neg("shield_damage_mult", self.shield_damage_mult)?;
+        non_neg("hull_damage_mult", self.hull_damage_mult)?;
+        non_neg("respawn_secs", self.respawn_secs)?;
+        if !self.cargo_drop_ratio.is_finite() || !(0.0..=1.0).contains(&self.cargo_drop_ratio) {
+            return Err("cargo_drop_ratio must be in [0, 1]".into());
+        }
+        non_neg_max("arena_radius", self.arena_radius, MAX_MAP_RANGE)?;
+        non_neg("out_of_bounds_secs", self.out_of_bounds_secs)?;
+        let total_npcs = self.npc_patrols.saturating_add(self.npc_pirates);
+        if total_npcs > MAX_NPCS {
+            return Err(format!(
+                "npc_patrols + npc_pirates must be <= {MAX_NPCS} (got {total_npcs})"
+            ));
+        }
+        if self.obstacles.len() > MAX_OBSTACLES {
+            return Err(format!(
+                "obstacles count must be <= {MAX_OBSTACLES} (got {})",
+                self.obstacles.len()
+            ));
+        }
+        if self.safe_zones.len() > MAX_SAFE_ZONES {
+            return Err(format!(
+                "safe_zones count must be <= {MAX_SAFE_ZONES} (got {})",
+                self.safe_zones.len()
+            ));
+        }
+        for (i, obs) in self.obstacles.iter().enumerate() {
+            pos(&format!("obstacles[{i}].radius"), obs.radius)?;
+        }
+        for (i, zone) in self.safe_zones.iter().enumerate() {
+            pos(&format!("safe_zones[{i}].radius"), zone.radius)?;
+        }
+        self.assault.validate()
+    }
 }
 
 fn default_arena_radius() -> f32 {
@@ -407,6 +528,7 @@ impl Default for SpaceConfig {
             npc_patrols: 0,
             npc_pirates: 0,
             carriers_spawns: false,
+            assault: assault::AssaultConfig::default(),
         }
     }
 }
@@ -673,7 +795,7 @@ impl Ship {
             kind: KIND_FIGHTER,
             is_bot: false,
             torpedo_ammo: if cfg.carriers_spawns {
-                assault::TORPEDO_MAX_AMMO
+                cfg.assault.torpedo.max_ammo
             } else {
                 0
             },
@@ -1121,7 +1243,7 @@ fn respawn_ship(
     ship.out_of_bounds_timer = 0.0;
     ship.last_shield_cmd = SHIELD_CMD_NONE;
     ship.torpedo_ammo = if cfg.carriers_spawns {
-        assault::TORPEDO_MAX_AMMO
+        cfg.assault.torpedo.max_ammo
     } else {
         0
     };
@@ -1208,6 +1330,7 @@ impl GameRules for SpaceRules {
     fn init(_map: &MapData, cfg: &SpaceConfig, world: &mut World) -> SpaceState {
         let mut st = SpaceState {
             cfg: cfg.clone(),
+            assault: assault::Assault::new(&cfg.assault),
             ..SpaceState::default()
         };
         if cfg.carriers_spawns {
@@ -1475,7 +1598,7 @@ impl GameRules for SpaceRules {
                                     e.velocity = vel;
                                 }
                                 st.grid.upsert(id.0 as u64, next_pos);
-                                assault::resupply(ship, next_pos);
+                                assault::resupply(ship, next_pos, cfg);
                                 continue;
                             }
                             let pad = ship.dock.pad;
@@ -1507,7 +1630,7 @@ impl GameRules for SpaceRules {
                                 e.velocity = Vec3::ZERO;
                             }
                             st.grid.upsert(id.0 as u64, pad);
-                            assault::resupply(ship, pad);
+                            assault::resupply(ship, pad, cfg);
                             continue;
                         }
                         DockPhase::Approach => {
@@ -1606,7 +1729,7 @@ impl GameRules for SpaceRules {
                                     e.velocity = next_vel;
                                 }
                                 st.grid.upsert(id.0 as u64, next_pos);
-                                assault::resupply(ship, next_pos);
+                                assault::resupply(ship, next_pos, cfg);
                                 continue;
                             }
                         }
@@ -1657,7 +1780,7 @@ impl GameRules for SpaceRules {
                                     e.velocity = Vec3::ZERO;
                                 }
                                 st.grid.upsert(id.0 as u64, prev_pos);
-                                assault::resupply(ship, prev_pos);
+                                assault::resupply(ship, prev_pos, cfg);
                                 continue;
                             } else if ship.dock.armed
                                 && vel.length() < DOCK_AUTO_LAND_SPEED
@@ -1681,7 +1804,7 @@ impl GameRules for SpaceRules {
                                         e.velocity = Vec3::ZERO;
                                     }
                                     st.grid.upsert(id.0 as u64, prev_pos);
-                                    assault::resupply(ship, prev_pos);
+                                    assault::resupply(ship, prev_pos, cfg);
                                     continue;
                                 }
                             } else {
@@ -1845,7 +1968,7 @@ impl GameRules for SpaceRules {
             }
             st.grid.upsert(id.0 as u64, collided_pos);
             if cfg.carriers_spawns {
-                assault::resupply(ship, collided_pos);
+                assault::resupply(ship, collided_pos, cfg);
             }
 
             // Arena boundary countdown: destroy ship if it stays outside for out_of_bounds_secs.
@@ -1934,7 +2057,7 @@ impl GameRules for SpaceRules {
                     assault::pick_torpedo_target(&torpedo_targets, cfg, team, collided_pos, forward)
             {
                 ship.torpedo_ammo -= 1;
-                ship.torpedo_cooldown_timer = assault::TORPEDO_COOLDOWN;
+                ship.torpedo_cooldown_timer = cfg.assault.torpedo.cooldown;
                 fired_torpedo = true;
                 new_torpedoes.push((id, target, nose));
                 ctx.events.push(SpaceEvent::WeaponFired {
@@ -2243,7 +2366,7 @@ impl GameRules for SpaceRules {
             let mid = (prev + obs_end) * 0.5;
             // Subsystems and torpedoes are far larger than ships; the query must reach their centers.
             let max_radius = if cfg.carriers_spawns {
-                assault::MAX_HIT_RADIUS
+                cfg.assault.max_hit_radius(cfg.ship_radius)
             } else {
                 cfg.ship_radius
             };
@@ -4371,5 +4494,86 @@ mod tests {
             },
         )]));
         assert!(laser_hit(&aevs_hit), "arena laser on centreline must hit");
+    }
+
+    #[test]
+    fn space_config_validate_and_toml_roundtrip() {
+        assert!(SpaceConfig::default().validate().is_ok());
+        let carriers_cfg = SpaceConfig::carriers();
+        assert!(carriers_cfg.validate().is_ok());
+
+        let mut bad_speed = carriers_cfg.clone();
+        bad_speed.assault.flak.plasma_speed = 0.0;
+        let err = bad_speed.validate().unwrap_err();
+        assert!(
+            err.contains("assault.flak.plasma_speed"),
+            "unexpected error: {err}"
+        );
+
+        let mut bad_radius = carriers_cfg.clone();
+        bad_radius.assault.subsystems.core.hit_radius = 1000.0;
+        let err = bad_radius.validate().unwrap_err();
+        assert!(
+            err.contains("assault.subsystems.core.hit_radius"),
+            "unexpected error: {err}"
+        );
+
+        let bad_rewind = SpaceConfig {
+            rewind_max_ms: MAX_REWIND_MS + 1,
+            ..SpaceConfig::default()
+        };
+        assert!(bad_rewind.validate().unwrap_err().contains("rewind_max_ms"));
+
+        let bad_ship_r = SpaceConfig {
+            ship_radius: MAX_SHIP_RADIUS + 1.0,
+            ..SpaceConfig::default()
+        };
+        assert!(bad_ship_r.validate().unwrap_err().contains("ship_radius"));
+
+        let bad_lock = SpaceConfig {
+            missile_lock_range: MAX_MAP_RANGE + 1.0,
+            ..SpaceConfig::default()
+        };
+        assert!(
+            bad_lock
+                .validate()
+                .unwrap_err()
+                .contains("missile_lock_range")
+        );
+
+        let bad_npcs = SpaceConfig {
+            npc_patrols: MAX_NPCS,
+            npc_pirates: 1,
+            ..SpaceConfig::default()
+        };
+        assert!(bad_npcs.validate().unwrap_err().contains("npc_patrols"));
+
+        let bad_proj_speed = SpaceConfig {
+            ballistic_speed: MAX_MAP_RANGE + 1.0,
+            ..SpaceConfig::default()
+        };
+        assert!(
+            bad_proj_speed
+                .validate()
+                .unwrap_err()
+                .contains("ballistic_speed")
+        );
+
+        let bad_obs = SpaceConfig {
+            obstacles: vec![
+                Obstacle {
+                    center: [0.0; 3],
+                    radius: 10.0,
+                    is_station: false,
+                };
+                MAX_OBSTACLES + 1
+            ],
+            ..SpaceConfig::default()
+        };
+        assert!(bad_obs.validate().unwrap_err().contains("obstacles"));
+
+        let val = toml::Value::try_from(&carriers_cfg).expect("serialize SpaceConfig to toml");
+        let roundtripped: SpaceConfig = val.try_into().expect("deserialize SpaceConfig from toml");
+        assert_eq!(roundtripped, carriers_cfg);
     }
 }
