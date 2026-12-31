@@ -89,6 +89,13 @@ namespace SpaceArenaDock
 		}
 		return FMath::Clamp(Clamped - DeltaSeconds / GearRetractDurationSec, 0.0f, 1.0f);
 	}
+
+	// Visual-only hull drop so short gear meets the pad while landed.
+	inline float StepSettleCm(float CurrentCm, float MaxDropCm, uint8 GearPhase, float DeltaSeconds)
+	{
+		const float Target = (GearPhase == DockPhaseLanded) ? MaxDropCm : 0.0f;
+		return FMath::FInterpTo(CurrentCm, Target, DeltaSeconds, 2.4f);
+	}
 }
 
 UCLASS()
@@ -115,6 +122,8 @@ public:
 	bool IsViperClass() const { return (ShipClassIndex % 4) == 0; }
 	bool HasLoadedCockpitMesh() const;
 	bool IsUsing3DCockpit() const;
+	bool IsLandingCinematicActive() const { return LandingCinematicSec >= 0.0f; }
+	float GetLandingCinematicSec() const { return LandingCinematicSec; }
 	FTransform GetCameraWorldTransform() const;
 	float GetCameraFovDeg() const;
 	static bool Evaluate3DCockpitVisible(bool bInCockpitView, bool bInMenuVisible, bool bInLocalDead, int32 InShipClassIndex, bool bHasLoadedMesh);
@@ -286,6 +295,9 @@ private:
 		float NextDamageSparkTime = 0.0f;
 		uint8 DockPhase = SpaceArenaDock::DockPhaseNone;
 		float GearAlpha = 0.0f;
+		float GearSettleMaxCm = 0.0f;
+		float GearSettleCm = 0.0f;
+		FVector AppliedSettleOffsetCm = FVector::ZeroVector;
 		TWeakObjectPtr<USceneComponent> LandingGearRoot;
 		SpaceArenaAssault::FObjectiveVisual Objective;
 	};
@@ -405,7 +417,8 @@ private:
 		TArray<TWeakObjectPtr<UStaticMeshComponent>>& OutPlumes,
 		TArray<TWeakObjectPtr<UMaterialInstanceDynamic>>& OutPlumeMats,
 		TArray<FVector>& OutExhaustBaseOffsets,
-		TWeakObjectPtr<USceneComponent>& OutLandingGearRoot
+		TWeakObjectPtr<USceneComponent>& OutLandingGearRoot,
+		float& OutSettleDropCm
 	);
 
 	UPROPERTY(VisibleAnywhere)
@@ -570,7 +583,14 @@ private:
 	double LastOwnServerSnapTimeSec = 0.0;
 	FVector EstimatedOwnServerVelCm = FVector::ZeroVector;
 	float OwnGearAlpha = 0.0f;
+	float OwnGearSettleMaxCm = 0.0f;
+	float OwnGearSettleCm = 0.0f;
 	TWeakObjectPtr<USceneComponent> OwnLandingGearRoot;
+	// Orbiting autoland camera: seconds since approach start, -1 when inactive.
+	float LandingCinematicSec = -1.0f;
+	float LandingCinematicLandedSec = 0.0f;
+	void StepLandingCinematic(float DeltaSeconds);
+	void ApplyLandingCinematicCamera(float SafeDt);
 	bool bPendingLaunchFacing = false;
 	FVector LatchedTorpedoAimWorld = FVector::ZeroVector;
 	float LatchedTorpedoAimTimerSec = 0.0f;

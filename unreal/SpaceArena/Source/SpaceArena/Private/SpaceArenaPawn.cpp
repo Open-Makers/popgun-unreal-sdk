@@ -869,6 +869,8 @@ void ASpaceArenaPawn::DisconnectFromServer()
 	bHasLastOwnServerPos = false;
 	EstimatedOwnServerVelCm = FVector::ZeroVector;
 	OwnGearAlpha = 0.0f;
+	OwnGearSettleCm = 0.0f;
+	LandingCinematicSec = -1.0f;
 	LastLocalReconciledSnapTick = 0;
 	PredictionHistoryHead = 0;
 	PredictionHistoryCount = 0;
@@ -1159,14 +1161,34 @@ void ASpaceArenaPawn::ShiftPredictionHistory(const FVector& DeltaCm)
 
 namespace
 {
-	// 3-strut procedural landing gear (nose + 2 mains) mounted at underside Z=-25 cm.
-	// At full extension (scale Z=1), skid pads sit at Z=-425 cm (ship radius 4.0 m + 0.25 m pad clearance).
+	// Server holds a landed ship's centre this far above the pad (ship radius 4 m + 0.25 m clearance).
+	constexpr float LandedPadDepthCm = 425.0f;
+
+	FBox GetHullLocalBounds(const UStaticMesh* HullMesh)
+	{
+		if (HullMesh)
+		{
+			const FBox Box = HullMesh->GetBoundingBox();
+			if (Box.IsValid && !Box.GetExtent().IsNearlyZero())
+			{
+				return Box;
+			}
+		}
+		return FBox(FVector(-130.0f, -120.0f, -30.0f), FVector(120.0f, 120.0f, 40.0f));
+	}
+
+	// Tricycle gear sized from the hull bounds: short raked oleo legs under the belly. The hull
+	// visually settles by OutSettleDropCm when landed so the skids meet the pad, instead of
+	// standing on 4 m stilts to reach the server's collision-radius hover height.
 	USceneComponent* BuildLandingGearComponents(
 		AActor* OwnerActor,
 		USceneComponent* ParentComp,
-		const USpaceArenaVisualAssets* VisualAssets
+		const USpaceArenaVisualAssets* VisualAssets,
+		const FBox& HullBounds,
+		float& OutSettleDropCm
 	)
 	{
+		OutSettleDropCm = 0.0f;
 		if (!OwnerActor || !ParentComp || !VisualAssets || !VisualAssets->CylinderMesh || !VisualAssets->CubeMesh)
 		{
 			return nullptr;
@@ -1177,40 +1199,80 @@ namespace
 		{
 			return nullptr;
 		}
+		const FVector Ext = HullBounds.GetExtent();
+		const float Size = FMath::Clamp(Ext.X / 200.0f, 0.8f, 2.0f);
+		const float BellyZ = HullBounds.Min.Z + 4.0f * Size;
+		const float LegLen = 95.0f * Size;
+		OutSettleDropCm = FMath::Max(0.0f, LandedPadDepthCm + BellyZ - LegLen);
+
 		GearRoot->SetMobility(EComponentMobility::Movable);
 		GearRoot->SetupAttachment(ParentComp);
-		GearRoot->SetRelativeLocation(FVector(0.0f, 0.0f, -25.0f));
+		GearRoot->SetRelativeLocation(FVector(0.0f, 0.0f, BellyZ));
 		GearRoot->SetRelativeRotation(FRotator::ZeroRotator);
 		GearRoot->SetRelativeScale3D(FVector(1.0f, 1.0f, 0.01f));
 		GearRoot->RegisterComponent();
 
-		const FLinearColor StrutColor(0.20f, 0.23f, 0.28f);
-		const FLinearColor FootColor(0.34f, 0.38f, 0.44f);
+		const FLinearColor Gunmetal(0.07f, 0.08f, 0.10f);
+		const FLinearColor Chrome(0.62f, 0.66f, 0.72f);
+		const FLinearColor Accent(0.95f, 0.42f, 0.06f);
+		const FLinearColor PadColor(0.14f, 0.15f, 0.17f);
+		const FLinearColor BayColor(0.03f, 0.03f, 0.04f);
 
-		USpaceArenaVisualAssets::CreateColoredMeshComponent(
-			OwnerActor, GearRoot, VisualAssets->CylinderMesh, StrutColor,
-			FVector(0.14f, 0.14f, 4.0f), FRotator::ZeroRotator, FVector(115.0f, 0.0f, -200.0f)
-		);
-		USpaceArenaVisualAssets::CreateColoredMeshComponent(
-			OwnerActor, GearRoot, VisualAssets->CubeMesh, FootColor,
-			FVector(0.48f, 0.36f, 0.08f), FRotator::ZeroRotator, FVector(115.0f, 0.0f, -396.0f)
-		);
-
-		for (const float SideSign : { -1.0f, 1.0f })
+		auto Part = [&](UStaticMesh* Mesh, const FLinearColor& Color, const FVector& Scale, const FRotator& Rot, const FVector& Loc)
 		{
-			const float SideY = SideSign * 115.0f;
-			USpaceArenaVisualAssets::CreateColoredMeshComponent(
-				OwnerActor, GearRoot, VisualAssets->CylinderMesh, StrutColor,
-				FVector(0.16f, 0.16f, 4.0f), FRotator::ZeroRotator, FVector(-75.0f, SideY, -200.0f)
-			);
-			USpaceArenaVisualAssets::CreateColoredMeshComponent(
-				OwnerActor, GearRoot, VisualAssets->CubeMesh, FootColor,
-				FVector(0.64f, 0.40f, 0.08f), FRotator::ZeroRotator, FVector(-75.0f, SideY, -396.0f)
-			);
-		}
+			USpaceArenaVisualAssets::CreateColoredMeshComponent(OwnerActor, GearRoot, Mesh, Color, Scale, Rot, Loc);
+		};
+		UStaticMesh* Cyl = VisualAssets->CylinderMesh;
+		UStaticMesh* Cube = VisualAssets->CubeMesh;
+		UStaticMesh* Ball = VisualAssets->SphereMesh ? VisualAssets->SphereMesh.Get() : Cube;
+
+		// RakeSign tilts the leg forward (+1, nose) or aft (-1, mains) so the stance reads as sprung.
+		auto AddLeg = [&](const FVector& Mount, float RakeSign, float Girth)
+		{
+			const float Rake = 14.0f * RakeSign;
+			const FRotator LegRot(-Rake, 0.0f, 0.0f);
+			const FVector Down = LegRot.RotateVector(FVector(0.0f, 0.0f, -1.0f));
+			const FVector Knee = Mount + Down * (LegLen * 0.52f);
+			const FVector Foot = Mount + Down * (LegLen - 6.0f * Size);
+			const float G = Girth * Size;
+
+			// Open bay: dark recess plus two doors hinged outboard.
+			Part(Cube, BayColor, FVector(0.34f * G, 0.24f * G, 0.03f), FRotator::ZeroRotator, Mount + FVector(0.0f, 0.0f, 1.0f));
+			for (const float Side : { -1.0f, 1.0f })
+			{
+				Part(Cube, Gunmetal, FVector(0.34f * G, 0.02f, 0.16f * G), FRotator(0.0f, 0.0f, 0.0f),
+					Mount + FVector(0.0f, Side * 13.0f * G, -8.0f * G));
+			}
+			Part(Ball, Gunmetal, FVector(0.13f * G), FRotator::ZeroRotator, Mount);
+			// Upper strut + chrome oleo piston + orange torque-link collar.
+			Part(Cyl, Gunmetal, FVector(0.12f * G, 0.12f * G, LegLen * 0.0054f), LegRot, (Mount + Knee) * 0.5f);
+			Part(Cyl, Chrome, FVector(0.075f * G, 0.075f * G, LegLen * 0.0046f), LegRot, (Knee + Foot) * 0.5f);
+			Part(Cyl, Accent, FVector(0.15f * G, 0.15f * G, 0.05f * G), LegRot, Knee);
+			// Diagonal drag brace from the bay edge to the knee.
+			const FVector BraceTop = Mount + FVector(-RakeSign * 26.0f * G, 0.0f, -2.0f);
+			const FVector BraceVec = Knee - BraceTop;
+			const FRotator BraceRot = FRotationMatrix::MakeFromZ(BraceVec.GetSafeNormal()).Rotator();
+			Part(Cyl, Gunmetal, FVector(0.04f * G, 0.04f * G, BraceVec.Size() * 0.01f), BraceRot, (BraceTop + Knee) * 0.5f);
+			// Ankle and wide skid pad.
+			Part(Ball, Chrome, FVector(0.09f * G), FRotator::ZeroRotator, Foot);
+			Part(Cube, PadColor, FVector(0.46f * G, 0.30f * G, 0.06f * Size), FRotator::ZeroRotator, Foot + FVector(0.0f, 0.0f, -3.0f * Size));
+			Part(Cube, Accent, FVector(0.40f * G, 0.04f, 0.02f * Size), FRotator::ZeroRotator, Foot + FVector(0.0f, 0.0f, 0.5f * Size));
+		};
+
+		const float NoseX = HullBounds.Min.X + (HullBounds.Max.X - HullBounds.Min.X) * 0.74f;
+		const float MainX = HullBounds.Min.X + (HullBounds.Max.X - HullBounds.Min.X) * 0.30f;
+		const float MainY = FMath::Max(60.0f * Size, Ext.Y * 0.40f);
+		AddLeg(FVector(NoseX, 0.0f, 0.0f), 1.0f, 0.9f);
+		AddLeg(FVector(MainX, -MainY, 0.0f), -1.0f, 1.15f);
+		AddLeg(FVector(MainX, MainY, 0.0f), -1.0f, 1.15f);
 
 		GearRoot->SetVisibility(false, true);
 		return GearRoot;
+	}
+
+	bool IsLandedOnPad(bool bCarriers, uint8 Aux)
+	{
+		return bCarriers && SpaceArenaDock::DecodeDockPhase(Aux) == SpaceArenaDock::DockPhaseLanded && (Aux & 0x04u) == 0;
 	}
 
 	void ApplyLandingGearVisual(USceneComponent* GearRoot, float Alpha, bool bParentVisible)
@@ -1355,7 +1417,9 @@ void ASpaceArenaPawn::RebuildOwnShipVisual()
 			: nullptr;
 		CockpitMesh->SetStaticMesh(LoadedCockpit);
 	}
-	OwnLandingGearRoot = BuildLandingGearComponents(this, HullRoot, Assets);
+	OwnLandingGearRoot = BuildLandingGearComponents(
+		this, HullRoot, Assets, GetHullLocalBounds(bLoadedGlb ? ShipMesh : nullptr), OwnGearSettleMaxCm
+	);
 	ApplyLandingGearVisual(OwnLandingGearRoot.Get(), OwnGearAlpha, bMenuVisible || (!bCockpitView && !bLocalDead));
 	UpdateCockpitMeshVisibility();
 }
@@ -1509,7 +1573,7 @@ bool ASpaceArenaPawn::Evaluate3DCockpitVisible(
 
 bool ASpaceArenaPawn::IsUsing3DCockpit() const
 {
-	return Evaluate3DCockpitVisible(bCockpitView, bMenuVisible, bLocalDead, ShipClassIndex, HasLoadedCockpitMesh());
+	return Evaluate3DCockpitVisible(bCockpitView && !IsLandingCinematicActive(), bMenuVisible, bLocalDead, ShipClassIndex, HasLoadedCockpitMesh());
 }
 
 FTransform ASpaceArenaPawn::GetCameraWorldTransform() const
@@ -1579,6 +1643,69 @@ void ASpaceArenaPawn::ResetSteeringAndCameraState(bool bSnapChaseCam)
 	}
 }
 
+void ASpaceArenaPawn::StepLandingCinematic(float DeltaSeconds)
+{
+	if (!IsLandingCinematicActive())
+	{
+		return;
+	}
+	constexpr float HoldAfterTouchdownSec = 2.6f;
+	constexpr float MaxDurationSec = 25.0f;
+	LandingCinematicSec += DeltaSeconds;
+	if (OwnDockPhase == SpaceArenaDock::DockPhaseLanded)
+	{
+		LandingCinematicLandedSec += DeltaSeconds;
+	}
+	const bool bAborted = OwnDockPhase == SpaceArenaDock::DockPhaseNone;
+	if (bAborted || bLocalDead || bMenuVisible || !IsCarriersAssault()
+		|| LandingCinematicLandedSec > HoldAfterTouchdownSec || LandingCinematicSec > MaxDurationSec)
+	{
+		// Deliberate cut back to the normal view rather than a 140-degree swing.
+		LandingCinematicSec = -1.0f;
+		ChaseCamQuat = ShipQuat;
+		if (CameraBoom && Camera)
+		{
+			float BaseArm = 540.0f;
+			float BoostArm = 635.0f;
+			float BaseZ = 212.0f;
+			GetChaseCameraParamsForClass(ShipClassIndex, BaseArm, BoostArm, BaseZ);
+			CameraBoom->TargetOffset = FVector::ZeroVector;
+			CameraBoom->TargetArmLength = BaseArm;
+			CameraBoom->SocketOffset = FVector(0.0f, 0.0f, BaseZ);
+			Camera->SetFieldOfView(76.0f);
+		}
+	}
+}
+
+// Pulls the camera out and orbits the ship while autoland flies it onto the pad.
+void ASpaceArenaPawn::ApplyLandingCinematicCamera(float SafeDt)
+{
+	HullRoot->SetVisibility(true, true);
+	HullRoot->SetRelativeLocation(FVector(0.0f, 0.0f, -OwnGearSettleCm));
+	if (!ShipQuat.ContainsNaN())
+	{
+		HullRoot->SetRelativeRotation(ShipQuat);
+	}
+	ApplyLandingGearVisual(OwnLandingGearRoot.Get(), OwnGearAlpha, true);
+	UpdateCockpitMeshVisibility();
+
+	const float T = LandingCinematicSec;
+	const float Ease = FMath::SmoothStep(0.0f, 7.0f, T);
+	const float ShipYaw = ShipQuat.Rotator().Yaw;
+	const FQuat TargetQuat = FRotator(-FMath::Lerp(8.0f, 22.0f, Ease), ShipYaw + 155.0f + T * 13.0f, 0.0f).Quaternion();
+	ChaseCamQuat = FQuat::Slerp(ChaseCamQuat, TargetQuat, 1.0f - FMath::Exp(-SafeDt * 2.0f)).GetNormalized();
+	if (!ChaseCamQuat.ContainsNaN())
+	{
+		CameraBoom->SetRelativeRotation(ChaseCamQuat);
+	}
+	CameraBoom->TargetArmLength = FMath::FInterpTo(CameraBoom->TargetArmLength, 1900.0f, SafeDt, 1.1f);
+	CameraBoom->SocketOffset = FMath::VInterpTo(CameraBoom->SocketOffset, FVector::ZeroVector, SafeDt, 2.0f);
+	CameraBoom->TargetOffset = FMath::VInterpTo(CameraBoom->TargetOffset, FVector(0.0f, 0.0f, -OwnGearSettleCm * 0.8f), SafeDt, 2.0f);
+	Camera->SetRelativeLocation(FVector::ZeroVector);
+	Camera->SetRelativeRotation(FRotator::ZeroRotator);
+	Camera->SetFieldOfView(FMath::FInterpTo(Camera->FieldOfView, 58.0f, SafeDt, 1.4f));
+}
+
 void ASpaceArenaPawn::ApplyCameraMode(float DeltaSeconds)
 {
 	if (!CameraBoom || !HullRoot || !Camera)
@@ -1589,6 +1716,7 @@ void ASpaceArenaPawn::ApplyCameraMode(float DeltaSeconds)
 	if (bMenuVisible)
 	{
 		HullRoot->SetVisibility(true, true);
+		HullRoot->SetRelativeLocation(FVector(0.0f, 0.0f, -OwnGearSettleCm));
 		ApplyLandingGearVisual(OwnLandingGearRoot.Get(), OwnGearAlpha, true);
 		UpdateCockpitMeshVisibility();
 		return;
@@ -1597,6 +1725,13 @@ void ASpaceArenaPawn::ApplyCameraMode(float DeltaSeconds)
 	const float SafeDt = FMath::Clamp(DeltaSeconds, 0.0f, 0.1f);
 	CameraBoom->bEnableCameraLag = false;
 	CameraBoom->bEnableCameraRotationLag = false;
+
+	if (IsLandingCinematicActive())
+	{
+		ApplyLandingCinematicCamera(SafeDt);
+		return;
+	}
+	CameraBoom->TargetOffset = FVector::ZeroVector;
 
 	const float TotalRollDeg = bCockpitView ? 0.0f : (FMath::Clamp(VisualBankDeg, -72.0f, 72.0f) + PlayerVisualRollDeg);
 	const FQuat BankQuat = FRotator(0.0f, 0.0f, TotalRollDeg).Quaternion();
@@ -1611,6 +1746,7 @@ void ASpaceArenaPawn::ApplyCameraMode(float DeltaSeconds)
 	if (bCockpitView)
 	{
 		HullRoot->SetVisibility(false, true);
+		HullRoot->SetRelativeLocation(FVector::ZeroVector);
 		HullRoot->SetRelativeRotation(ShipQuat);
 		CameraBoom->TargetArmLength = 0.0f;
 		const FVector SwayOffset(0.0f, -CockpitSwayPx.X * 0.25f, -CockpitSwayPx.Y * 0.20f);
@@ -1631,6 +1767,7 @@ void ASpaceArenaPawn::ApplyCameraMode(float DeltaSeconds)
 	else
 	{
 		HullRoot->SetVisibility(!bLocalDead, true);
+		HullRoot->SetRelativeLocation(FVector(0.0f, 0.0f, -OwnGearSettleCm));
 		ApplyLandingGearVisual(OwnLandingGearRoot.Get(), OwnGearAlpha, !bLocalDead);
 		UpdateCockpitMeshVisibility();
 		if (!ShipVisualQuat.ContainsNaN())
@@ -1939,6 +2076,8 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 		bHasLastOwnServerPos = false;
 		EstimatedOwnServerVelCm = FVector::ZeroVector;
 		OwnGearAlpha = 0.0f;
+		OwnGearSettleCm = 0.0f;
+		LandingCinematicSec = -1.0f;
 		SetMenuVisible(true);
 	}
 	if (GameMode && GameMode->ConsumeCarrierSpawnFacingReset())
@@ -2573,6 +2712,8 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 	ReconcileEntities(SafeDt);
 	const uint8 OwnGearPhase = bOwnExteriorDockApproach ? SpaceArenaDock::DockPhaseNone : OwnDockPhase;
 	OwnGearAlpha = SpaceArenaDock::StepLandingGearAlpha(OwnGearAlpha, OwnGearPhase, SafeDt);
+	OwnGearSettleCm = SpaceArenaDock::StepSettleCm(OwnGearSettleCm, OwnGearSettleMaxCm, OwnGearPhase, SafeDt);
+	StepLandingCinematic(SafeDt);
 	UpdateLocalThrusterPlumes();
 	UpdateMissileLockAndRack(SafeDt);
 	StepBotVisualFire(SafeDt);
@@ -2609,10 +2750,12 @@ AActor* ASpaceArenaPawn::SpawnRemoteShipActor(
 	TArray<TWeakObjectPtr<UStaticMeshComponent>>& OutPlumes,
 	TArray<TWeakObjectPtr<UMaterialInstanceDynamic>>& OutPlumeMats,
 	TArray<FVector>& OutExhaustBaseOffsets,
-	TWeakObjectPtr<USceneComponent>& OutLandingGearRoot
+	TWeakObjectPtr<USceneComponent>& OutLandingGearRoot,
+	float& OutSettleDropCm
 )
 {
 	OutLandingGearRoot.Reset();
+	OutSettleDropCm = 0.0f;
 	UWorld* World = GetWorld();
 	const USpaceArenaVisualAssets* Assets = GetDefault<USpaceArenaVisualAssets>();
 	if (!World || !Assets || SpawnLocation.ContainsNaN())
@@ -2704,7 +2847,9 @@ AActor* ASpaceArenaPawn::SpawnRemoteShipActor(
 	AttachThrusterPlumes(
 		ShipActor, ShipRoot, Exhausts, PlumeColor, OutPlumes, OutPlumeMats, OutExhaustBaseOffsets, bIsRemoteViper
 	);
-	OutLandingGearRoot = BuildLandingGearComponents(ShipActor, ShipRoot, Assets);
+	OutLandingGearRoot = BuildLandingGearComponents(
+		ShipActor, ShipRoot, Assets, GetHullLocalBounds(bLoadedGlb ? ShipMesh : nullptr), OutSettleDropCm
+	);
 	return ShipActor;
 }
 
@@ -3396,6 +3541,8 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 					}
 					else if (NewDockPhase == SpaceArenaDock::DockPhaseApproach && PrevDockPhase != SpaceArenaDock::DockPhaseApproach)
 					{
+						LandingCinematicSec = 0.0f;
+						LandingCinematicLandedSec = 0.0f;
 						CruiseThrottle = 0.0f;
 						EffectiveThrottle = 0.0f;
 						bMatchTargetSpeed = false;
@@ -3410,6 +3557,9 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 						ShipQuat = ServerDockQuat;
 						ChaseCamQuat = ServerDockQuat;
 						OwnGearAlpha = bOwnExteriorDockApproach ? 0.0f : 1.0f;
+						OwnGearSettleCm = (NewDockPhase == SpaceArenaDock::DockPhaseLanded && !bOwnExteriorDockApproach)
+							? OwnGearSettleMaxCm
+							: 0.0f;
 						CruiseThrottle = 0.0f;
 						ClearAndSeedPredictionHistory(NowSec, SimPositionCm);
 						bHasLocalPosition = true;
@@ -3510,6 +3660,8 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 			State.LandingGearRoot.Reset();
 			State.DockPhase = SpaceArenaDock::DockPhaseNone;
 			State.GearAlpha = 0.0f;
+			State.GearSettleCm = 0.0f;
+			State.AppliedSettleOffsetCm = FVector::ZeroVector;
 			State.Objective = SpaceArenaAssault::FObjectiveVisual();
 		}
 		State.bIsBot = Entity.bIsBot;
@@ -3567,14 +3719,20 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 			{
 				State.Actor = SpawnRemoteShipActor(
 					Entity.Id, Entity.bIsBot, bFriendly, SafeSpawnPos,
-					State.ThrusterPlumes, State.ThrusterMats, State.ExhaustBaseOffsets, State.LandingGearRoot
+					State.ThrusterPlumes, State.ThrusterMats, State.ExhaustBaseOffsets, State.LandingGearRoot,
+					State.GearSettleMaxCm
 				);
 				if (State.Actor.IsValid() && bCarriers && Entity.Character == SpaceArenaAssault::Bomber)
 				{
-					State.Actor->SetActorScale3D(FVector(1.45f));
+					constexpr float BomberScale = 1.45f;
+					State.Actor->SetActorScale3D(FVector(BomberScale));
+					// Settle is applied in world space: scale the leg reach, keep the pad depth.
+					State.GearSettleMaxCm = FMath::Max(0.0f, LandedPadDepthCm + BomberScale * (State.GearSettleMaxCm - LandedPadDepthCm));
 				}
 				State.DockPhase = bCarriers ? SpaceArenaDock::DecodeDockPhase(Entity.Aux) : SpaceArenaDock::DockPhaseNone;
 				State.GearAlpha = (State.DockPhase != SpaceArenaDock::DockPhaseNone) ? 1.0f : 0.0f;
+				State.GearSettleCm = IsLandedOnPad(bCarriers, Entity.Aux) ? State.GearSettleMaxCm : 0.0f;
+				State.AppliedSettleOffsetCm = FVector::ZeroVector;
 				ApplyLandingGearVisual(
 					State.LandingGearRoot.Get(),
 					State.GearAlpha,
@@ -3656,12 +3814,14 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 					State.bKillCountedThisLife = false;
 					State.bHasSnap = false;
 					State.SnapVelocityCm = FVector::ZeroVector;
+					State.GearSettleCm = IsLandedOnPad(bCarriers, Entity.Aux) ? State.GearSettleMaxCm : 0.0f;
 					if (State.Actor.IsValid())
 					{
 						State.Actor->SetActorHiddenInGame(false);
 						if (!Entity.PositionCm.ContainsNaN())
 						{
 							State.Actor->SetActorLocation(Entity.PositionCm);
+							State.AppliedSettleOffsetCm = FVector::ZeroVector;
 						}
 					}
 				}
@@ -3873,6 +4033,7 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 				const bool bRemoteExteriorApproach = bCarriers && ((Entity.Aux & 0x04u) != 0);
 				const uint8 RemoteGearPhase = bRemoteExteriorApproach ? SpaceArenaDock::DockPhaseNone : State.DockPhase;
 				State.GearAlpha = SpaceArenaDock::StepLandingGearAlpha(State.GearAlpha, RemoteGearPhase, SafeDt);
+				State.GearSettleCm = SpaceArenaDock::StepSettleCm(State.GearSettleCm, State.GearSettleMaxCm, RemoteGearPhase, SafeDt);
 				ApplyLandingGearVisual(State.LandingGearRoot.Get(), State.GearAlpha, !RemoteActor->IsHidden());
 			}
 
@@ -3897,6 +4058,7 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 				State.LastUpdatedTick = CurrentSnapTick;
 				State.bHasSnap = true;
 				RemoteActor->SetActorLocation(Entity.PositionCm);
+				State.AppliedSettleOffsetCm = FVector::ZeroVector;
 			}
 			else if (CurrentSnapTick != State.LastUpdatedTick)
 			{
@@ -3911,6 +4073,7 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 					State.CurrSnapPosCm = Entity.PositionCm;
 					State.SnapVelocityCm = FVector::ZeroVector;
 					RemoteActor->SetActorLocation(Entity.PositionCm);
+					State.AppliedSettleOffsetCm = FVector::ZeroVector;
 				}
 				else
 				{
@@ -3924,10 +4087,13 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 
 			State.TimeSinceSnap += SafeDt;
 			const FVector Extrapolated = State.CurrSnapPosCm + State.SnapVelocityCm * FMath::Min(State.TimeSinceSnap, 0.068f);
-			const FVector NewRenderPos = FMath::VInterpTo(RemoteActor->GetActorLocation(), Extrapolated, SafeDt, 22.0f);
+			// Actor location carries the visual landing settle; interpolate in unsettled space.
+			const FVector SettleOffsetCm(0.0f, 0.0f, State.GearSettleCm);
+			const FVector NewRenderPos = FMath::VInterpTo(RemoteActor->GetActorLocation() + State.AppliedSettleOffsetCm, Extrapolated, SafeDt, 22.0f);
 			if (!NewRenderPos.ContainsNaN())
 			{
-				RemoteActor->SetActorLocation(NewRenderPos);
+				RemoteActor->SetActorLocation(NewRenderPos - SettleOffsetCm);
+				State.AppliedSettleOffsetCm = SettleOffsetCm;
 			}
 
 			// Gimbal-free quaternion orientation + FS2 turn-bank
