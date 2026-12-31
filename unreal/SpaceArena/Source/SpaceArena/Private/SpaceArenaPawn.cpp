@@ -51,6 +51,8 @@ namespace
 	constexpr float AimConeDeg = 30.0f;
 	constexpr float AimChaseGainPerSec = 4.5f;
 	constexpr float SteeringRateTauSec = 0.08f;
+	// Aim point parked at the cone edge keeps the ship turning at max rate, so long turns need no mouse travel.
+	constexpr double EdgeHoldStick = 0.95;
 
 	constexpr float ShipRollRateDeg = 108.0f;
 
@@ -102,6 +104,10 @@ namespace
 		const FVector2D Step(ClampToOffset(YawRateDeg * SafeDt, OffsetDeg.X), ClampToOffset(PitchRateDeg * SafeDt, OffsetDeg.Y));
 		if (FMath::IsNearlyZero(Step.X)) { YawRateDeg = 0.0f; }
 		if (FMath::IsNearlyZero(Step.Y)) { PitchRateDeg = 0.0f; }
+		if (Stick.Size() >= EdgeHoldStick)
+		{
+			return Step;
+		}
 		Stick -= Step / AimConeDeg;
 		if (Stick.IsNearlyZero(1e-4))
 		{
@@ -1816,39 +1822,7 @@ void ASpaceArenaPawn::ApplyCameraMode(float DeltaSeconds)
 	}
 }
 
-void ASpaceArenaPawn::CycleBotCount()
-{
-	if (!PopgunClient)
-	{
-		return;
-	}
-
-	const int32 Current = PopgunClient->GetBotCount();
-	int32 NextCount = 0;
-	if (Current < 2)
-	{
-		NextCount = 2;
-	}
-	else if (Current < 4)
-	{
-		NextCount = 4;
-	}
-	else if (Current < 8)
-	{
-		NextCount = 8;
-	}
-	else
-	{
-		NextCount = 0;
-	}
-
-	bBotsEnabled = NextCount > 0;
-	DesiredBotCount = NextCount;
-	ApplyBotSettings();
-	SaveUserPreferences();
-}
-
-void ASpaceArenaPawn::CycleTarget(bool bNearestUnderReticle, bool bPlayAudio, SpaceArenaAssault::ETargetFilter Filter)
+void ASpaceArenaPawn::CycleTarget(bool bNearestUnderReticle, bool bPlayAudio, SpaceArenaAssault::ETargetFilter Filter, bool bReverse, bool bByDistance)
 {
 	if (!PopgunClient)
 	{
@@ -1914,17 +1888,32 @@ void ASpaceArenaPawn::CycleTarget(bool bNearestUnderReticle, bool bPlayAudio, Sp
 		return;
 	}
 
-	HostileIds.Sort();
+	if (bByDistance)
+	{
+		HostileIds.Sort([this, &LocalPos](int64 A, int64 B)
+		{
+			return FVector::DistSquared(RemoteShips[A].Actor->GetActorLocation(), LocalPos)
+				< FVector::DistSquared(RemoteShips[B].Actor->GetActorLocation(), LocalPos);
+		});
+	}
+	else
+	{
+		HostileIds.Sort();
+	}
 
 	int64 NextTargetId = -1;
 	const int32 CurrentIdx = HostileIds.IndexOfByKey(LockedTargetId);
-	if (bNearestUnderReticle || LockedTargetId < 0 || CurrentIdx == INDEX_NONE)
+	if (bByDistance && CurrentIdx == INDEX_NONE)
+	{
+		NextTargetId = HostileIds[bReverse ? HostileIds.Num() - 1 : 0];
+	}
+	else if (bNearestUnderReticle || LockedTargetId < 0 || CurrentIdx == INDEX_NONE)
 	{
 		NextTargetId = (BestReticleId >= 0) ? BestReticleId : HostileIds[0];
 	}
 	else
 	{
-		const int32 NextIdx = (CurrentIdx + 1) % HostileIds.Num();
+		const int32 NextIdx = (CurrentIdx + (bReverse ? HostileIds.Num() - 1 : 1)) % HostileIds.Num();
 		NextTargetId = HostileIds[NextIdx];
 	}
 
@@ -1936,6 +1925,21 @@ void ASpaceArenaPawn::CycleTarget(bool bNearestUnderReticle, bool bPlayAudio, Sp
 	if (bPlayAudio && Audio)
 	{
 		Audio->PlayLockBeep(World, 0.35f);
+	}
+}
+
+void ASpaceArenaPawn::ToggleAutoMatchSpeed()
+{
+	bAutoMatchSpeed = !bAutoMatchSpeed;
+	AutoMatchTargetId = -1;
+	if (!bAutoMatchSpeed)
+	{
+		bMatchTargetSpeed = false;
+	}
+	UWorld* World = GetWorld();
+	if (USpaceArenaAudioSubsystem* Audio = World ? USpaceArenaAudioSubsystem::Get(World) : nullptr)
+	{
+		Audio->PlayLockBeep(World, bAutoMatchSpeed ? 0.75f : 0.20f);
 	}
 }
 
@@ -2172,11 +2176,6 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 			return;
 		}
 
-		if (PC->WasInputKeyJustPressed(EKeys::B))
-		{
-			CycleBotCount();
-		}
-
 		if (PC->WasInputKeyJustPressed(EKeys::V))
 		{
 			bCockpitView = !bCockpitView;
@@ -2207,13 +2206,13 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 			bShowTelemetry = !bShowTelemetry;
 		}
 
+		// FreeSpace 2 targeting: T/Shift+T next/prev, H/Shift+H nearest hostile by distance, B priority threat
+		const bool bShiftDown = PC->IsInputKeyDown(EKeys::LeftShift) || PC->IsInputKeyDown(EKeys::RightShift);
+		const SpaceArenaAssault::ETargetFilter CraftFilter =
+			IsCarriersAssault() ? SpaceArenaAssault::ETargetFilter::ShipsOnly : SpaceArenaAssault::ETargetFilter::All;
 		if (PC->WasInputKeyJustPressed(EKeys::T) || PC->WasInputKeyJustPressed(EKeys::Tab))
 		{
-			CycleTarget(
-				false,
-				true,
-				IsCarriersAssault() ? SpaceArenaAssault::ETargetFilter::ShipsOnly : SpaceArenaAssault::ETargetFilter::All
-			);
+			CycleTarget(false, true, CraftFilter, bShiftDown);
 		}
 
 		if (PC->WasInputKeyJustPressed(EKeys::R) && IsCarriersAssault())
@@ -2229,12 +2228,24 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 
 		if (PC->WasInputKeyJustPressed(EKeys::H))
 		{
+			CycleTarget(false, true, CraftFilter, bShiftDown, true);
+		}
+
+		if (PC->WasInputKeyJustPressed(EKeys::B))
+		{
 			CyclePriorityThreat();
 		}
 
 		if (PC->WasInputKeyJustPressed(EKeys::M))
 		{
-			ToggleMatchTargetSpeed();
+			if (PC->IsInputKeyDown(EKeys::LeftAlt) || PC->IsInputKeyDown(EKeys::RightAlt))
+			{
+				ToggleAutoMatchSpeed();
+			}
+			else
+			{
+				ToggleMatchTargetSpeed();
+			}
 		}
 
 		const bool bOwnDocked = (OwnDockPhase != SpaceArenaDock::DockPhaseNone);
@@ -2471,6 +2482,13 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 		const float FwdSpdCm = LocalVelocityCm.ContainsNaN()
 			? 0.0f
 			: FVector::DotProduct(LocalVelocityCm, ShipQuat.GetForwardVector());
+
+		if (bAutoMatchSpeed && LockedTargetId != AutoMatchTargetId)
+		{
+			AutoMatchTargetId = LockedTargetId;
+			const FRemoteShipState* NewTarget = (LockedTargetId >= 0) ? RemoteShips.Find(LockedTargetId) : nullptr;
+			bMatchTargetSpeed = NewTarget && NewTarget->bClientAlive && !SpaceArenaAssault::IsSubsystem(NewTarget->EntityKind);
+		}
 
 		if (bMatchTargetSpeed)
 		{
@@ -4301,6 +4319,14 @@ bool FSpaceArenaVirtualStickSteeringTest::RunTest(const FString& Parameters)
 
 	Run(Stick, YawRate, PitchRate, -Stick, 1);
 	TestTrue(TEXT("Pulling the mouse back onto the nose stops the turn at once"), Stick.IsZero() && YawRate == 0.0f && PitchRate == 0.0f);
+
+	Run(Stick, YawRate, PitchRate, FVector2D(2.0, 0.0), 1);
+	Run(Stick, YawRate, PitchRate, FVector2D::ZeroVector, 180);
+	TestTrue(TEXT("Aim parked at the cone edge keeps turning at max rate without mouse travel"),
+		FMath::IsNearlyEqual(Stick.X, 1.0, 1e-6) && FMath::IsNearlyEqual(YawRate, MaxTurn, 0.5f));
+	Run(Stick, YawRate, PitchRate, FVector2D(-0.2, 0.0), 1);
+	Run(Stick, YawRate, PitchRate, FVector2D::ZeroVector, 180);
+	TestTrue(TEXT("Moving the aim back inside the edge lets the turn settle"), Stick.IsZero() && YawRate == 0.0f);
 
 	const FVector Local(1.0, 1.0, 1.0);
 	const FVector Shaped = ShapeCarriersThrust(Local, false);

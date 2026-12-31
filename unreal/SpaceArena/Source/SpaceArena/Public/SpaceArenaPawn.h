@@ -163,6 +163,8 @@ public:
 	bool IsMatchingTargetSpeed() const { return bMatchTargetSpeed; }
 	float GetTargetSpeedMps() const;
 	void ToggleMatchTargetSpeed();
+	void ToggleAutoMatchSpeed();
+	bool IsAutoMatchSpeed() const { return bAutoMatchSpeed; }
 	const FQuat& GetShipQuat() const { return ShipQuat; }
 	FVector GetLocalVelocityCm() const { return LocalVelocityCm; }
 	FVector2D GetCockpitSwayPx() const { return CockpitSwayPx; }
@@ -353,11 +355,12 @@ private:
 	void ApplyBotSettings();
 	void RebuildOwnShipVisual();
 	void UpdateLocalThrusterPlumes();
-	void CycleBotCount();
 	void CycleTarget(
 		bool bNearestUnderReticle,
 		bool bPlayAudio = true,
-		SpaceArenaAssault::ETargetFilter Filter = SpaceArenaAssault::ETargetFilter::All
+		SpaceArenaAssault::ETargetFilter Filter = SpaceArenaAssault::ETargetFilter::All,
+		bool bReverse = false,
+		bool bByDistance = false
 	);
 	void RecordPredictionSample(double TimeSec, const FVector& PosCm);
 	FVector SamplePredictionHistory(double TargetTimeSec) const;
@@ -550,6 +553,8 @@ private:
 	float MenuOrbitAngleDeg = 0.0f;
 	bool bBoosting = false;
 	bool bMatchTargetSpeed = false;
+	bool bAutoMatchSpeed = false;
+	int64 AutoMatchTargetId = -1;
 	bool bOutOfBounds = false;
 
 	// Weapons & combat

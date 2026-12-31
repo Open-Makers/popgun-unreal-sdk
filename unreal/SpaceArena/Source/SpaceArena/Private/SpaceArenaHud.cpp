@@ -5643,8 +5643,17 @@ void ASpaceArenaHud::DrawCarrierAssaultFlightHud(
 		DrawSegmentedBar(*this, TextRightX - 84.0f * S, BoostY + 19.0f * S, 84.0f * S, 5.5f * S, 8, BoostFrac, bBoosting ? WarnAmber : Mint, FLinearColor(0.32f, 0.50f, 0.50f, 0.28f), 2.5f * S);
 
 		// ASSIST ON / MATCH SPD
-		const FString AssistStr = Pawn->IsMatchingTargetSpeed() ? TEXT("MATCH SPD") : TEXT("ASSIST ON");
+		FString AssistStr = Pawn->IsMatchingTargetSpeed() ? TEXT("MATCH SPD") : TEXT("ASSIST ON");
+		if (Pawn->IsAutoMatchSpeed())
+		{
+			AssistStr += TEXT(" · AUTO");
+		}
 		DrawHudText(Canvas, HudFont, AssistStr, TextRightX, BoostY + 42.0f * S, 13.5f * S, FName(TEXT("Bold")), MintBright, EAlignH::Right);
+		const float TargetSpdMps = Pawn->GetTargetSpeedMps();
+		if (TargetSpdMps >= 0.0f)
+		{
+			DrawHudText(Canvas, HudFont, FString::Printf(TEXT("TGT %d M/S"), FMath::RoundToInt(TargetSpdMps)), TextRightX, BoostY + 62.0f * S, 12.5f * S, FName(TEXT("SemiBold")), MintDim, EAlignH::Right);
+		}
 	}
 
 	// -------------------------------------------------------------------------

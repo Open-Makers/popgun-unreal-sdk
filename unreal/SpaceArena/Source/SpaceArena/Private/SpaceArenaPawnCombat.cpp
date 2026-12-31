@@ -1739,6 +1739,8 @@ void ASpaceArenaPawn::UpdateMissileLockAndRack(float DeltaSeconds)
 		float BestFrontScore = -FLT_MAX;
 		int64 BestFallbackId = -1;
 		float BestFallbackDist = FLT_MAX;
+		int64 BestCraftId = -1;
+		float BestCraftDist = FLT_MAX;
 		for (const TPair<int64, FRemoteShipState>& Entry : RemoteShips)
 		{
 			if (!IsHostileTargetSelectable(Entry.Value)
@@ -1776,8 +1778,15 @@ void ASpaceArenaPawn::UpdateMissileLockAndRack(float DeltaSeconds)
 				BestFallbackDist = Dist;
 				BestFallbackId = Entry.Key;
 			}
+			const int32 Kind = Entry.Value.EntityKind;
+			if ((Kind == SpaceArenaAssault::Fighter || Kind == SpaceArenaAssault::Bomber) && Dist < BestCraftDist)
+			{
+				BestCraftDist = Dist;
+				BestCraftId = Entry.Key;
+			}
 		}
-		const int64 BestId = (BestFrontId >= 0) ? BestFrontId : BestFallbackId;
+		// FS2: after a kill pick the nearest hostile fighter/bomber, otherwise the best target ahead.
+		const int64 BestId = (BestCraftId >= 0) ? BestCraftId : ((BestFrontId >= 0) ? BestFrontId : BestFallbackId);
 		if (BestId >= 0)
 		{
 			ResetMissileLock(BestId);
