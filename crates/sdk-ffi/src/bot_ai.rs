@@ -26,7 +26,6 @@ const MAX_DOGFIGHT_ATTACKERS: usize = 2;
 const DOGFIGHT_CROWD_RADIUS: f32 = 350.0;
 const TURN_FIGHT_DIST: f32 = 180.0;
 const TURN_FIGHT_MAX_COS: f32 = 0.42;
-const TURN_FIGHT_SECS: f32 = 3.5;
 const EXTEND_SECS: f32 = 3.0;
 const TORPEDO_WINDOW: std::ops::RangeInclusive<f32> = 420.0..=680.0;
 const STERN_APPROACH_DIST: f32 = 580.0;
@@ -271,12 +270,22 @@ impl SpaceBotAi {
         let carriers = rules_space::carriers::is_carriers_map(map_name, map_hash);
         if carriers != self.carriers_map {
             self.carriers_map = carriers;
+            self.cmd_speed = self.profile(self.difficulty).patrol_speed;
             self.launch_if_carriers();
             self.obstacles = if carriers {
                 rules_space::carriers::carriers_obstacles()
             } else {
                 rules_space::default_arena_obstacles()
             };
+        }
+    }
+
+    fn profile(&self, difficulty: BotDifficulty) -> DifficultyProfile {
+        let base = DifficultyProfile::for_difficulty(difficulty);
+        if self.carriers_map {
+            base.carriers()
+        } else {
+            base
         }
     }
 
@@ -361,7 +370,7 @@ impl SpaceBotAi {
         let max_speed = self.max_speed();
         self.target_lock_timer += dt;
 
-        let profile = DifficultyProfile::for_difficulty(difficulty);
+        let profile = self.profile(difficulty);
         let damage_drop = self.update_self_kinematics(me, snapshot_tick, tick_hz, profile);
         self.damage_accum += damage_drop;
         let target = if self.carriers_map {
@@ -381,7 +390,7 @@ impl SpaceBotAi {
 
         let me_pos = [me.x, me.y, me.z];
         let plan = if self.carriers_map {
-            self.carrier_plan(me, target, dt)
+            self.carrier_plan(me, target, dt, profile)
         } else {
             None
         };
@@ -418,6 +427,7 @@ impl SpaceBotAi {
             state_progress,
             tail_holding,
             boost_active,
+            carriers_map: self.carriers_map,
             heading: self.heading,
             bot_vel: self.vel,
             preferred_up: self.preferred_up,
@@ -563,7 +573,11 @@ impl SpaceBotAi {
             let to_t = v_sub(t_pos, me_pos);
             let dist = v_len(to_t);
             if dist > 0.1 {
-                let lead_t = (dist / 240.0).min(1.5) * profile.predict_lag_factor;
+                let lead_t = if self.carriers_map {
+                    0.0
+                } else {
+                    (dist / 240.0).min(1.5) * profile.predict_lag_factor
+                };
                 let lead_pt = v_add(v_add(t_pos, v_scale(self.target_vel, lead_t)), aim_error);
                 let dir_to_lead = v_norm(v_sub(lead_pt, me_pos));
                 input.aim_x = axis_to_i8(dir_to_lead[0]);
@@ -649,6 +663,7 @@ impl SpaceBotAi {
         me: DecodedEntity,
         target: Option<DecodedEntity>,
         dt: f32,
+        profile: DifficultyProfile,
     ) -> Option<CarrierPlan> {
         let me_pos = [me.x, me.y, me.z];
         self.torpedo_cd = (self.torpedo_cd - dt).max(0.0);
@@ -685,10 +700,15 @@ impl SpaceBotAi {
         if me.character == KIND_BOMBER && self.torpedoes_remaining == 0 {
             let home = pick_rearm_point(me.team, me_pos);
             let to_home = v_sub(home, me_pos);
+            let far = v_len(to_home) > 400.0;
             return Some(CarrierPlan::steer(
                 v_norm(to_home),
-                CARRIERS_MAX_SPEED,
-                v_len(to_home) > 400.0,
+                if far {
+                    CARRIERS_MAX_SPEED
+                } else {
+                    profile.attack_speed
+                },
+                far,
             ));
         }
 
@@ -713,7 +733,7 @@ impl SpaceBotAi {
             } else {
                 self.turn_fight_timer = 0.0;
             }
-            if self.turn_fight_timer > TURN_FIGHT_SECS {
+            if self.turn_fight_timer > profile.stalemate_secs {
                 let secs = 2.5 + hash_unit_f32((self.seed as u32) ^ me.id as u32);
                 self.start_extend(me_pos, t_pos, secs);
                 return Some(CarrierPlan::steer(
@@ -730,10 +750,15 @@ impl SpaceBotAi {
                 t_pos,
                 v_scale(self.target_vel, (dist / CARRIERS_MAX_SPEED).min(3.0)),
             );
+            let boost = dist > 150.0;
             return Some(CarrierPlan::steer(
                 v_norm(v_sub(lead, me_pos)),
-                CARRIERS_MAX_SPEED,
-                dist > 150.0,
+                if boost {
+                    CARRIERS_MAX_SPEED
+                } else {
+                    profile.attack_speed
+                },
+                boost,
             ));
         }
 
@@ -764,10 +789,15 @@ impl SpaceBotAi {
                 };
                 let to_wp = v_sub(waypoint, me_pos);
                 let wp_dist = v_len(to_wp);
+                let boost = wp_dist > 400.0;
                 return Some(CarrierPlan::steer(
                     v_norm(to_wp),
-                    CARRIERS_MAX_SPEED,
-                    wp_dist > 400.0,
+                    if boost {
+                        CARRIERS_MAX_SPEED
+                    } else {
+                        profile.attack_speed
+                    },
+                    boost,
                 ));
             }
         }
@@ -785,7 +815,7 @@ impl SpaceBotAi {
                 true,
             ));
         }
-        Some(CarrierPlan::steer(dir, CARRIERS_MAX_SPEED, false))
+        Some(CarrierPlan::steer(dir, profile.attack_speed, false))
     }
 
     /// Torpedo intercept, bomber torpedo runs and laser passes against subsystems and unlocked core.
@@ -894,7 +924,7 @@ impl SpaceBotAi {
         self.prev_pos = None;
         self.vel = [0.0; 3];
         self.ang_vel = [0.0; 3];
-        self.cmd_speed = DifficultyProfile::for_difficulty(self.difficulty).patrol_speed;
+        self.cmd_speed = self.profile(self.difficulty).patrol_speed;
         self.last_snap_tick = None;
         self.last_target_tick = None;
         self.maneuver = BotManeuver::Patrol;

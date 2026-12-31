@@ -2361,7 +2361,7 @@ fn carriers_turn_fight_stalemate_triggers_boost_extend() {
     let enemy = mk_unit(2, [150.0, 0.0, 0.0], 2, 0);
     let mut ai = carriers_bot(1);
     let mut first_boost = None;
-    for tick in 1..=180u32 {
+    for tick in 1..=260u32 {
         ai.set_heading([-1.0, 0.0, 0.0]);
         let inp = step_carriers_bot(&mut ai, tick, &[me, enemy]);
         if inp.buttons & BTN_BOOST != 0 {
@@ -2370,8 +2370,8 @@ fn carriers_turn_fight_stalemate_triggers_boost_extend() {
         }
     }
     let tick = first_boost.expect("boost extend");
-    assert!(tick > 105, "extend before 3.5 s of stalemate (tick {tick})");
-    assert!(tick <= 120, "extend too late (tick {tick})");
+    assert!(tick > 210, "extend before 7.0 s of stalemate (tick {tick})");
+    assert!(tick <= 230, "extend too late (tick {tick})");
 }
 
 #[test]
@@ -2587,5 +2587,116 @@ fn bot_ai_ignores_docked_enemies() {
         ai_only_docked.tracked_target(),
         None,
         "bot AI must not target a lone docked enemy"
+    );
+}
+
+#[test]
+fn carriers_normal_bot_tail_chasing_straight_target_fires() {
+    let mut ai = carriers_bot(1);
+    ai.clear_launch_phase();
+    ai.set_heading([1.0, 0.0, 0.0]);
+    let dt = 1.0 / 30.0;
+    let mut fired = 0u32;
+    for tick in 1..=60u32 {
+        let t = tick as f32 * dt;
+        let me = mk_unit(1, [80.0 * t, 0.0, 0.0], 1, 0);
+        let enemy = mk_unit(2, [150.0 + 80.0 * t, 0.0, 0.0], 2, 0);
+        let inp = step_carriers_bot(&mut ai, tick, &[me, enemy]);
+        if inp.buttons & BTN_FIRE != 0 {
+            fired += 1;
+        }
+    }
+    assert!(
+        fired > 0,
+        "carriers Normal bot tail-chasing a straight-flying target must fire"
+    );
+}
+
+#[test]
+fn carriers_normal_bot_does_not_fire_30_deg_off_nose() {
+    let angle = 30.0_f32.to_radians();
+    let me = mk_unit(1, [0.0, 0.0, 0.0], 1, 0);
+    let enemy = mk_unit(2, [150.0 * angle.cos(), 0.0, 150.0 * angle.sin()], 2, 0);
+    let mut ai = carriers_bot(1);
+    ai.clear_launch_phase();
+    for tick in 1..=60u32 {
+        ai.set_heading([1.0, 0.0, 0.0]);
+        let inp = step_carriers_bot(&mut ai, tick, &[me, enemy]);
+        assert_eq!(
+            inp.buttons & BTN_FIRE,
+            0,
+            "target 30 deg off nose must not trigger fire (tick {tick})"
+        );
+    }
+}
+
+#[test]
+fn carriers_normal_bot_plain_chase_has_no_boost_and_capped_thrust() {
+    let mut ai = carriers_bot(1);
+    ai.clear_launch_phase();
+    ai.set_heading([1.0, 0.0, 0.0]);
+    let dt = 1.0 / 30.0;
+    let max_thrust_frac = 120.0 / 130.0;
+    for tick in 1..=30u32 {
+        let t = tick as f32 * dt;
+        let me = mk_unit(1, [80.0 * t, 0.0, 0.0], 1, 0);
+        let enemy = mk_unit(2, [220.0 + 80.0 * t, 0.0, 0.0], 2, 0);
+        let (inp, vert) = ai.step(
+            dt,
+            1,
+            None,
+            BotDifficulty::Normal,
+            tick,
+            30,
+            tick,
+            &[me, enemy],
+        );
+        assert_eq!(
+            inp.buttons & BTN_BOOST,
+            0,
+            "plain chase must not boost (tick {tick})"
+        );
+        let thrust_mag = ((f32::from(inp.move_x.max(-127)) / 127.0).powi(2)
+            + (f32::from(vert.max(-127)) / 127.0).powi(2)
+            + (f32::from(inp.move_y.max(-127)) / 127.0).powi(2))
+        .sqrt();
+        assert!(
+            thrust_mag <= max_thrust_frac + 1e-3,
+            "plain chase thrust {thrust_mag:.3} exceeds {max_thrust_frac:.3} (tick {tick})"
+        );
+    }
+}
+
+#[test]
+fn carriers_normal_bot_laser_aim_misses_6m_sphere_frequently() {
+    let me = mk_unit(1, [0.0, 0.0, 0.0], 1, 0);
+    let target_pos = [150.0, 0.0, 0.0];
+    let enemy = mk_unit(2, target_pos, 2, 0);
+    let mut ai = carriers_bot(1);
+    ai.clear_launch_phase();
+    let mut shots = 0u32;
+    let mut misses = 0u32;
+    for tick in 1..=1200u32 {
+        ai.set_heading([1.0, 0.0, 0.0]);
+        let inp = step_carriers_bot(&mut ai, tick, &[me, enemy]);
+        if inp.buttons & BTN_FIRE != 0 {
+            shots += 1;
+            let aim = rules_space::decode_aim_oct(inp.aim_oct_x, inp.aim_oct_y)
+                .expect("carriers laser shot must encode aim_oct");
+            let proj = v_dot(target_pos, aim);
+            let miss_dist = v_len(v_sub(target_pos, v_scale(aim, proj)));
+            if miss_dist > 6.0 {
+                misses += 1;
+            }
+        }
+    }
+    assert!(shots >= 80, "expected >= 80 shots, got {shots}");
+    // Normal aim_error_m = 11.0 must miss a 6 m sphere often enough to be outflown
+    // (the old 1.8 m error never missed).
+    let miss_rate = misses as f32 / shots as f32;
+    assert!(
+        miss_rate > 0.25,
+        "expected >25% misses on 6 m sphere at 150 m, got {misses}/{shots} ({:.1}%)",
+        miss_rate * 100.0
     );
 }

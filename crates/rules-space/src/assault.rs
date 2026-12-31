@@ -9,9 +9,10 @@ use glam::{Quat, Vec3};
 use sim::{Entity, EntityId, PlayerId, Replication, World};
 
 use crate::{
-    KIND_BOMBER, KIND_CARRIER_CORE, KIND_CARRIER_ENGINE, KIND_CARRIER_TURRET, KIND_SHIELD_GEN,
-    KIND_TORPEDO, Ship, SpaceConfig, SpaceEvent, SpaceState, TEAM_AURORA, TEAM_BASTION, WeaponKind,
-    apply_damage, carriers, destroy_ship, respawn_ship, segment_point_dist_sq, sphere_sweep_hit,
+    KIND_BOMBER, KIND_CARRIER_CORE, KIND_CARRIER_ENGINE, KIND_CARRIER_TURRET, KIND_FIGHTER,
+    KIND_SHIELD_GEN, KIND_TORPEDO, Ship, SpaceConfig, SpaceEvent, SpaceState, TEAM_AURORA,
+    TEAM_BASTION, WeaponKind, apply_damage, carriers, destroy_ship, respawn_ship,
+    segment_point_dist_sq, sphere_sweep_hit,
 };
 
 const SUBSYSTEM_ID_BASE: u32 = 0x8100_0000;
@@ -54,6 +55,9 @@ const SUBSYSTEM_HULL_GRAZE_M: f32 = 4.0;
 /// Largest `kind_hit_radius`; spatial queries must reach this far to find any entity.
 pub const MAX_HIT_RADIUS: f32 = 45.0;
 
+/// Hitscan laser hit sphere radius (metres) for fighters and bombers in Carrier Assault.
+const CARRIERS_LASER_SHIP_RADIUS: f32 = 6.0;
+
 pub fn kind_hit_radius(cfg: &SpaceConfig, kind: u8) -> f32 {
     match kind {
         KIND_SHIELD_GEN => 35.0,
@@ -62,6 +66,14 @@ pub fn kind_hit_radius(cfg: &SpaceConfig, kind: u8) -> f32 {
         KIND_CARRIER_CORE => MAX_HIT_RADIUS,
         KIND_TORPEDO => 8.0,
         _ => cfg.ship_radius,
+    }
+}
+
+pub fn laser_hit_radius(cfg: &SpaceConfig, kind: u8) -> f32 {
+    if cfg.carriers_spawns && matches!(kind, KIND_FIGHTER | KIND_BOMBER) {
+        CARRIERS_LASER_SHIP_RADIUS
+    } else {
+        kind_hit_radius(cfg, kind)
     }
 }
 

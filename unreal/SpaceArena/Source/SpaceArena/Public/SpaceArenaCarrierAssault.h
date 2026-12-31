@@ -43,6 +43,8 @@ namespace SpaceArenaAssault
 	constexpr float CarriersMissileLockRangeCm = 70000.0f;
 	constexpr float ResupplyRangeCm = 18000.0f;
 	constexpr float TorpedoAimLatchSec = 0.12f;
+	// 6.0 m laser hit radius vs fighters/bombers in carriers mode (matches server assault::laser_hit_radius).
+	constexpr float CarriersShipLaserHitRadiusCm = 600.0f;
 
 	struct FFs2SeekerTriangle
 	{
@@ -214,6 +216,10 @@ namespace SpaceArenaAssault
 	SPACEARENA_API FVector TurretMuzzleCm(const FVector& AnchorCm, const FVector& MountNormalUe, const FVector& AimDirUe);
 	SPACEARENA_API FRotator LaunchRotation(int32 Team);
 	SPACEARENA_API float HitRadiusCm(int32 Kind);
+	inline float CarriersLaserHitRadiusCm(int32 Kind)
+	{
+		return (Kind == Fighter || Kind == Bomber) ? CarriersShipLaserHitRadiusCm : HitRadiusCm(Kind);
+	}
 	// Mirrors rules-space carriers::carrier_spawn(team, 0) and (Aurora only) is_in_hangar_zone.
 	SPACEARENA_API bool IsInResupplyZone(int32 Team, const FVector& PosCm);
 	SPACEARENA_API float MaxHp(int32 Kind);

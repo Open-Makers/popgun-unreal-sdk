@@ -25,7 +25,25 @@ use spatial::SpatialGrid;
 pub mod assault;
 pub mod carriers;
 
-pub use assault::{TORPEDO_COOLDOWN, TORPEDO_MAX_AMMO, kind_hit_radius, kind_max_hp};
+pub use assault::{
+    TORPEDO_COOLDOWN, TORPEDO_MAX_AMMO, kind_hit_radius, kind_max_hp, laser_hit_radius,
+};
+
+/// Max primary-fire gimbal angle from the ship nose in Carrier Assault (24° client + 2° tolerance).
+const CARRIERS_GIMBAL_MAX_RAD: f32 = 26.0 * std::f32::consts::PI / 180.0;
+
+fn clamp_dir_to_cone(dir: Vec3, nose: Vec3, max_rad: f32) -> Vec3 {
+    let cos_max = max_rad.cos();
+    let dot = dir.dot(nose);
+    if dot >= cos_max {
+        return dir;
+    }
+    let perp = dir - nose * dot;
+    if perp.length_squared() <= 1e-8 {
+        return nose;
+    }
+    (nose * cos_max + perp.normalize() * max_rad.sin()).normalize()
+}
 
 pub const KIND_FIGHTER: u8 = 0;
 pub const KIND_BOMBER: u8 = 1;
@@ -1851,6 +1869,11 @@ impl GameRules for SpaceRules {
             } else {
                 ship.forward()
             };
+            let nose = decode_aim_oct(input.nose_oct_x, input.nose_oct_y).map(Vec3::from);
+            let primary_dir = match (cfg.carriers_spawns, nose) {
+                (true, Some(n)) => clamp_dir_to_cone(forward, n, CARRIERS_GIMBAL_MAX_RAD),
+                _ => forward,
+            };
             let team = ship.team;
 
             if (input.buttons & BTN_FIRE_LASER) != 0
@@ -1867,7 +1890,7 @@ impl GameRules for SpaceRules {
                 } else {
                     requested.max(ctx.tick.saturating_sub(max_rewind_ticks))
                 };
-                laser_shots.push((id, collided_pos, forward, rewind_tick));
+                laser_shots.push((id, collided_pos, primary_dir, rewind_tick));
                 ctx.events.push(SpaceEvent::WeaponFired {
                     shooter: id,
                     weapon: WeaponKind::Laser,
@@ -1887,8 +1910,8 @@ impl GameRules for SpaceRules {
                 new_projectiles.push(Projectile {
                     owner: id,
                     kind: WeaponKind::Ballistic,
-                    position: collided_pos + forward * (cfg.ship_radius + 1.0),
-                    velocity: forward * cfg.ballistic_speed,
+                    position: collided_pos + primary_dir * (cfg.ship_radius + 1.0),
+                    velocity: primary_dir * cfg.ballistic_speed,
                     target: None,
                     ttl: cfg.ballistic_ttl,
                     team,
@@ -1899,7 +1922,6 @@ impl GameRules for SpaceRules {
                 });
             }
 
-            let nose = decode_aim_oct(input.nose_oct_x, input.nose_oct_y).map(Vec3::from);
             let launch_dir = nose.unwrap_or(forward);
 
             let mut fired_torpedo = false;
@@ -2074,7 +2096,7 @@ impl GameRules for SpaceRules {
                 if in_safe_zone(pos, &cfg.safe_zones) {
                     continue;
                 }
-                let radius = kind_hit_radius(cfg, ship.kind);
+                let radius = assault::laser_hit_radius(cfg, ship.kind);
                 let hit_dist = if cfg.carriers_spawns && assault::is_outer_subsystem(ship.kind) {
                     assault::subsystem_segment_hit(
                         origin,
@@ -4190,5 +4212,164 @@ mod tests {
             (0.0, 0.0),
             "landed ship inside footprint must be damage-protected"
         );
+    }
+
+    #[test]
+    fn carriers_laser_gimbal_clamps_to_26_deg_from_nose_and_unclamped_without_nose() {
+        let mut sim = carriers_sim();
+        join_named(&mut sim, ALICE, "AuroraPilot");
+        join_named(&mut sim, BOB, "BastionPilot");
+        sim.state.ships.get_mut(&ALICE).unwrap().team = TEAM_AURORA;
+        sim.state.ships.get_mut(&BOB).unwrap().team = TEAM_BASTION;
+
+        let base = open_space();
+        let nose_x = Vec3::X;
+        let (nx, ny) = encode_aim_oct(nose_x.to_array());
+        let laser_hit = |evs: &[SpaceEvent]| {
+            evs.iter().any(|e| {
+                matches!(e, SpaceEvent::Hit { weapon: WeaponKind::Laser, victim, .. } if *victim == BOB)
+            })
+        };
+
+        // 60 deg off nose: clamped to 26 deg, so victim on the raw 60 deg line is missed.
+        let aim_60 = Vec3::new(
+            60.0_f32.to_radians().cos(),
+            0.0,
+            60.0_f32.to_radians().sin(),
+        );
+        let (a60x, a60y) = encode_aim_oct(aim_60.to_array());
+        place(&mut sim, ALICE, base);
+        place(&mut sim, BOB, base + aim_60 * 150.0);
+        let evs_clamped = sim.tick(BTreeMap::from([(
+            ALICE,
+            SpaceInput {
+                buttons: BTN_FIRE_LASER,
+                aim_oct_x: a60x,
+                aim_oct_y: a60y,
+                nose_oct_x: nx,
+                nose_oct_y: ny,
+                ..SpaceInput::default()
+            },
+        )]));
+        assert!(
+            !laser_hit(&evs_clamped),
+            "laser 60 deg off nose must be clamped and miss victim on raw 60 deg line"
+        );
+
+        // Same 60 deg shot with no nose (0, 0): unclamped, so it hits.
+        sim.state.ships.get_mut(&ALICE).unwrap().laser_cd = 0.0;
+        place(&mut sim, ALICE, base);
+        place(&mut sim, BOB, base + aim_60 * 150.0);
+        let evs_no_nose = sim.tick(BTreeMap::from([(
+            ALICE,
+            SpaceInput {
+                buttons: BTN_FIRE_LASER,
+                aim_oct_x: a60x,
+                aim_oct_y: a60y,
+                nose_oct_x: 0,
+                nose_oct_y: 0,
+                ..SpaceInput::default()
+            },
+        )]));
+        assert!(
+            laser_hit(&evs_no_nose),
+            "laser without nose_oct must stay unclamped and hit"
+        );
+
+        // 10 deg off nose: inside 26 deg cone, so it hits.
+        let aim_10 = Vec3::new(
+            10.0_f32.to_radians().cos(),
+            0.0,
+            10.0_f32.to_radians().sin(),
+        );
+        let (a10x, a10y) = encode_aim_oct(aim_10.to_array());
+        sim.state.ships.get_mut(&ALICE).unwrap().laser_cd = 0.0;
+        place(&mut sim, ALICE, base);
+        place(&mut sim, BOB, base + aim_10 * 150.0);
+        let evs_10 = sim.tick(BTreeMap::from([(
+            ALICE,
+            SpaceInput {
+                buttons: BTN_FIRE_LASER,
+                aim_oct_x: a10x,
+                aim_oct_y: a10y,
+                nose_oct_x: nx,
+                nose_oct_y: ny,
+                ..SpaceInput::default()
+            },
+        )]));
+        assert!(
+            laser_hit(&evs_10),
+            "laser 10 deg off nose must hit within 26 deg gimbal"
+        );
+    }
+
+    #[test]
+    fn carriers_laser_hit_radius_is_6m_for_fighters_and_unchanged_in_arena() {
+        let laser_hit = |evs: &[SpaceEvent]| {
+            evs.iter().any(|e| {
+                matches!(e, SpaceEvent::Hit { weapon: WeaponKind::Laser, victim, .. } if *victim == BOB)
+            })
+        };
+
+        // Carriers: 5 m perpendicular offset from fighter centre hits (radius 6 m).
+        let mut csim = carriers_sim();
+        join_named(&mut csim, ALICE, "AuroraPilot");
+        join_named(&mut csim, BOB, "BastionPilot");
+        csim.state.ships.get_mut(&ALICE).unwrap().team = TEAM_AURORA;
+        csim.state.ships.get_mut(&BOB).unwrap().team = TEAM_BASTION;
+        let base = open_space();
+        place(&mut csim, ALICE, base);
+        place(&mut csim, BOB, base + Vec3::new(100.0, 0.0, 5.0));
+        let (ox, oy) = encode_aim_oct(Vec3::X.to_array());
+        let cevs = csim.tick(BTreeMap::from([(
+            ALICE,
+            SpaceInput {
+                buttons: BTN_FIRE_LASER,
+                aim_oct_x: ox,
+                aim_oct_y: oy,
+                nose_oct_x: ox,
+                nose_oct_y: oy,
+                ..SpaceInput::default()
+            },
+        )]));
+        assert!(
+            laser_hit(&cevs),
+            "carriers laser passing 5 m from fighter centre must hit"
+        );
+
+        // Non-carriers (arena): 5 m offset misses (ship_radius 4 m), while 0 m hits.
+        let mut asim = Sim::<SpaceRules>::new(&MapData::default(), SpaceConfig::default(), 5, 30);
+        join_named(&mut asim, ALICE, "PilotA");
+        join_named(&mut asim, BOB, "PilotB");
+        let a_ent = asim.state.ship_of(ALICE).unwrap().entity;
+        let b_ent = asim.state.ship_of(BOB).unwrap().entity;
+        let origin = Vec3::new(0.0, 80.0, 0.0);
+        let fwd = asim.state.ship_of(ALICE).unwrap().forward();
+        let side = fwd.cross(Vec3::Y).normalize();
+        asim.world.get_mut(a_ent).unwrap().position = origin;
+        asim.world.get_mut(b_ent).unwrap().position = origin + fwd * 100.0 + side * 5.0;
+        let aevs_miss = asim.tick(BTreeMap::from([(
+            ALICE,
+            SpaceInput {
+                buttons: BTN_FIRE_LASER,
+                ..SpaceInput::default()
+            },
+        )]));
+        assert!(
+            !laser_hit(&aevs_miss),
+            "arena laser passing 5 m from fighter centre must miss"
+        );
+
+        asim.state.ships.get_mut(&ALICE).unwrap().laser_cd = 0.0;
+        asim.world.get_mut(a_ent).unwrap().position = origin;
+        asim.world.get_mut(b_ent).unwrap().position = origin + fwd * 100.0;
+        let aevs_hit = asim.tick(BTreeMap::from([(
+            ALICE,
+            SpaceInput {
+                buttons: BTN_FIRE_LASER,
+                ..SpaceInput::default()
+            },
+        )]));
+        assert!(laser_hit(&aevs_hit), "arena laser on centreline must hit");
     }
 }

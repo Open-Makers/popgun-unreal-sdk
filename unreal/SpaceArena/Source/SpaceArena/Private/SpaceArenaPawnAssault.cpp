@@ -440,7 +440,7 @@ void ASpaceArenaPawn::UpdateCarrierLaserHits(
 		if (Entry.Key != Bolt.OwnerEntityId && Target.bClientAlive && !Target.bIsFriendly && Target.Actor.IsValid())
 		{
 			const FVector TargetPos = Target.Actor->GetActorLocation();
-			if (SegmentSphereEntry(PrevPos, InOutNextPos, TargetPos, SpaceArenaAssault::HitRadiusCm(Target.EntityKind), T)
+			if (SegmentSphereEntry(PrevPos, InOutNextPos, TargetPos, SpaceArenaAssault::CarriersLaserHitRadiusCm(Target.EntityKind), T)
 				&& T <= BestT)
 			{
 				const bool bOuterSubsystem = SpaceArenaAssault::IsOuterSubsystem(Target.EntityKind);

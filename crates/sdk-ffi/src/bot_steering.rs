@@ -37,6 +37,7 @@ pub enum BotManeuver {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DifficultyProfile {
+    pub(crate) difficulty: BotDifficulty,
     pub(crate) patrol_speed: f32,
     pub(crate) attack_speed: f32,
     pub(crate) evade_speed: f32,
@@ -69,6 +70,7 @@ impl DifficultyProfile {
     pub(crate) fn for_difficulty(d: BotDifficulty) -> Self {
         match d {
             BotDifficulty::Easy => Self {
+                difficulty: d,
                 patrol_speed: 80.0,
                 attack_speed: 95.0,
                 evade_speed: 92.0,
@@ -97,6 +99,7 @@ impl DifficultyProfile {
                 burst_pause_secs: 1.25,
             },
             BotDifficulty::Normal => Self {
+                difficulty: d,
                 patrol_speed: 112.0,
                 attack_speed: 135.0,
                 evade_speed: 134.0,
@@ -125,6 +128,7 @@ impl DifficultyProfile {
                 burst_pause_secs: 0.80,
             },
             BotDifficulty::Hard => Self {
+                difficulty: d,
                 patrol_speed: 140.0,
                 attack_speed: 155.0,
                 evade_speed: 136.0,
@@ -154,6 +158,34 @@ impl DifficultyProfile {
             },
         }
     }
+
+    pub(crate) fn carriers(mut self) -> Self {
+        match self.difficulty {
+            BotDifficulty::Easy => {
+                self.fire_min_cos = 0.985;
+                self.aim_error_m = 14.0;
+            }
+            BotDifficulty::Normal => {
+                self.patrol_speed = 100.0;
+                self.attack_speed = 105.0;
+                self.evade_speed = 120.0;
+                self.fire_min_cos = 0.990;
+                self.tail_patience_secs = 5.0;
+                self.stalemate_secs = 7.0;
+                self.aim_error_m = 11.0;
+            }
+            BotDifficulty::Hard => {
+                self.patrol_speed = 118.0;
+                self.attack_speed = 120.0;
+                self.evade_speed = 128.0;
+                self.fire_min_cos = 0.990;
+                self.tail_patience_secs = 2.5;
+                self.stalemate_secs = 4.5;
+                self.aim_error_m = 7.0;
+            }
+        }
+        self
+    }
 }
 
 pub(crate) struct SteeringContext {
@@ -161,6 +193,7 @@ pub(crate) struct SteeringContext {
     pub(crate) state_progress: f32,
     pub(crate) tail_holding: bool,
     pub(crate) boost_active: bool,
+    pub(crate) carriers_map: bool,
     pub(crate) heading: [f32; 3],
     pub(crate) bot_vel: [f32; 3],
     pub(crate) preferred_up: [f32; 3],
@@ -197,7 +230,11 @@ pub(crate) fn compute_goal_direction_and_speed(
     // toward the pursuer so the player gets a real shooting window without instant overshoot.
     if ctx.tail_holding {
         let hold_dir = v_norm([ctx.heading[0], ctx.heading[1] * 0.85, ctx.heading[2]]);
-        let hold_cap = profile.attack_speed.clamp(118.0, 124.0);
+        let hold_cap = if ctx.carriers_map {
+            profile.attack_speed.min(124.0)
+        } else {
+            profile.attack_speed.clamp(118.0, 124.0)
+        };
         let hold_min = profile.patrol_speed.min(hold_cap);
         let hold_speed = (ctx.target_speed * 0.90).clamp(hold_min, hold_cap);
         return (hold_dir, hold_speed);
@@ -244,16 +281,25 @@ pub(crate) fn compute_goal_direction_and_speed(
                 return (v_norm(v_sub(flank_pt, me_pos)), flank_speed);
             }
 
-            let lead_scale = if head_on && dist < 150.0 {
-                ((dist - 50.0) / 100.0).clamp(0.15, 1.0)
+            let lead_t = if ctx.carriers_map {
+                0.0
             } else {
-                1.0
+                let lead_scale = if head_on && dist < 150.0 {
+                    ((dist - 50.0) / 100.0).clamp(0.15, 1.0)
+                } else {
+                    1.0
+                };
+                (dist / 240.0).min(1.5) * profile.predict_lag_factor * lead_scale
             };
-            let lead_t = (dist / 240.0).min(1.5) * profile.predict_lag_factor * lead_scale;
             let mut lead_pt = v_add(v_add(t_pos, v_scale(ctx.target_vel, lead_t)), ctx.aim_error);
 
             // Commit straighter on the outer gun run, then open smoothly to pass clearance near the merge.
-            if profile.lateral_joust_offset > 0.0 && facing_me > 0.15 && dist <= 260.0 {
+            let in_joust_range = if ctx.carriers_map {
+                dist < 110.0
+            } else {
+                dist <= 260.0
+            };
+            if profile.lateral_joust_offset > 0.0 && facing_me > 0.15 && in_joust_range {
                 let perp = v_sub(
                     ctx.pass_side,
                     v_scale(dir_to_target, v_dot(ctx.pass_side, dir_to_target)),

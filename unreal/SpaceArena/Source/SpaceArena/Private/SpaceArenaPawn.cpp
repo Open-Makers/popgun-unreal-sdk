@@ -56,6 +56,10 @@ namespace
 
 	constexpr float ShipRollRateDeg = 108.0f;
 
+	// Proportional closure speed matching toward a 60 m standoff distance.
+	constexpr float MatchSpeedStandoffCm = 6000.0f;
+	constexpr float MatchSpeedClosureGainPerSec = 1.0f;
+
 	float ComputeShipRollRad(const FQuat& Quat)
 	{
 		const FVector Fwd = Quat.GetForwardVector();
@@ -1774,7 +1778,7 @@ void ASpaceArenaPawn::ApplyCameraMode(float DeltaSeconds)
 		const float NormPitch = FMath::Clamp(SmoothedPitchRateDeg / BaseMaxTurnDeg, -1.0f, 1.0f);
 		const float TargetArm = bBoosting ? BoostArm : BaseArm;
 		// Shift camera into the turn so the hull swings off-center with its nose leading across the frame
-		const FVector TargetOffset(0.0f, NormYaw * 125.0f, BaseZ + NormPitch * 28.0f);
+		const FVector TargetOffset(0.0f, NormYaw * 50.0f, BaseZ + NormPitch * 28.0f);
 
 		if (DeltaSeconds <= 0.0f)
 		{
@@ -2444,7 +2448,7 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 
 		const float TargetBankDeg = bCockpitView
 			? FMath::Clamp(-(SmoothedYawRateDeg / BaseMaxTurnDeg) * 4.0f, -4.0f, 4.0f)
-			: FMath::Clamp((SmoothedYawRateDeg / BaseMaxTurnDeg) * 70.0f, -70.0f, 70.0f);
+			: FMath::Clamp((SmoothedYawRateDeg / BaseMaxTurnDeg) * 30.0f, -30.0f, 30.0f);
 		VisualBankDeg = FMath::FInterpTo(VisualBankDeg, TargetBankDeg, SafeDt, 6.2f);
 
 		// Subtle cockpit inertia sway (±14 px at 1080p) driven by normalized turn rates
@@ -2480,7 +2484,16 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 				const float EffectiveMaxSpeedCm = CruiseMaxSpeedCm(GameMode && GameMode->IsCarriersLayout()) * ((bBoosting || OverdriveTimer > 0.0f) ? BoostSpeedMultiplier(GameMode && GameMode->IsCarriersLayout()) : 1.0f);
 				if (TargetState->bHasSnap && !TargetState->SnapVelocityCm.ContainsNaN() && !bHoldingW && !bHoldingS)
 				{
-					const float DesiredThrottle = FMath::Clamp(TargetState->SnapVelocityCm.Size() / EffectiveMaxSpeedCm, 0.0f, 1.0f);
+					const FVector PawnPosCm = GetActorLocation();
+					const FVector TargetPosCm = TargetState->Actor.IsValid()
+						? TargetState->Actor->GetActorLocation()
+						: TargetState->CurrSnapPosCm;
+					const float TargetSpeedCm = static_cast<float>(TargetState->SnapVelocityCm.Size());
+					const float DistCm = (!PawnPosCm.ContainsNaN() && !TargetPosCm.ContainsNaN())
+						? static_cast<float>(FVector::Dist(PawnPosCm, TargetPosCm))
+						: MatchSpeedStandoffCm;
+					const float DesiredSpeedCm = TargetSpeedCm + MatchSpeedClosureGainPerSec * (DistCm - MatchSpeedStandoffCm);
+					const float DesiredThrottle = FMath::Clamp(DesiredSpeedCm / EffectiveMaxSpeedCm, 0.0f, 1.0f);
 					CruiseThrottle = FMath::FInterpTo(CruiseThrottle, DesiredThrottle, SafeDt, 6.5f);
 				}
 

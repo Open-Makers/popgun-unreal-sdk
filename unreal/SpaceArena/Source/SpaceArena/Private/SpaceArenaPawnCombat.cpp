@@ -533,9 +533,7 @@ FVector ASpaceArenaPawn::GetAimConvergenceWorld(float* OutAimRangeCm, bool* bOut
 			{
 				continue;
 			}
-			const float HitRadius = (bSub || Ship.EntityKind == SpaceArenaAssault::Torpedo)
-				? SpaceArenaAssault::HitRadiusCm(Ship.EntityKind)
-				: LaserHitRadiusCm;
+			const float HitRadius = SpaceArenaAssault::CarriersLaserHitRadiusCm(Ship.EntityKind);
 			float HitT = 0.0f;
 			if (RaySphereEntryCm(RayStart, RayDir, BestHitDistCm, EnemyPos, HitRadius, HitT) && HitT < BestHitDistCm)
 			{
