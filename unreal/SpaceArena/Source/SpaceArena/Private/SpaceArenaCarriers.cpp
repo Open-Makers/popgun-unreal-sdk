@@ -11,7 +11,9 @@
 #include "Misc/AutomationTest.h"
 #include "Misc/PackageName.h"
 #include "PopgunBlueprintLibrary.h"
+#include "PopgunClientComponent.h"
 #include "SpaceArenaCarrierAssault.h"
+#include "SpaceArenaPawn.h"
 #include "SpaceArenaVisuals.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogSpaceArenaCarriers, Log, All);
@@ -21,9 +23,9 @@ DEFINE_LOG_CATEGORY_STATIC(LogSpaceArenaCarriers, Log, All);
 namespace SpaceArenaCarriers
 {
 	const TCHAR* const MapName = TEXT("carriers");
-	// FNV-1a 64 of "popgun-space/carriers/v6"; older servers send the name with hash 0 and stay on the legacy layout
+	// FNV-1a 64 of "popgun-space/carriers/v7"; older servers send the name with hash 0 and stay on the legacy layout
 	constexpr float HangarFillIntensity = 5.8f;
-	constexpr uint64 MapHash = 0xcbdf13d948f4d5e4ULL;
+	constexpr uint64 MapHash = 0xcbdf14d948f4d797ULL;
 
 	FTransform AuroraTransform()
 	{
@@ -119,6 +121,16 @@ namespace SpaceArenaCarriers
 		}
 	};
 
+	const FHullProfile& AuroraHull()
+	{
+		static const FHullProfile Profile = { {
+			{ -1300, 270, 62, 150, 0 }, { -1260, 290, 65, 160, 0 }, { -900, 290, 65, 160, 0 },
+			{ -400, 270, 65, 160, 0 }, { 100, 250, 65, 160, 0 }, { 600, 225, 65, 155, 0 },
+			{ 1100, 185, 65, 150, 0 }, { 1400, 130, 65, 130, 0 }, { 1500, 80, 60, 110, 0 },
+		} };
+		return Profile;
+	}
+
 	const FHullProfile& BastionHull()
 	{
 		static const FHullProfile Profile = []()
@@ -204,8 +216,318 @@ namespace SpaceArenaCarriers
 	constexpr int32 PendingBurstPoolSize = 24;
 	constexpr int32 FirePuffPoolSize = 160;
 	constexpr int32 SmokePuffPoolSize = 128;
+	constexpr int32 TracerPoolSize = 40;
+	constexpr int32 FlashPoolSize = 40;
 	constexpr float FirePuffGrowthRate = 5.0f;
 	constexpr float SmokePuffGrowthRate = 1.6f;
+	constexpr double CrossfireBackfillSec = 4.5;
+
+	// Blender right-handed metres -> Unreal left-handed cm (Y flips)
+	FVector BlenderToLocalCm(double X, double Y, double Z)
+	{
+		return FVector(X, -Y, Z) * 100.0;
+	}
+
+	struct FCarrierShot
+	{
+		double FireSec = 0.0;
+		float FlightSec = 2.8f;
+		FVector Start = FVector::ZeroVector;
+		FVector End = FVector::ZeroVector;
+		FVector TargetNormal = FVector::UpVector;
+		FLinearColor Color = FLinearColor::White;
+		float TracerLengthCm = 6000.0f;
+		float TracerWidthCm = 320.0f;
+		float FlashRadiusCm = 1200.0f;
+		float ImpactScale = 1.0f;
+		uint32 ImpactSeed = 0;
+		bool bBastion = false;
+		bool bShieldHit = true;
+	};
+
+	struct FCarrierBattery
+	{
+		bool bBastion = false;
+		TArray<TArray<FVector>> Groups;
+		double Period = 7.6;
+		double Phase = 0.0;
+		int32 Rounds = 1;
+		double RoundGap = 0.35;
+		double GroupStagger = 0.28;
+		double BarrelStagger = 0.09;
+		float SpeedCmPerSec = 300000.0f;
+		float TracerLengthCm = 6000.0f;
+		float TracerWidthCm = 320.0f;
+		float FlashRadiusCm = 1200.0f;
+		float ImpactScale = 1.0f;
+		FLinearColor Color = FLinearColor(0.30f, 0.85f, 1.0f);
+		uint32 Salt = 0;
+	};
+
+	struct FCrossfireGate
+	{
+		bool bRoundFrozen = false;
+		bool bMatchOver = false;
+		bool bCoreAlive[3] = { true, true, true };
+		bool bShieldsUp[3] = { true, true, true };
+		int32 TurretAlive[3] = { 0, 0, 0 };
+		int32 TurretTotal[3] = { 0, 0, 0 };
+	};
+
+	struct FCarrierClock
+	{
+		bool bInitialized = false;
+		int64 LastSnapshotTick = 0;
+		double NowSec = 0.0;
+	};
+
+	// Deterministic server-tick clock (all clients agree on volley times)
+	double AdvanceCarrierClock(FCarrierClock& Clock, float DeltaSeconds, int64 SnapshotTick, double TickHz)
+	{
+		const double SafeHz = TickHz > 0.0 ? TickHz : 30.0;
+		if (SnapshotTick <= 0)
+		{
+			Clock.NowSec += DeltaSeconds;
+			return Clock.NowSec;
+		}
+		const double TargetSec = static_cast<double>(SnapshotTick) / SafeHz;
+		if (!Clock.bInitialized || SnapshotTick < Clock.LastSnapshotTick)
+		{
+			Clock.bInitialized = true;
+			Clock.LastSnapshotTick = SnapshotTick;
+			Clock.NowSec = TargetSec;
+			return Clock.NowSec;
+		}
+		Clock.LastSnapshotTick = SnapshotTick;
+		Clock.NowSec += DeltaSeconds;
+		const double Drift = TargetSec - Clock.NowSec;
+		if (FMath::Abs(Drift) > 0.75)
+		{
+			Clock.NowSec = TargetSec;
+		}
+		else
+		{
+			Clock.NowSec += Drift * FMath::Clamp(static_cast<double>(DeltaSeconds) * 6.0, 0.0, 1.0);
+		}
+		return Clock.NowSec;
+	}
+
+	TArray<FVector> TurretMuzzlesCm(double Cx, double Cy, double Cz, int32 Barrels, double PitchDeg, double BarrelLengthM)
+	{
+		TArray<FVector> Out;
+		const double Rad = FMath::DegreesToRadians(PitchDeg);
+		const double Spacing = Barrels == 3 ? 3.5 : 3.2;
+		for (int32 Idx = 0; Idx < Barrels; ++Idx)
+		{
+			const double Off = (Idx - (Barrels - 1) * 0.5) * Spacing;
+			Out.Add(BlenderToLocalCm(
+				Cx + Off,
+				Cy - BarrelLengthM * FMath::Cos(Rad),
+				Cz + 2.5 + BarrelLengthM * FMath::Sin(Rad)));
+		}
+		return Out;
+	}
+
+	TArray<FVector> AuroraFlankGroup(double X, double Z)
+	{
+		const double Width = AuroraHull().Sample(X).HalfWidth;
+		return TurretMuzzlesCm(X, -(Width + 8.0), Z, 2, 18.0, 20.0);
+	}
+
+	TArray<FVector> AuroraDeckGroup(double X, double Side)
+	{
+		const FHullStation S = AuroraHull().Sample(X);
+		return TurretMuzzlesCm(X, S.HalfWidth * Side, S.CenterZ + S.TopHeight + 6.0, 2, 22.0, 22.0);
+	}
+
+	// Moderate ambient crossfire across the 8 km gap (~3.0 km/s Aurora, ~2.4 km/s Bastion)
+	const TArray<FCarrierBattery>& BuildBatteries()
+	{
+		static const TArray<FCarrierBattery> Batteries = []()
+		{
+			TArray<FCarrierBattery> Out;
+			const FLinearColor AuroraColor(0.32f, 0.86f, 1.0f);
+			const FLinearColor BastionColor(1.0f, 0.44f, 0.14f);
+
+			auto AddAurora = [&](double Phase, uint32 Salt, TArray<TArray<FVector>> Groups)
+			{
+				FCarrierBattery Bat;
+				Bat.bBastion = false;
+				Bat.Groups = MoveTemp(Groups);
+				Bat.Period = 7.6;
+				Bat.Phase = Phase;
+				Bat.Rounds = 1;
+				Bat.GroupStagger = 0.30;
+				Bat.BarrelStagger = 0.10;
+				Bat.SpeedCmPerSec = 300000.0f;
+				Bat.TracerLengthCm = 6200.0f;
+				Bat.TracerWidthCm = 320.0f;
+				Bat.FlashRadiusCm = 1200.0f;
+				Bat.ImpactScale = 0.90f;
+				Bat.Color = AuroraColor;
+				Bat.Salt = Salt;
+				Out.Add(MoveTemp(Bat));
+			};
+			AddAurora(0.4, 11u, { AuroraFlankGroup(860.0, 10.0), AuroraDeckGroup(520.0, -0.35) });
+			AddAurora(4.2, 23u, { AuroraFlankGroup(-60.0, 10.0), AuroraDeckGroup(-560.0, -0.62) });
+
+			FCarrierBattery Heavy;
+			Heavy.bBastion = true;
+			Heavy.Period = 6.2;
+			Heavy.Phase = 2.1;
+			Heavy.Rounds = 1;
+			Heavy.GroupStagger = 0.42;
+			Heavy.SpeedCmPerSec = 240000.0f;
+			Heavy.TracerLengthCm = 8200.0f;
+			Heavy.TracerWidthCm = 480.0f;
+			Heavy.FlashRadiusCm = 1800.0f;
+			Heavy.ImpactScale = 1.25f;
+			Heavy.Color = BastionColor;
+			Heavy.Salt = 37u;
+			for (const double X : { -390.0, -335.0, -280.0 })
+			{
+				const double Width = BastionHull().Sample(X).HalfWidth;
+				Heavy.Groups.Add({ BlenderToLocalCm(X, Width + 48.0, 3.0) });
+			}
+			Out.Add(MoveTemp(Heavy));
+			return Out;
+		}();
+		return Batteries;
+	}
+
+	// Impact point on the target carrier's facing flank (Aurora +Y, Bastion -Y)
+	FVector FlankTargetLocalCm(bool bTargetIsBastion, uint32 Index)
+	{
+		const FHullProfile& Hull = bTargetIsBastion ? BastionHull() : AuroraHull();
+		const uint32 Mix = HashMix(Index);
+		const double XMin = bTargetIsBastion ? -1150.0 : -1100.0;
+		const double XMax = bTargetIsBastion ? 1150.0 : 1200.0;
+		const double X = FMath::Lerp(XMin, XMax, static_cast<double>(Mix & 0xffffu) / 65535.0);
+		const FHullStation S = Hull.Sample(X);
+		const double ZFrac = static_cast<double>((Mix >> 16) & 0xffffu) / 65535.0;
+		const double Z = S.CenterZ + FMath::Lerp(-S.BottomHeight * 0.55, S.TopHeight * 0.7, ZFrac);
+		return FVector(X, bTargetIsBastion ? -S.HalfWidth : S.HalfWidth, Z) * 100.0;
+	}
+
+	// Collects deterministic crossfire shots whose fire time lies in (FromSec, ToSec]
+	void CollectBatteryShots(
+		const FCarrierBattery& Battery,
+		const FTransform& OwnXf,
+		const FTransform& EnemyXf,
+		double FromSec,
+		double ToSec,
+		const FCrossfireGate& Gate,
+		TArray<FCarrierShot>& Out
+	)
+	{
+		if (ToSec <= FromSec || Gate.bRoundFrozen || Gate.bMatchOver)
+		{
+			return;
+		}
+		const int32 ShooterTeam = Battery.bBastion ? 2 : 1;
+		const int32 TargetTeam = Battery.bBastion ? 1 : 2;
+		if (!Gate.bCoreAlive[ShooterTeam])
+		{
+			return;
+		}
+		const bool bTargetShieldsUp = Gate.bShieldsUp[TargetTeam];
+		const int32 FirstCycle = FMath::Max(0, FMath::FloorToInt((FromSec - Battery.Phase) / Battery.Period) - 1);
+		const int32 LastCycle = FMath::FloorToInt((ToSec - Battery.Phase) / Battery.Period);
+		const FVector TargetNormalWorld = EnemyXf.TransformVectorNoScale(FVector(0.0, Battery.bBastion ? 1.0 : -1.0, 0.0)).GetSafeNormal();
+		for (int32 Cycle = FirstCycle; Cycle <= LastCycle; ++Cycle)
+		{
+			const double CycleStart = Battery.Phase + Cycle * Battery.Period;
+			for (int32 Group = 0; Group < Battery.Groups.Num(); ++Group)
+			{
+				const TArray<FVector>& Muzzles = Battery.Groups[Group];
+				for (int32 Round = 0; Round < Battery.Rounds; ++Round)
+				{
+					for (int32 Barrel = 0; Barrel < Muzzles.Num(); ++Barrel)
+					{
+						const double FireSec = CycleStart + Group * Battery.GroupStagger + Round * Battery.RoundGap + Barrel * Battery.BarrelStagger;
+						if (FireSec <= FromSec || FireSec > ToSec)
+						{
+							continue;
+						}
+						const uint32 Key = (static_cast<uint32>(Cycle) << 8) ^ (static_cast<uint32>(Group) << 4)
+							^ (static_cast<uint32>(Round) << 2) ^ static_cast<uint32>(Barrel) ^ Battery.Salt;
+						const uint32 ImpactSeed = HashMix(Key ^ 0x9e3779b9u);
+						if (Gate.TurretTotal[ShooterTeam] > 0)
+						{
+							if (Gate.TurretAlive[ShooterTeam] <= 0
+								|| static_cast<int32>(ImpactSeed % static_cast<uint32>(Gate.TurretTotal[ShooterTeam])) >= Gate.TurretAlive[ShooterTeam])
+							{
+								continue;
+							}
+						}
+						FVector TargetLocal = FlankTargetLocalCm(!Battery.bBastion, Key);
+						if (bTargetShieldsUp)
+						{
+							TargetLocal.Y += (TargetLocal.Y >= 0.0 ? 1.0 : -1.0) * 2800.0;
+						}
+						const FVector Start = OwnXf.TransformPosition(Muzzles[Barrel]);
+						const FVector End = EnemyXf.TransformPosition(TargetLocal);
+						FCarrierShot Shot;
+						Shot.FireSec = FireSec;
+						Shot.FlightSec = FMath::Max(0.25f, static_cast<float>(FVector::Dist(Start, End)) / Battery.SpeedCmPerSec);
+						Shot.Start = Start;
+						Shot.End = End;
+						Shot.TargetNormal = TargetNormalWorld;
+						Shot.Color = Battery.Color;
+						Shot.TracerLengthCm = Battery.TracerLengthCm;
+						Shot.TracerWidthCm = Battery.TracerWidthCm;
+						Shot.FlashRadiusCm = Battery.FlashRadiusCm;
+						Shot.ImpactScale = Battery.ImpactScale;
+						Shot.ImpactSeed = ImpactSeed;
+						Shot.bBastion = Battery.bBastion;
+						Shot.bShieldHit = bTargetShieldsUp;
+						Out.Add(Shot);
+					}
+				}
+			}
+		}
+	}
+
+	// Dim close-range impact flashes so nearby explosions do not blind the pilot (30 m -> 0.15, 150 m+ -> 1.0)
+	float CameraFlashDimFactor(const FVector& PosCm, const FVector* CameraLoc)
+	{
+		if (!CameraLoc)
+		{
+			return 1.0f;
+		}
+		const float DistCm = static_cast<float>(FVector::Dist(PosCm, *CameraLoc));
+		return FMath::Lerp(0.15f, 1.0f, FMath::SmoothStep(3000.0f, 15000.0f, DistCm));
+	}
+
+	struct FTracerFx
+	{
+		TWeakObjectPtr<UStaticMeshComponent> Component;
+		TWeakObjectPtr<UMaterialInstanceDynamic> Material;
+		bool bActive = false;
+		double StartSec = 0.0;
+		float DurationSec = 2.8f;
+		FVector Start = FVector::ZeroVector;
+		FVector End = FVector::ZeroVector;
+		FVector TargetNormal = FVector::UpVector;
+		float LengthCm = 6000.0f;
+		float WidthCm = 320.0f;
+		float ImpactScale = 1.0f;
+		uint32 ImpactSeed = 0;
+		bool bShieldHit = true;
+		FLinearColor Color = FLinearColor::White;
+	};
+
+	struct FFlashFx
+	{
+		TWeakObjectPtr<UStaticMeshComponent> Component;
+		TWeakObjectPtr<UMaterialInstanceDynamic> Material;
+		bool bActive = false;
+		double StartSec = 0.0;
+		float DurationSec = 0.16f;
+		FVector Location = FVector::ZeroVector;
+		float RadiusCm = 1200.0f;
+		FLinearColor Color = FLinearColor::White;
+	};
 
 	// Shared by rings (Axis = surface normal), sparks (Axis = travel direction) and scorches (Axis = surface normal)
 	struct FImpactFx
@@ -295,6 +617,13 @@ struct FCarrierBattleState
 	TWeakObjectPtr<AActor> AuroraActor;
 	TWeakObjectPtr<AActor> BastionActor;
 	TWeakObjectPtr<AActor> FxActor;
+	TWeakObjectPtr<UStaticMeshComponent> HullMesh[3];
+	TWeakObjectPtr<UMaterialInstanceDynamic> ShieldOverlayMat[3];
+	float ShieldOverlayIntensity[3] = { 0.0f, 1.0f, 1.0f };
+	float ShieldOverlayPulse[3] = { 0.0f, 0.0f, 0.0f };
+	bool bShieldOverlayApplied[3] = { false, false, false };
+	TArray<SpaceArenaCarriers::FTracerFx> Tracers;
+	TArray<SpaceArenaCarriers::FFlashFx> Flashes;
 	TArray<SpaceArenaCarriers::FImpactFx> Rings;
 	TArray<SpaceArenaCarriers::FImpactFx> Sparks;
 	TArray<SpaceArenaCarriers::FImpactFx> Scorches;
@@ -303,6 +632,9 @@ struct FCarrierBattleState
 	TArray<SpaceArenaCarriers::FPuffFx> SmokePuffs;
 	TArray<SpaceArenaCarriers::FPendingBurst> PendingBursts;
 	TArray<SpaceArenaCarriers::FHangarFieldFx> HangarFields;
+	TArray<SpaceArenaCarriers::FCarrierShot> ShotScratch;
+	SpaceArenaCarriers::FCarrierClock Clock;
+	double LastProcessedSec = -1.0;
 	double LocalEffectSec = 0.0;
 };
 
@@ -530,6 +862,8 @@ namespace SpaceArenaCarriers
 
 	void DeactivateAllEffects(FCarrierBattleState& State)
 	{
+		HideAll(State.Tracers);
+		HideAll(State.Flashes);
 		HideAll(State.Rings);
 		HideAll(State.Sparks);
 		HideAll(State.Scorches);
@@ -540,6 +874,20 @@ namespace SpaceArenaCarriers
 		{
 			Burst.bActive = false;
 		}
+		State.Clock = FCarrierClock();
+		State.LastProcessedSec = -1.0;
+		for (int32 Team = 1; Team <= 2; ++Team)
+		{
+			State.ShieldOverlayPulse[Team] = 0.0f;
+		}
+	}
+
+	void PulseShieldOverlayAt(FCarrierBattleState& State, const FVector& PosCm)
+	{
+		const double DistAuroraSq = FVector::DistSquared(PosCm, AuroraTransform().GetLocation());
+		const double DistBastionSq = FVector::DistSquared(PosCm, BastionTransform().GetLocation());
+		const int32 Team = (DistAuroraSq <= DistBastionSq) ? 1 : 2;
+		State.ShieldOverlayPulse[Team] = 1.0f;
 	}
 
 	// Oldest-first ring buffer: a free slot, else the slot with the smallest StartSec is recycled
@@ -633,6 +981,7 @@ namespace SpaceArenaCarriers
 			const FLinearColor Cyan(0.45f, 0.8f, 1.0f);
 			StartImpactFx(State.Rings, PosCm, Normal, NowSec, FMath::Lerp(0.40f, 0.55f, NextRand(Rng)), 7000.0f * Scale, 0.0f, Cyan);
 			SpawnSparkStreaks(State, PosCm, Normal, NowSec, 3 + static_cast<int32>(NextRand(Rng) * 2.0f), 0.05f, 0.5f, Scale, Cyan, Rng);
+			PulseShieldOverlayAt(State, PosCm);
 			return;
 		}
 
@@ -757,11 +1106,141 @@ namespace SpaceArenaCarriers
 			Comp->SetVisibility(Opacity > 0.01f);
 			if (UMaterialInstanceDynamic* Mat = Puff.Material.Get())
 			{
-				Mat->SetScalarParameterValue(TEXT("Heat"), Puff.Heat0 * FMath::Exp(-2.1f * Age));
+				const float Dim = CameraFlashDimFactor(Location, CameraLoc);
+				Mat->SetScalarParameterValue(TEXT("Heat"), Puff.Heat0 * FMath::Exp(-2.1f * Age) * FMath::Lerp(0.55f, 1.0f, Dim));
 				Mat->SetScalarParameterValue(TEXT("Opacity"), Opacity);
 				Mat->SetScalarParameterValue(TEXT("Seed"), Puff.Seed01);
-				Mat->SetScalarParameterValue(TEXT("Glow"), Glow);
+				Mat->SetScalarParameterValue(TEXT("Glow"), Glow * Dim);
 			}
+		}
+	}
+
+	void StartTracer(FCarrierBattleState& State, const FCarrierShot& Shot)
+	{
+		if (FTracerFx* Tracer = AcquireSlot(State.Tracers))
+		{
+			Tracer->bActive = true;
+			Tracer->StartSec = Shot.FireSec;
+			Tracer->DurationSec = Shot.FlightSec;
+			Tracer->Start = Shot.Start;
+			Tracer->End = Shot.End;
+			Tracer->TargetNormal = Shot.TargetNormal;
+			Tracer->LengthCm = Shot.TracerLengthCm;
+			Tracer->WidthCm = Shot.TracerWidthCm;
+			Tracer->ImpactScale = Shot.ImpactScale;
+			Tracer->ImpactSeed = Shot.ImpactSeed;
+			Tracer->bShieldHit = Shot.bShieldHit;
+			Tracer->Color = Shot.Color;
+		}
+	}
+
+	void StartFlash(FCarrierBattleState& State, const FVector& Location, double StartSec, float RadiusCm, const FLinearColor& Color)
+	{
+		if (FFlashFx* Flash = AcquireSlot(State.Flashes))
+		{
+			Flash->bActive = true;
+			Flash->StartSec = StartSec;
+			Flash->DurationSec = 0.16f;
+			Flash->Location = Location;
+			Flash->RadiusCm = RadiusCm;
+			Flash->Color = Color;
+		}
+	}
+
+	void UpdateTracers(FCarrierBattleState& State, double SimNowSec, double ImpactNowSec)
+	{
+		for (FTracerFx& Tracer : State.Tracers)
+		{
+			if (!Tracer.bActive)
+			{
+				continue;
+			}
+			const float T = static_cast<float>((SimNowSec - Tracer.StartSec) / Tracer.DurationSec);
+			if (T >= 1.0f || !Tracer.Component.Get())
+			{
+				const bool bArrived = T >= 1.0f;
+				Tracer.bActive = false;
+				if (UStaticMeshComponent* Comp = Tracer.Component.Get())
+				{
+					Comp->SetVisibility(false);
+				}
+				if (bArrived)
+				{
+					SpawnSurfaceImpact(State, Tracer.End, Tracer.TargetNormal, Tracer.bShieldHit, Tracer.ImpactScale, Tracer.ImpactSeed, ImpactNowSec);
+				}
+				continue;
+			}
+			if (T < 0.0f)
+			{
+				continue;
+			}
+			const FVector Dir = (Tracer.End - Tracer.Start).GetSafeNormal();
+			const FVector Pos = FMath::Lerp(Tracer.Start, Tracer.End, T);
+			UStaticMeshComponent* Comp = Tracer.Component.Get();
+			Comp->SetWorldLocationAndRotation(Pos, FRotationMatrix::MakeFromX(Dir).ToQuat());
+			Comp->SetWorldScale3D(FVector(Tracer.LengthCm / 100.0f, Tracer.WidthCm / 100.0f, Tracer.WidthCm / 100.0f));
+			Comp->SetVisibility(true);
+			if (UMaterialInstanceDynamic* Mat = Tracer.Material.Get())
+			{
+				Mat->SetVectorParameterValue(TEXT("Color"), Tracer.Color);
+				Mat->SetScalarParameterValue(TEXT("Glow"), 4.5f);
+			}
+		}
+	}
+
+	void UpdateFlashes(FCarrierBattleState& State, double SimNowSec, const FVector* CameraLoc)
+	{
+		for (FFlashFx& Flash : State.Flashes)
+		{
+			const float T = Flash.bActive ? ProgressOrRetire(Flash, SimNowSec) : -1.0f;
+			if (T < 0.0f)
+			{
+				continue;
+			}
+			const float Fade = FMath::Square(1.0f - T);
+			const float Dim = CameraFlashDimFactor(Flash.Location, CameraLoc);
+			UStaticMeshComponent* Comp = Flash.Component.Get();
+			Comp->SetWorldLocation(Flash.Location);
+			Comp->SetWorldScale3D(FVector(Flash.RadiusCm * (0.45f + 0.55f * T) / 100.0f));
+			Comp->SetVisibility(true);
+			if (UMaterialInstanceDynamic* Mat = Flash.Material.Get())
+			{
+				Mat->SetVectorParameterValue(TEXT("Color"), Flash.Color);
+				Mat->SetScalarParameterValue(TEXT("Intensity"), 2.2f * Fade * Dim);
+			}
+		}
+	}
+
+	void UpdateShieldOverlays(FCarrierBattleState& State, float DeltaSeconds, const int32 ShieldGenAlive[3])
+	{
+		for (int32 Team = 1; Team <= 2; ++Team)
+		{
+			UStaticMeshComponent* Hull = State.HullMesh[Team].Get();
+			UMaterialInstanceDynamic* Mat = State.ShieldOverlayMat[Team].Get();
+			if (!Hull || !Mat)
+			{
+				continue;
+			}
+			const float TargetIntensity = FMath::Clamp(static_cast<float>(ShieldGenAlive[Team]) / 2.0f, 0.0f, 1.0f);
+			State.ShieldOverlayIntensity[Team] = FMath::FInterpTo(State.ShieldOverlayIntensity[Team], TargetIntensity, DeltaSeconds, 4.0f);
+			State.ShieldOverlayPulse[Team] = FMath::Max(0.0f, State.ShieldOverlayPulse[Team] - DeltaSeconds / 0.3f);
+
+			if (ShieldGenAlive[Team] <= 0 && State.ShieldOverlayIntensity[Team] <= 0.01f)
+			{
+				if (State.bShieldOverlayApplied[Team])
+				{
+					Hull->SetOverlayMaterial(nullptr);
+					State.bShieldOverlayApplied[Team] = false;
+				}
+				continue;
+			}
+			if (!State.bShieldOverlayApplied[Team])
+			{
+				Hull->SetOverlayMaterial(Mat);
+				State.bShieldOverlayApplied[Team] = true;
+			}
+			Mat->SetScalarParameterValue(TEXT("Intensity"), State.ShieldOverlayIntensity[Team] * 0.75f);
+			Mat->SetScalarParameterValue(TEXT("Pulse"), State.ShieldOverlayPulse[Team]);
 		}
 	}
 
@@ -784,6 +1263,7 @@ namespace SpaceArenaCarriers
 				continue;
 			}
 			const float Fade = FMath::Square(1.0f - T);
+			const float Dim = CameraFlashDimFactor(Ring.Location, CameraLoc);
 			UStaticMeshComponent* Comp = Ring.Component.Get();
 			Comp->SetWorldLocationAndRotation(Ring.Location, FRotationMatrix::MakeFromZ(Ring.Axis).ToQuat());
 			Comp->SetWorldScale3D(FVector(Ring.SizeCm * (0.15f + 0.85f * FMath::Sqrt(T)) / 100.0f));
@@ -791,7 +1271,7 @@ namespace SpaceArenaCarriers
 			if (UMaterialInstanceDynamic* Mat = Ring.Material.Get())
 			{
 				Mat->SetVectorParameterValue(TEXT("Color"), Ring.Color);
-				Mat->SetScalarParameterValue(TEXT("Opacity"), 0.9f * Fade);
+				Mat->SetScalarParameterValue(TEXT("Opacity"), 0.9f * Fade * Dim);
 			}
 		}
 
@@ -805,14 +1285,16 @@ namespace SpaceArenaCarriers
 			const float Age = static_cast<float>(FMath::Max(0.0, NowSec - Spark.StartSec));
 			const float Length = Spark.SizeCm * (1.0f - T);
 			const float Width = FMath::Max(Spark.SizeCm * 0.05f, 30.0f);
+			const FVector SparkPos = Spark.Location + Spark.Axis * (Spark.SpeedCmPerSec * Age);
+			const float Dim = CameraFlashDimFactor(SparkPos, CameraLoc);
 			UStaticMeshComponent* Comp = Spark.Component.Get();
-			Comp->SetWorldLocationAndRotation(Spark.Location + Spark.Axis * (Spark.SpeedCmPerSec * Age), FRotationMatrix::MakeFromX(Spark.Axis).ToQuat());
+			Comp->SetWorldLocationAndRotation(SparkPos, FRotationMatrix::MakeFromX(Spark.Axis).ToQuat());
 			Comp->SetWorldScale3D(FVector(Length / 100.0f, Width / 100.0f, Width / 100.0f));
 			Comp->SetVisibility(true);
 			if (UMaterialInstanceDynamic* Mat = Spark.Material.Get())
 			{
 				Mat->SetVectorParameterValue(TEXT("Color"), Spark.Color);
-				Mat->SetScalarParameterValue(TEXT("Glow"), 4.0f * (1.0f - T));
+				Mat->SetScalarParameterValue(TEXT("Glow"), 4.0f * (1.0f - T) * Dim);
 			}
 		}
 
@@ -846,11 +1328,12 @@ namespace SpaceArenaCarriers
 			{
 				continue;
 			}
+			const float Dim = CameraFlashDimFactor(Light.Location, CameraLoc);
 			UPointLightComponent* Comp = Light.Component.Get();
 			Comp->SetWorldLocation(Light.Location);
 			Comp->SetLightColor(Light.Color);
 			Comp->SetAttenuationRadius(Light.RadiusCm);
-			Comp->SetIntensity(12.0f * FMath::Square(1.0f - T));
+			Comp->SetIntensity(12.0f * FMath::Square(1.0f - T) * Dim);
 			Comp->SetVisibility(true);
 		}
 
@@ -881,6 +1364,29 @@ namespace SpaceArenaCarriers
 			UMaterialInstanceDynamic* Mat = USpaceArenaVisualAssets::CreateViperPlasmaGlowMaterial(FxActor, FLinearColor::White, FLinearColor::White);
 			return Mat ? Mat : USpaceArenaVisualAssets::CreateAdditiveGlowMaterial(FxActor, FLinearColor::White, 1.0f);
 		});
+
+		for (int32 Idx = 0; Assets->SphereMesh && Idx < TracerPoolSize; ++Idx)
+		{
+			UMaterialInstanceDynamic* Mat = USpaceArenaVisualAssets::CreateUnlitEmissiveMaterial(FxActor, FLinearColor::White, 4.5f);
+			if (!Mat)
+			{
+				break;
+			}
+			FTracerFx& Tracer = State.Tracers.AddDefaulted_GetRef();
+			Tracer.Material = Mat;
+			Tracer.Component = CreateFxComponent(FxActor, Assets->SphereMesh, Mat);
+		}
+		for (int32 Idx = 0; Assets->SphereMesh && Idx < FlashPoolSize; ++Idx)
+		{
+			UMaterialInstanceDynamic* Mat = USpaceArenaVisualAssets::CreateAdditiveGlowMaterial(FxActor, FLinearColor::White, 2.2f);
+			if (!Mat)
+			{
+				break;
+			}
+			FFlashFx& Flash = State.Flashes.AddDefaulted_GetRef();
+			Flash.Material = Mat;
+			Flash.Component = CreateFxComponent(FxActor, Assets->SphereMesh, Mat);
+		}
 
 		for (int32 Idx = 0; Idx < LightPoolSize; ++Idx)
 		{
@@ -1037,9 +1543,22 @@ void ASpaceArenaGameMode::SpawnCarrierShips()
 		return;
 	}
 	CarrierBattle = MakeShared<FCarrierBattleState>();
-	CarrierBattle->AuroraActor = SpaceArenaCarriers::SpawnCarrierActor(World, SpaceArenaCarriers::AuroraTransform(), TEXT("aurora"));
-	SpaceArenaCarriers::AddHangarFillLights(CarrierBattle->AuroraActor.Get());
-	CarrierBattle->BastionActor = SpaceArenaCarriers::SpawnCarrierActor(World, SpaceArenaCarriers::BastionTransform(), TEXT("bastion"));
+	AActor* Aurora = SpaceArenaCarriers::SpawnCarrierActor(World, SpaceArenaCarriers::AuroraTransform(), TEXT("aurora"));
+	CarrierBattle->AuroraActor = Aurora;
+	if (Aurora)
+	{
+		CarrierBattle->HullMesh[1] = Aurora->FindComponentByClass<UStaticMeshComponent>();
+		CarrierBattle->ShieldOverlayMat[1] = USpaceArenaVisualAssets::CreateShieldOverlayMaterial(Aurora);
+	}
+	SpaceArenaCarriers::AddHangarFillLights(Aurora);
+
+	AActor* Bastion = SpaceArenaCarriers::SpawnCarrierActor(World, SpaceArenaCarriers::BastionTransform(), TEXT("bastion"));
+	CarrierBattle->BastionActor = Bastion;
+	if (Bastion)
+	{
+		CarrierBattle->HullMesh[2] = Bastion->FindComponentByClass<UStaticMeshComponent>();
+		CarrierBattle->ShieldOverlayMat[2] = USpaceArenaVisualAssets::CreateShieldOverlayMaterial(Bastion);
+	}
 	SpaceArenaCarriers::AddHangarForceFields(*CarrierBattle, GetDefault<USpaceArenaVisualAssets>());
 }
 
@@ -1100,8 +1619,72 @@ void ASpaceArenaGameMode::UpdateCarrierSalvos(float DeltaSeconds)
 	State.LocalEffectSec += DeltaSeconds;
 	const APlayerController* PC = GetWorld() ? GetWorld()->GetFirstPlayerController() : nullptr;
 	const FVector CameraLoc = (PC && PC->PlayerCameraManager) ? PC->PlayerCameraManager->GetCameraLocation() : FVector::ZeroVector;
-	UpdateImpactFx(State, State.LocalEffectSec, (PC && PC->PlayerCameraManager) ? &CameraLoc : nullptr);
+	const FVector* CameraPtr = (PC && PC->PlayerCameraManager) ? &CameraLoc : nullptr;
+
+	const ASpaceArenaPawn* Pawn = PC ? Cast<ASpaceArenaPawn>(PC->GetPawn()) : nullptr;
+	const UPopgunClientComponent* Client = Pawn ? Pawn->GetPopgunClient() : nullptr;
+	int64 SnapshotTick = 0;
+	double TickHz = 30.0;
+	if (Client && Client->IsConnected())
+	{
+		SnapshotTick = Client->GetSnapshotTick();
+		const int32 NetHz = Client->GetNetStats().ServerTickHz;
+		TickHz = NetHz > 0 ? static_cast<double>(NetHz) : 30.0;
+	}
+
+	FCrossfireGate Gate;
+	int32 ShieldGenAlive[3] = { 0, 2, 2 };
+	if (Pawn)
+	{
+		const FCarrierAssaultHud& Battle = Pawn->GetAssaultHud();
+		const bool bAnyCoreDead = (Battle.bCoreSeen[1] && !Battle.bCoreAlive[1]) || (Battle.bCoreSeen[2] && !Battle.bCoreAlive[2]);
+		Gate.bRoundFrozen = Battle.bRoundOver;
+		Gate.bMatchOver = Battle.bRoundOver || Battle.WinnerTeam != 0 || bAnyCoreDead;
+		for (int32 Team = 1; Team <= 2; ++Team)
+		{
+			Gate.bCoreAlive[Team] = !Battle.bCoreSeen[Team] || Battle.bCoreAlive[Team];
+			Gate.bShieldsUp[Team] = Battle.ShieldGenAlive[Team] > 0;
+			Gate.TurretAlive[Team] = Battle.TurretAlive[Team];
+			Gate.TurretTotal[Team] = Battle.TurretTotal[Team];
+			ShieldGenAlive[Team] = Battle.ShieldGenAlive[Team];
+		}
+	}
+
+	const double SimNowSec = AdvanceCarrierClock(State.Clock, DeltaSeconds, SnapshotTick, TickHz);
+	const bool bFirstFrame = State.LastProcessedSec < 0.0 || SimNowSec < State.LastProcessedSec;
+	const double FromSec = bFirstFrame ? FMath::Max(0.0, SimNowSec - CrossfireBackfillSec) : State.LastProcessedSec;
+	State.LastProcessedSec = SimNowSec;
+
+	if (!Gate.bRoundFrozen && !Gate.bMatchOver && SimNowSec > FromSec)
+	{
+		const FTransform AuroraXf = AuroraTransform();
+		const FTransform BastionXf = BastionTransform();
+		State.ShotScratch.Reset();
+		for (const FCarrierBattery& Battery : BuildBatteries())
+		{
+			const FTransform& OwnXf = Battery.bBastion ? BastionXf : AuroraXf;
+			const FTransform& EnemyXf = Battery.bBastion ? AuroraXf : BastionXf;
+			CollectBatteryShots(Battery, OwnXf, EnemyXf, FromSec, SimNowSec, Gate, State.ShotScratch);
+		}
+		for (const FCarrierShot& Shot : State.ShotScratch)
+		{
+			if (Shot.FireSec + Shot.FlightSec <= SimNowSec)
+			{
+				continue;
+			}
+			StartTracer(State, Shot);
+			if (!bFirstFrame)
+			{
+				StartFlash(State, Shot.Start, Shot.FireSec, Shot.FlashRadiusCm, Shot.Color);
+			}
+		}
+	}
+
+	UpdateTracers(State, SimNowSec, State.LocalEffectSec);
+	UpdateFlashes(State, SimNowSec, CameraPtr);
+	UpdateImpactFx(State, State.LocalEffectSec, CameraPtr);
 	UpdateHangarFields(State, State.LocalEffectSec);
+	UpdateShieldOverlays(State, DeltaSeconds, ShieldGenAlive);
 }
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -1156,7 +1739,7 @@ bool FSpaceArenaCarrierLayoutTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("No station or gate pylon (<=10 m) remains"), Composed.FilterByPredicate([](const FPopgunObstacle& O) { return O.RadiusCm <= 1000.0f && O.Kind != 0; }).IsEmpty());
 	TestTrue(TEXT("Legacy list is untouched"), Legacy.Num() > 16);
 
-	TestEqual(TEXT("Map hash is the v6 FNV-1a of popgun-space/carriers/v6"), MapHash, 0xcbdf13d948f4d5e4ULL);
+	TestEqual(TEXT("Map hash is the v7 FNV-1a of popgun-space/carriers/v7"), MapHash, 0xcbdf14d948f4d797ULL);
 	TestEqual(TEXT("Map name"), FString(MapName), FString(TEXT("carriers")));
 
 	// Server samples: ids 0, 1, 2, 3, 128 and 255 in hull-local metres (dual lateral bays)
@@ -1383,6 +1966,80 @@ bool FSpaceArenaCarrierHangarZonesTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("Legacy dorsal hangar excluded"), IsInEitherCarrierHangarCm(AuroraOldDorsal));
 	TestFalse(TEXT("Open space outside Aurora hangar"), IsInEitherCarrierHangarCm(AuroraHangarOutside));
 	TestTrue(TEXT("Bastion hangar box detected"), IsInEitherCarrierHangarCm(BastionHangarInside));
+
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FSpaceArenaCarrierSalvoTest,
+	"SpaceArena.Carriers.SalvoSchedule",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FSpaceArenaCarrierSalvoTest::RunTest(const FString& Parameters)
+{
+	using namespace SpaceArenaCarriers;
+
+	const FTransform AuroraXf = AuroraTransform();
+	const FTransform BastionXf = BastionTransform();
+	const FCrossfireGate ActiveGate;
+
+	auto CollectWindow = [&](double FromSec, double ToSec, const FCrossfireGate& Gate)
+	{
+		TArray<FCarrierShot> Shots;
+		for (const FCarrierBattery& Bat : BuildBatteries())
+		{
+			CollectBatteryShots(Bat, Bat.bBastion ? BastionXf : AuroraXf, Bat.bBastion ? AuroraXf : BastionXf, FromSec, ToSec, Gate, Shots);
+		}
+		return Shots;
+	};
+
+	const TArray<FCarrierShot> WholeA = CollectWindow(0.0, 20.0, ActiveGate);
+	const TArray<FCarrierShot> WholeB = CollectWindow(0.0, 20.0, ActiveGate);
+	TestTrue(TEXT("Deterministic crossfire produces shots"), WholeA.Num() >= 10);
+	TestEqual(TEXT("Same server time produces identical shot count"), WholeA.Num(), WholeB.Num());
+	bool bIdentical = WholeA.Num() == WholeB.Num();
+	int32 AuroraShots = 0;
+	int32 BastionShots = 0;
+	for (int32 Idx = 0; Idx < WholeA.Num(); ++Idx)
+	{
+		bIdentical &= FMath::IsNearlyEqual(WholeA[Idx].FireSec, WholeB[Idx].FireSec, 1e-6)
+			&& WholeA[Idx].Start.Equals(WholeB[Idx].Start, 1e-2)
+			&& WholeA[Idx].End.Equals(WholeB[Idx].End, 1e-2)
+			&& WholeA[Idx].ImpactSeed == WholeB[Idx].ImpactSeed;
+		TestTrue(TEXT("8 km tracer flight time is 2-4 s"), WholeA[Idx].FlightSec >= 1.8f && WholeA[Idx].FlightSec <= 4.5f);
+		TestTrue(TEXT("Shielded target produces shield hit"), WholeA[Idx].bShieldHit);
+		(WholeA[Idx].bBastion ? BastionShots : AuroraShots)++;
+	}
+	TestTrue(TEXT("Repeated queries produce identical shots"), bIdentical);
+	TestTrue(TEXT("Both carriers fire"), AuroraShots > 0 && BastionShots > 0);
+
+	FCrossfireGate FrozenGate;
+	FrozenGate.bRoundFrozen = true;
+	TestEqual(TEXT("Frozen round suppresses crossfire"), CollectWindow(0.0, 20.0, FrozenGate).Num(), 0);
+
+	FCrossfireGate MatchOverGate;
+	MatchOverGate.bMatchOver = true;
+	TestEqual(TEXT("Match over suppresses crossfire"), CollectWindow(0.0, 20.0, MatchOverGate).Num(), 0);
+
+	FCrossfireGate AuroraDeadGate;
+	AuroraDeadGate.bCoreAlive[1] = false;
+	const TArray<FCarrierShot> OnlyBastion = CollectWindow(0.0, 20.0, AuroraDeadGate);
+	TestTrue(TEXT("Dead Aurora stops firing while Bastion continues"),
+		OnlyBastion.Num() > 0 && OnlyBastion.FilterByPredicate([](const FCarrierShot& S) { return !S.bBastion; }).IsEmpty());
+
+	FCrossfireGate ShieldsDownGate;
+	ShieldsDownGate.bShieldsUp[1] = false;
+	ShieldsDownGate.bShieldsUp[2] = false;
+	const TArray<FCarrierShot> HullShots = CollectWindow(0.0, 20.0, ShieldsDownGate);
+	TestTrue(TEXT("Shields down turns impacts into hull hits"),
+		HullShots.Num() > 0 && HullShots.FilterByPredicate([](const FCarrierShot& S) { return S.bShieldHit; }).IsEmpty());
+
+	// Close-range flash dimming check
+	const FVector Origin(0.0, 0.0, 0.0);
+	const FVector NearCam(2000.0, 0.0, 0.0);
+	const FVector FarCam(20000.0, 0.0, 0.0);
+	TestTrue(TEXT("Close impact dimmed to ~0.15"), FMath::IsNearlyEqual(CameraFlashDimFactor(Origin, &NearCam), 0.15f, 1e-3f));
+	TestTrue(TEXT("Far impact stays at 1.0"), FMath::IsNearlyEqual(CameraFlashDimFactor(Origin, &FarCam), 1.0f, 1e-3f));
 
 	return true;
 }

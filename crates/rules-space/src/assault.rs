@@ -43,9 +43,12 @@ const TURRET_SLEW_RAD_S: f32 = 0.6;
 const TURRET_PIVOT_LIFT: f32 = 7.0;
 const TURRET_BARREL_LEN: f32 = 20.0;
 const PLASMA_HIT_PAD: f32 = 1.5;
+const MAX_TURRETS_PER_TARGET: usize = 3;
+const LEAD_FACTOR_MIN: f32 = 0.88;
+const LEAD_FACTOR_MAX: f32 = 1.06;
 
 const LASER_CORE_ARMOR: f32 = 0.35;
-const LASER_SHIELD_GEN_ARMOR: f32 = 0.55;
+const LASER_SHIELD_GEN_ARMOR: f32 = 0.8;
 const LASER_TURRET_ARMOR: f32 = 0.65;
 const LASER_ENGINE_ARMOR: f32 = 0.60;
 /// Grazing tolerance (metres) so shots landing on an outer subsystem sphere are not eaten by the
@@ -130,12 +133,19 @@ pub(crate) fn is_subsystem(kind: u8) -> bool {
     is_outer_subsystem(kind) || kind == KIND_CARRIER_CORE
 }
 
-/// Central unlock gate: a carrier's internal core is damageable only after all 12 outer subsystems
-/// (2 shield generators, 6 turrets, 4 rear engines) of its team are destroyed.
-pub(crate) fn core_unlocked(ships: &BTreeMap<PlayerId, Ship>, team: u8) -> bool {
-    !ships
+/// True while at least one shield generator of `team` is still alive.
+pub(crate) fn shields_up(ships: &BTreeMap<PlayerId, Ship>, team: u8) -> bool {
+    ships
         .values()
-        .any(|s| s.alive && s.team == team && is_outer_subsystem(s.kind))
+        .any(|s| s.alive && s.team == team && s.kind == KIND_SHIELD_GEN)
+}
+
+/// Central unlock gate: a carrier's internal core is damageable once all same-team shield
+/// generators and rear engines are destroyed (turrets are optional defense).
+pub(crate) fn core_unlocked(ships: &BTreeMap<PlayerId, Ship>, team: u8) -> bool {
+    !ships.values().any(|s| {
+        s.alive && s.team == team && matches!(s.kind, KIND_SHIELD_GEN | KIND_CARRIER_ENGINE)
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -172,6 +182,7 @@ pub(crate) struct Assault {
     pub turrets: BTreeMap<PlayerId, TurretState>,
     pub bolts: BTreeMap<EntityId, PlasmaBolt>,
     next_torpedo_seq: u32,
+    flak_tick: u32,
 }
 
 impl Default for Assault {
@@ -183,6 +194,7 @@ impl Default for Assault {
             turrets: BTreeMap::new(),
             bolts: BTreeMap::new(),
             next_torpedo_seq: 0,
+            flak_tick: 0,
         }
     }
 }
@@ -193,12 +205,18 @@ impl Assault {
     }
 }
 
-/// Spawns 13 static subsystems per carrier: 2 shield generators, 6 turrets (4 dorsal + 2 ventral),
-/// 4 rear engines, and 1 internal core at carrier local `[0, 0, 0]`.
+/// Spawns 19 static subsystems per carrier: 2 shield generators, 12 turrets (4 dorsal, 2 ventral,
+/// 4 flank, 2 stern), 4 rear engines, and 1 internal core at carrier local `[0, 0, 0]`.
 pub(crate) fn spawn_subsystems(st: &mut SpaceState, world: &mut World, cfg: &SpaceConfig) {
-    const KINDS: [u8; 13] = [
+    const KINDS: [u8; carriers::SUBSYSTEM_ANCHOR_COUNT] = [
         KIND_SHIELD_GEN,
         KIND_SHIELD_GEN,
+        KIND_CARRIER_TURRET,
+        KIND_CARRIER_TURRET,
+        KIND_CARRIER_TURRET,
+        KIND_CARRIER_TURRET,
+        KIND_CARRIER_TURRET,
+        KIND_CARRIER_TURRET,
         KIND_CARRIER_TURRET,
         KIND_CARRIER_TURRET,
         KIND_CARRIER_TURRET,
@@ -241,9 +259,10 @@ pub(crate) enum Strike {
     Torpedo,
 }
 
-/// Applies armor and the central core-unlock gate to a hit on a subsystem or torpedo, emitting its
-/// events. Outer subsystems can be destroyed in any order; internal core damage is gated until all
-/// 12 outer subsystems of its carrier are dead.
+/// Applies armor, the shield-stage gate, and the central core-unlock gate to a hit on a subsystem
+/// or torpedo, emitting its events. Shield generators are always damageable; turrets and engines
+/// take 0 hull damage while any same-team shield generator is alive; the internal core is gated
+/// until all same-team shield generators and engines are dead.
 pub(crate) fn hit_static(
     ships: &mut BTreeMap<PlayerId, Ship>,
     frozen: bool,
@@ -284,6 +303,7 @@ pub(crate) fn hit_static(
         _ => 1.0,
     };
     let shielded = (is_subsystem(kind) && frozen)
+        || (matches!(kind, KIND_CARRIER_TURRET | KIND_CARRIER_ENGINE) && shields_up(ships, team))
         || (kind == KIND_CARRIER_CORE && !core_unlocked(ships, team));
     let Some(target) = ships.get_mut(&victim).filter(|s| s.alive) else {
         return;
@@ -321,8 +341,9 @@ pub(crate) struct TorpedoTarget {
     aim_point: Vec3,
 }
 
-/// Alive subsystems a torpedo can currently hurt (none while the round is frozen; internal cores
-/// only once all 12 outer subsystems of their carrier are destroyed).
+/// Alive subsystems a torpedo can currently hurt (none while the round is frozen; turrets and
+/// engines only once same-team shield generators are down; internal cores once shield generators
+/// and engines are destroyed).
 pub(crate) fn vulnerable_targets(st: &SpaceState, world: &World) -> Vec<TorpedoTarget> {
     if st.assault.frozen() {
         return Vec::new();
@@ -330,9 +351,15 @@ pub(crate) fn vulnerable_targets(st: &SpaceState, world: &World) -> Vec<TorpedoT
     st.ships
         .iter()
         .filter(|(_, s)| {
-            s.alive
-                && (is_outer_subsystem(s.kind)
-                    || (s.kind == KIND_CARRIER_CORE && core_unlocked(&st.ships, s.team)))
+            if !s.alive {
+                return false;
+            }
+            match s.kind {
+                KIND_SHIELD_GEN => true,
+                KIND_CARRIER_TURRET | KIND_CARRIER_ENGINE => !shields_up(&st.ships, s.team),
+                KIND_CARRIER_CORE => core_unlocked(&st.ships, s.team),
+                _ => false,
+            }
         })
         .filter_map(|(_, s)| {
             let pos = world.get(s.entity)?.position;
@@ -677,6 +704,18 @@ fn solve_intercept_time(dp: Vec3, v_t: Vec3, speed: f32) -> Option<f32> {
     }
 }
 
+/// Deterministic per-shot lead-time multiplier in `[LEAD_FACTOR_MIN, LEAD_FACTOR_MAX]` derived
+/// from `(flak_tick, turret_id)` via SplitMix64 finalizer (pure, no wall-clock or thread RNG).
+fn turret_lead_factor(flak_tick: u32, turret_id: PlayerId) -> f32 {
+    let mut x = (u64::from(flak_tick) << 32) ^ u64::from(turret_id.0);
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    let u = ((x >> 40) as f32) / ((1u32 << 24) as f32);
+    LEAD_FACTOR_MIN + u * (LEAD_FACTOR_MAX - LEAD_FACTOR_MIN)
+}
+
 /// Server plasma AA flak: steps existing plasma bolts with relative-motion swept hit tests, then
 /// slews alive carrier turrets toward sticky lead targets and fires new bolts when aligned.
 pub(crate) fn step_plasma_flak(
@@ -774,7 +813,10 @@ pub(crate) fn step_plasma_flak(
         return;
     }
 
-    // 2. Slew alive turrets toward sticky lead targets and fire when within error envelope.
+    st.assault.flak_tick = st.assault.flak_tick.wrapping_add(1);
+    let flak_tick = st.assault.flak_tick;
+
+    // 2. Collect alive turrets and valid hostile targets, then cap simultaneous turrets per target.
     let mut turrets: Vec<(PlayerId, u8, Vec3, Vec3)> = Vec::new();
     let mut targets: BTreeMap<PlayerId, (u8, Vec3, Vec3)> = BTreeMap::new();
     for (&id, s) in &st.ships {
@@ -794,7 +836,51 @@ pub(crate) fn step_plasma_flak(
         }
     }
 
-    for (turret_id, turret_team, turret_pos, mount_normal) in turrets {
+    // For each turret, precompute valid enemy targets sorted closest-first, then sort turrets
+    // closest-first (tie-broken by PlayerId) so the nearest MAX_TURRETS_PER_TARGET turrets claim
+    // each target deterministically and excess turrets pick another target or idle.
+    struct TurretCandidate {
+        id: PlayerId,
+        team: u8,
+        pos: Vec3,
+        mount_normal: Vec3,
+        valid: Vec<(f32, PlayerId)>,
+    }
+    let mut turret_candidates: Vec<TurretCandidate> = turrets
+        .into_iter()
+        .map(|(id, team, pos, mount_normal)| {
+            let mut valid: Vec<(f32, PlayerId)> = targets
+                .iter()
+                .filter(|&(_, &(t_team, t_pos, _))| {
+                    t_team != team && turret_can_hit_flak(pos, mount_normal, t_pos)
+                })
+                .map(|(&tid, &(_, t_pos, _))| (t_pos.distance_squared(pos), tid))
+                .collect();
+            valid.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            TurretCandidate {
+                id,
+                team,
+                pos,
+                mount_normal,
+                valid,
+            }
+        })
+        .collect();
+    turret_candidates.sort_by(|a, b| {
+        let da = a.valid.first().map_or(f32::INFINITY, |x| x.0);
+        let db = b.valid.first().map_or(f32::INFINITY, |x| x.0);
+        da.total_cmp(&db).then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut engaged: BTreeMap<(u8, PlayerId), usize> = BTreeMap::new();
+    for TurretCandidate {
+        id: turret_id,
+        team: turret_team,
+        pos: turret_pos,
+        mount_normal,
+        valid,
+    } in turret_candidates
+    {
         let ts = st.assault.turrets.entry(turret_id).or_insert(TurretState {
             aim: mount_normal,
             cooldown: 0.0,
@@ -802,28 +888,19 @@ pub(crate) fn step_plasma_flak(
         });
         ts.cooldown = (ts.cooldown - dt).max(0.0);
 
-        // Keep sticky target while alive, hostile, and inside firing envelope.
+        // Keep sticky target if still valid and under per-carrier engagement cap; otherwise take
+        // the closest uncapped target.
+        let sticky_ok = ts.target.filter(|&tid| {
+            valid.iter().any(|&(_, vid)| vid == tid)
+                && *engaged.get(&(turret_team, tid)).unwrap_or(&0) < MAX_TURRETS_PER_TARGET
+        });
+        ts.target = sticky_ok.or_else(|| {
+            valid.iter().map(|&(_, tid)| tid).find(|&tid| {
+                *engaged.get(&(turret_team, tid)).unwrap_or(&0) < MAX_TURRETS_PER_TARGET
+            })
+        });
         if let Some(tid) = ts.target {
-            let valid = targets.get(&tid).is_some_and(|&(t_team, t_pos, _)| {
-                t_team != turret_team && turret_can_hit_flak(turret_pos, mount_normal, t_pos)
-            });
-            if !valid {
-                ts.target = None;
-            }
-        }
-        if ts.target.is_none() {
-            ts.target = targets
-                .iter()
-                .filter(|&(_, &(t_team, t_pos, _))| {
-                    t_team != turret_team && turret_can_hit_flak(turret_pos, mount_normal, t_pos)
-                })
-                .min_by(|(a_id, (_, a_pos, _)), (b_id, (_, b_pos, _))| {
-                    a_pos
-                        .distance_squared(turret_pos)
-                        .total_cmp(&b_pos.distance_squared(turret_pos))
-                        .then_with(|| a_id.cmp(b_id))
-                })
-                .map(|(&tid, _)| tid);
+            *engaged.entry((turret_team, tid)).or_insert(0) += 1;
         }
 
         let Some(tid) = ts.target else {
@@ -848,7 +925,15 @@ pub(crate) fn step_plasma_flak(
             let angle_err = ts.aim.dot(desired).clamp(-1.0, 1.0).acos();
             let dist = (lead_pos - pivot).length();
             if angle_err * dist <= 1.5 * hit_radius {
-                let vel = ts.aim * PLASMA_SPEED;
+                let lead_factor = turret_lead_factor(flak_tick, turret_id);
+                let shot_pos = target_pos + target_vel * (t_int * lead_factor);
+                let shot_dir = (shot_pos - pivot).normalize_or_zero();
+                let fire_dir = if shot_dir.length_squared() > 0.5 {
+                    shot_dir
+                } else {
+                    ts.aim
+                };
+                let vel = fire_dir * PLASMA_SPEED;
                 let bolt_entity = world.spawn(Entity {
                     owner: None,
                     position: muzzle,
@@ -999,9 +1084,15 @@ mod tests {
 
     const ALICE: PlayerId = PlayerId(1);
     const BOB: PlayerId = PlayerId(2);
-    const KINDS: [u8; 13] = [
+    const KINDS: [u8; carriers::SUBSYSTEM_ANCHOR_COUNT] = [
         KIND_SHIELD_GEN,
         KIND_SHIELD_GEN,
+        KIND_CARRIER_TURRET,
+        KIND_CARRIER_TURRET,
+        KIND_CARRIER_TURRET,
+        KIND_CARRIER_TURRET,
+        KIND_CARRIER_TURRET,
+        KIND_CARRIER_TURRET,
         KIND_CARRIER_TURRET,
         KIND_CARRIER_TURRET,
         KIND_CARRIER_TURRET,
@@ -1047,6 +1138,19 @@ mod tests {
 
     fn kind_of(sim: &Sim<SpaceRules>, id: PlayerId) -> u8 {
         sim.state.ships[&id].kind
+    }
+
+    fn subsystems_of_kind(sim: &Sim<SpaceRules>, team: u8, kind: u8) -> Vec<PlayerId> {
+        subsystems(sim, team)
+            .into_iter()
+            .filter(|&id| kind_of(sim, id) == kind)
+            .collect()
+    }
+
+    fn kill_kind(sim: &mut Sim<SpaceRules>, team: u8, kind: u8) {
+        for id in subsystems_of_kind(sim, team, kind) {
+            set_alive(sim, id, false);
+        }
     }
 
     fn subsystem(sim: &Sim<SpaceRules>, team: u8, kind: u8) -> PlayerId {
@@ -1198,16 +1302,24 @@ mod tests {
     }
 
     #[test]
-    fn outer_subsystems_take_armored_damage_and_twelfth_unlocks_core() {
+    fn shield_stage_gates_subsystems_and_gens_plus_engines_unlock_core() {
         let mut sim = duel();
         let cfg = sim.state.cfg.clone();
-        let gen_id = subsystem(&sim, TEAM_BASTION, KIND_SHIELD_GEN);
-        let turret_id = subsystem(&sim, TEAM_BASTION, KIND_CARRIER_TURRET);
-        let engine_id = subsystem(&sim, TEAM_BASTION, KIND_CARRIER_ENGINE);
+        let gens = subsystems_of_kind(&sim, TEAM_BASTION, KIND_SHIELD_GEN);
+        let turrets = subsystems_of_kind(&sim, TEAM_BASTION, KIND_CARRIER_TURRET);
+        let engines = subsystems_of_kind(&sim, TEAM_BASTION, KIND_CARRIER_ENGINE);
         let core = subsystem(&sim, TEAM_BASTION, KIND_CARRIER_CORE);
+        assert_eq!(gens.len(), 2);
+        assert_eq!(turrets.len(), 12);
+        assert_eq!(engines.len(), 4);
+        assert_eq!(
+            outer_subsystems(&sim, TEAM_BASTION).len(),
+            carriers::OUTER_ANCHOR_COUNT
+        );
         assert_eq!(kind_max_hp(&cfg, KIND_CARRIER_ENGINE), 500.0);
         assert_eq!(kind_hit_radius(&cfg, KIND_CARRIER_ENGINE), 32.0);
-        let hit = |sim: &mut Sim<SpaceRules>, id, strike| {
+
+        let hit = |sim: &mut Sim<SpaceRules>, id, strike| -> (f32, Vec<SpaceEvent>) {
             let before = hp(sim, id);
             let mut events = Vec::new();
             hit_static(
@@ -1219,40 +1331,100 @@ mod tests {
                 strike,
                 &mut events,
             );
-            before - hp(sim, id)
+            (before - hp(sim, id), events)
         };
         let laser = Strike::Weapon(WeaponKind::Laser);
         let ballistic = Strike::Weapon(WeaponKind::Ballistic);
-        assert!((hit(&mut sim, turret_id, laser) - cfg.laser_damage * 0.65).abs() < 1e-4);
-        assert!((hit(&mut sim, gen_id, laser) - cfg.laser_damage * 0.55).abs() < 1e-4);
-        assert!((hit(&mut sim, engine_id, laser) - cfg.laser_damage * 0.60).abs() < 1e-4);
-        assert!((hit(&mut sim, engine_id, ballistic) - cfg.ballistic_damage * 0.60).abs() < 1e-4);
 
-        // Kill 11 of 12 outer subsystems, leaving the 12th (last engine) alive: core stays locked.
-        let outers = outer_subsystems(&sim, TEAM_BASTION);
-        assert_eq!(outers.len(), 12);
-        for &id in &outers[..11] {
-            set_alive(&mut sim, id, false);
+        // Stage 1 (shields up): shield gens take armored damage (0.8), while turrets, engines,
+        // and core take 0 hull damage (still emitting Hit events with hull_damage == 0.0).
+        assert!(shields_up(&sim.state.ships, TEAM_BASTION));
+        assert!(!core_unlocked(&sim.state.ships, TEAM_BASTION));
+        let (gen_dmg, _) = hit(&mut sim, gens[0], laser);
+        assert!((gen_dmg - cfg.laser_damage * 0.8).abs() < 1e-4);
+
+        for (target, strike) in [
+            (turrets[0], laser),
+            (turrets[0], Strike::Torpedo),
+            (engines[0], laser),
+            (engines[0], Strike::Torpedo),
+            (core, laser),
+            (core, Strike::Torpedo),
+        ] {
+            let (dmg, evs) = hit(&mut sim, target, strike);
+            assert_eq!(
+                dmg, 0.0,
+                "shielded target {target:?} must take 0 hull damage"
+            );
+            assert!(
+                evs.iter().any(|e| matches!(
+                    e,
+                    SpaceEvent::Hit { victim, hull_damage, .. }
+                        if *victim == target && *hull_damage == 0.0
+                )),
+                "shielded hit on {target:?} must still emit 0-damage Hit event"
+            );
+        }
+
+        // vulnerable_targets only exposes Bastion's shield gens while shields are up.
+        let bastion_vuln = |sim: &Sim<SpaceRules>| -> Vec<u8> {
+            vulnerable_targets(&sim.state, &sim.world)
+                .into_iter()
+                .filter(|t| t.team == TEAM_BASTION)
+                .map(|t| t.kind)
+                .collect()
+        };
+        assert!(
+            bastion_vuln(&sim).iter().all(|&k| k == KIND_SHIELD_GEN)
+                && bastion_vuln(&sim).len() == 2,
+            "only shield gens should be vulnerable while shields are up"
+        );
+
+        // Destroying only 1 of 2 shield gens keeps shields up.
+        set_alive(&mut sim, gens[0], false);
+        assert!(shields_up(&sim.state.ships, TEAM_BASTION));
+        assert_eq!(hit(&mut sim, turrets[0], laser).0, 0.0);
+        assert_eq!(hit(&mut sim, engines[0], laser).0, 0.0);
+
+        // Stage 2 (both shield gens dead): turrets and engines take armored damage; core stays locked.
+        set_alive(&mut sim, gens[1], false);
+        assert!(!shields_up(&sim.state.ships, TEAM_BASTION));
+        assert!(!core_unlocked(&sim.state.ships, TEAM_BASTION));
+        assert!((hit(&mut sim, turrets[0], laser).0 - cfg.laser_damage * 0.65).abs() < 1e-4);
+        assert!((hit(&mut sim, engines[0], laser).0 - cfg.laser_damage * 0.60).abs() < 1e-4);
+        assert!(
+            (hit(&mut sim, engines[0], ballistic).0 - cfg.ballistic_damage * 0.60).abs() < 1e-4
+        );
+        let stage2_vuln = bastion_vuln(&sim);
+        assert!(stage2_vuln.contains(&KIND_CARRIER_TURRET));
+        assert!(stage2_vuln.contains(&KIND_CARRIER_ENGINE));
+        assert!(!stage2_vuln.contains(&KIND_CARRIER_CORE));
+
+        // Kill 3 of 4 engines: core stays locked.
+        for &eid in &engines[..3] {
+            set_alive(&mut sim, eid, false);
         }
         assert!(!core_unlocked(&sim.state.ships, TEAM_BASTION));
-        assert_eq!(hit(&mut sim, core, laser), 0.0);
-        assert_eq!(hit(&mut sim, core, ballistic), 0.0);
+        assert_eq!(hit(&mut sim, core, laser).0, 0.0);
+        assert_eq!(hit(&mut sim, core, ballistic).0, 0.0);
         assert_eq!(
-            hit(&mut sim, core, Strike::Weapon(WeaponKind::Missile)),
+            hit(&mut sim, core, Strike::Weapon(WeaponKind::Missile)).0,
             0.0
         );
-        assert_eq!(hit(&mut sim, core, Strike::Torpedo), 0.0);
+        assert_eq!(hit(&mut sim, core, Strike::Torpedo).0, 0.0);
 
-        // Killing the 12th outer subsystem unlocks the core.
-        set_alive(&mut sim, outers[11], false);
+        // Stage 3: killing the 4th engine unlocks the core EVEN WITH all 12 turrets still alive.
+        set_alive(&mut sim, engines[3], false);
+        assert!(turrets.iter().all(|&id| sim.state.ships[&id].alive));
         assert!(core_unlocked(&sim.state.ships, TEAM_BASTION));
-        assert!((hit(&mut sim, core, laser) - cfg.laser_damage * 0.35).abs() < 1e-4);
-        assert!((hit(&mut sim, core, ballistic) - cfg.ballistic_damage * 0.35).abs() < 1e-4);
+        assert!(bastion_vuln(&sim).contains(&KIND_CARRIER_CORE));
+        assert!((hit(&mut sim, core, laser).0 - cfg.laser_damage * 0.35).abs() < 1e-4);
+        assert!((hit(&mut sim, core, ballistic).0 - cfg.ballistic_damage * 0.35).abs() < 1e-4);
         assert_eq!(
-            hit(&mut sim, core, Strike::Weapon(WeaponKind::Missile)),
+            hit(&mut sim, core, Strike::Weapon(WeaponKind::Missile)).0,
             cfg.missile_damage
         );
-        assert_eq!(hit(&mut sim, core, Strike::Torpedo), TORPEDO_DAMAGE);
+        assert_eq!(hit(&mut sim, core, Strike::Torpedo).0, TORPEDO_DAMAGE);
     }
 
     #[test]
@@ -1270,7 +1442,7 @@ mod tests {
                 }
             };
             let core_id = subsystem(&sim, target_team, KIND_CARRIER_CORE);
-            let outers = outer_subsystems(&sim, target_team);
+            let engines = subsystems_of_kind(&sim, target_team, KIND_CARRIER_ENGINE);
             // Bow hull target far from carrier center [0,0,0] (> laser_range and > TORPEDO_LOCK_RANGE).
             let bow_hull = to_server([950.0, 0.0, 0.0]);
             let shooter_pos = bow_hull + Vec3::Y * 320.0;
@@ -1281,8 +1453,10 @@ mod tests {
             place(&mut sim, defender, Vec3::new(0.0, 2500.0, 0.0));
             place(&mut sim, shooter, shooter_pos);
 
-            // 11 of 12 dead -> 12th alive -> core locked; hull shots & torpedo lock must fail.
-            for &id in &outers[..11] {
+            // Shield gens + 3 of 4 engines dead -> 1 engine alive -> core locked; hull shots &
+            // torpedo lock must fail.
+            kill_kind(&mut sim, target_team, KIND_SHIELD_GEN);
+            for &id in &engines[..3] {
                 set_alive(&mut sim, id, false);
             }
             let core_before = hp(&sim, core_id);
@@ -1308,8 +1482,8 @@ mod tests {
                 "locked core cannot be torpedo-locked"
             );
 
-            // Kill 12th outer subsystem -> core unlocks!
-            set_alive(&mut sim, outers[11], false);
+            // Kill 4th engine -> core unlocks even with all 12 turrets alive!
+            set_alive(&mut sim, engines[3], false);
 
             // 1) Laser hits hostile hull at bow (far from center) -> damages core.
             place(&mut sim, shooter, shooter_pos);
@@ -1494,6 +1668,7 @@ mod tests {
      {
         for (target_team, shooter) in [(TEAM_AURORA, BOB), (TEAM_BASTION, ALICE)] {
             let mut sim = duel();
+            kill_kind(&mut sim, target_team, KIND_SHIELD_GEN);
             let turret_id = subsystem(&sim, target_team, KIND_CARRIER_TURRET);
             let turret_pos = pos_of(&sim, turret_id);
             let turret_up = sim.state.ships[&turret_id].aim_dir.normalize();
@@ -1625,7 +1800,7 @@ mod tests {
                 .count()
         };
         let run = |sim: &mut Sim<SpaceRules>, victim| {
-            (0..90)
+            (0..120)
                 .map(|_| flak_hits(&tick_with(sim, &[]), victim))
                 .sum::<usize>()
         };
@@ -1685,16 +1860,16 @@ mod tests {
             .into_iter()
             .filter(|&id| kind_of(&sim, id) == KIND_CARRIER_TURRET)
             .collect();
-        assert_eq!(turrets.len(), 6);
+        assert_eq!(turrets.len(), 12);
         let dorsal: Vec<PlayerId> = turrets
             .iter()
             .copied()
-            .filter(|&id| sim.state.ships[&id].aim_dir.y > 0.0)
+            .filter(|&id| sim.state.ships[&id].aim_dir.y > 0.5)
             .collect();
         let ventral: Vec<PlayerId> = turrets
             .iter()
             .copied()
-            .filter(|&id| sim.state.ships[&id].aim_dir.y < 0.0)
+            .filter(|&id| sim.state.ships[&id].aim_dir.y < -0.5)
             .collect();
         assert_eq!(dorsal.len(), 4);
         assert_eq!(ventral.len(), 2);
@@ -1732,8 +1907,10 @@ mod tests {
 
         // 2. Hull-occluded position: place Alice on the ventral side with only dorsal turrets alive.
         let mut sim = duel();
-        for &vid in &ventral {
-            set_alive(&mut sim, vid, false);
+        for &tid in &turrets {
+            if !dorsal.contains(&tid) {
+                set_alive(&mut sim, tid, false);
+            }
         }
         place(&mut sim, ALICE, ventral_pos);
         let occ_hits = count_hits(&mut sim, 90, Box::new(|_| SpaceInput::default()));
@@ -1852,6 +2029,7 @@ mod tests {
     fn torpedo_launches_along_velocity_when_within_60_deg_else_aim_dir() {
         // Case 1: velocity > 10 m/s and within 60 deg of aim_dir -> launches along velocity dir.
         let mut sim = duel();
+        kill_kind(&mut sim, TEAM_BASTION, KIND_SHIELD_GEN);
         let target = subsystem(&sim, TEAM_BASTION, KIND_CARRIER_TURRET);
         let target_pos = pos_of(&sim, target);
         let from = target_pos + Vec3::Y * 600.0;
@@ -1878,6 +2056,7 @@ mod tests {
 
         // Case 2: velocity > 10 m/s but > 60 deg from aim_dir -> launches along aim_dir.
         let mut sim = duel();
+        kill_kind(&mut sim, TEAM_BASTION, KIND_SHIELD_GEN);
         let target = subsystem(&sim, TEAM_BASTION, KIND_CARRIER_TURRET);
         let target_pos = pos_of(&sim, target);
         let from = target_pos + Vec3::Y * 600.0;
@@ -2170,12 +2349,235 @@ mod tests {
         }
         let fallen_at = fallen_at.expect("a carrier must fall before the clock runs out");
         assert!(
-            (7200..=16_200).contains(&fallen_at),
+            (3000..=16_200).contains(&fallen_at),
             "core fell at tick {fallen_at}"
         );
         assert!(
             sim.state.assault.remaining_match_secs > 0.0,
             "must be a kill, not a timeout"
+        );
+    }
+
+    #[test]
+    fn turret_coverage_reaches_all_five_directions_for_both_carriers() {
+        for (hull, to_server, stern_x) in [
+            (
+                carriers::Hull::Aurora,
+                carriers::aurora_to_server as fn([f32; 3]) -> Vec3,
+                -1380.0_f32,
+            ),
+            (
+                carriers::Hull::Bastion,
+                carriers::bastion_to_server as fn([f32; 3]) -> Vec3,
+                -1460.0_f32,
+            ),
+        ] {
+            let anchors = carriers::subsystem_anchors(hull);
+            let turrets = &anchors[carriers::ANCHOR_TURRETS];
+            // Up, down, port, starboard are 800 m from carrier origin; aft is 800 m aft of the
+            // stern transom (since carrier length extends to x ≈ -1380..-1460).
+            let probes = [
+                ("up", to_server([0.0, 0.0, 800.0])),
+                ("down", to_server([0.0, 0.0, -800.0])),
+                ("port", to_server([0.0, -800.0, 0.0])),
+                ("starboard", to_server([0.0, 800.0, 0.0])),
+                ("aft", to_server([stern_x - 800.0, 0.0, 0.0])),
+            ];
+            for (label, probe) in probes {
+                let hitters = turrets
+                    .iter()
+                    .filter(|&&(pos, normal)| turret_can_hit_flak(pos, normal, probe))
+                    .count();
+                assert!(
+                    hitters >= 2,
+                    "{hull:?} {label} probe {probe:?} only covered by {hitters} turrets (expected >= 2)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shield_generators_have_reachable_attack_positions_under_low_flak() {
+        for hull in [carriers::Hull::Aurora, carriers::Hull::Bastion] {
+            let anchors = carriers::subsystem_anchors(hull);
+            let turrets = &anchors[carriers::ANCHOR_TURRETS];
+            for (i, &(gen_pos, gen_n)) in anchors[carriers::ANCHOR_SHIELDS].iter().enumerate() {
+                let up = Vec3::Y;
+                let fwd = gen_n.cross(up).normalize();
+                let mut found = false;
+                for dist in [350.0_f32, 500.0, 650.0] {
+                    for (ax, ay) in [
+                        (0.0_f32, 0.0_f32),
+                        (0.35, 0.0),
+                        (-0.35, 0.0),
+                        (0.0, 0.35),
+                        (0.0, -0.35),
+                    ] {
+                        let dir = (gen_n + fwd * ax + up * ay).normalize();
+                        let pos = gen_pos + dir * dist;
+                        if carriers::raycast_hulls(pos.to_array(), gen_pos.to_array()).is_some() {
+                            continue;
+                        }
+                        let hitters = turrets
+                            .iter()
+                            .filter(|&&(tpos, tn)| turret_can_hit_flak(tpos, tn, pos))
+                            .count();
+                        if hitters <= 3 {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if found {
+                        break;
+                    }
+                }
+                assert!(
+                    found,
+                    "{hull:?} shield gen {i} has no attack position 300-700 m out with <= 3 turrets"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn turret_engagement_cap_limits_simultaneous_fire_to_three_per_target() {
+        let mut sim = duel();
+        let turrets = subsystems_of_kind(&sim, TEAM_BASTION, KIND_CARRIER_TURRET);
+        // Position above Bastion mid-deck where all 4 dorsal turrets have clear LOS.
+        let probe = carriers::bastion_to_server([0.0, 0.0, 700.0]);
+        let los_count = turrets
+            .iter()
+            .filter(|&&id| {
+                turret_can_hit_flak(pos_of(&sim, id), sim.state.ships[&id].aim_dir, probe)
+            })
+            .count();
+        assert!(
+            los_count > MAX_TURRETS_PER_TARGET,
+            "test setup needs > {MAX_TURRETS_PER_TARGET} turrets with LOS, got {los_count}"
+        );
+
+        place(&mut sim, ALICE, probe);
+        // Let turrets slew onto Alice for 3 s, then observe 60 ticks (~2.6 volley windows).
+        for _ in 0..90 {
+            place(&mut sim, ALICE, probe);
+            tick_with(&mut sim, &[]);
+            if let Some(ship) = sim.state.ships.get_mut(&ALICE) {
+                ship.alive = true;
+                ship.hull = sim.state.cfg.max_hull;
+                ship.set_full_shields(sim.state.cfg.max_shield);
+            }
+        }
+        let mut max_engaged_tick = 0usize;
+        let mut distinct_shooters = std::collections::BTreeSet::new();
+        let mut seen_bolts = std::collections::BTreeSet::new();
+        for _ in 0..22 {
+            // 22 ticks @ 30 Hz = 0.733 s < TURRET_COOLDOWN (0.75 s) -> one volley window.
+            place(&mut sim, ALICE, probe);
+            tick_with(&mut sim, &[]);
+            let engaged_now = sim
+                .state
+                .assault
+                .turrets
+                .values()
+                .filter(|ts| ts.target == Some(ALICE))
+                .count();
+            max_engaged_tick = max_engaged_tick.max(engaged_now);
+            for (&bolt_id, bolt) in &sim.state.assault.bolts {
+                if seen_bolts.insert(bolt_id) && bolt.team == TEAM_BASTION {
+                    distinct_shooters.insert(bolt.turret);
+                }
+            }
+            if let Some(ship) = sim.state.ships.get_mut(&ALICE) {
+                ship.alive = true;
+                ship.hull = sim.state.cfg.max_hull;
+                ship.set_full_shields(sim.state.cfg.max_shield);
+            }
+        }
+        assert!(
+            max_engaged_tick <= MAX_TURRETS_PER_TARGET,
+            "at most {MAX_TURRETS_PER_TARGET} turrets may engage Alice at once, saw {max_engaged_tick}"
+        );
+        assert!(
+            !distinct_shooters.is_empty() && distinct_shooters.len() <= MAX_TURRETS_PER_TARGET,
+            "at most {MAX_TURRETS_PER_TARGET} turrets may fire per volley window, saw {}",
+            distinct_shooters.len()
+        );
+    }
+
+    #[test]
+    fn jinking_fighter_evades_majority_of_flak_compared_to_straight_flight() {
+        // Measure bolt hit fraction at ~600 m above Bastion's dorsal deck:
+        // straight flight at 130 m/s vs jinking (lateral direction reversal every ~1 s, ~0.5 g).
+        let run = |jink: bool| -> (usize, usize) {
+            let mut sim = duel();
+            let start = carriers::bastion_to_server([-300.0, 0.0, 700.0]);
+            let fwd_axis = (carriers::bastion_to_server([300.0, 0.0, 700.0]) - start).normalize();
+            let lat_axis = Vec3::Y.cross(fwd_axis).normalize();
+            place(&mut sim, ALICE, start);
+
+            let mut seen_bolts = std::collections::BTreeSet::new();
+            let mut hits = 0usize;
+            // Symmetric lateral jink: starts at -12.5 m/s and reverses at ±25 m/s^2 (~20% of
+            // fighter thrust_accel) every 1 s so lateral velocity oscillates cleanly across 0.
+            let mut lat_vel = if jink { -12.5_f32 } else { 0.0_f32 };
+            let dt = 1.0 / 30.0;
+            // Warm up turret slew for 45 ticks, then measure over 180 ticks (6 s) + 30 drain ticks.
+            for t in 0..255usize {
+                let measuring = (45..225).contains(&t);
+                if jink {
+                    let sign = if ((t / 30) % 2) == 0 { 1.0 } else { -1.0 };
+                    lat_vel = (lat_vel + sign * 25.0 * dt).clamp(-25.0, 25.0);
+                }
+                let vel = fwd_axis * 130.0 + lat_axis * lat_vel;
+                let e = sim.world.get_mut(sim.state.ships[&ALICE].entity).unwrap();
+                e.velocity = vel;
+                if t == 45 {
+                    e.position = start;
+                }
+                let evs = tick_with(&mut sim, &[]);
+                if measuring {
+                    for (&bid, bolt) in &sim.state.assault.bolts {
+                        if bolt.team == TEAM_BASTION {
+                            seen_bolts.insert(bid);
+                        }
+                    }
+                }
+                if t >= 45 {
+                    hits += evs
+                        .iter()
+                        .filter(|e| matches!(e, SpaceEvent::Hit { victim, .. } if *victim == ALICE))
+                        .count();
+                }
+                if let Some(ship) = sim.state.ships.get_mut(&ALICE) {
+                    ship.alive = true;
+                    ship.hull = sim.state.cfg.max_hull;
+                    ship.set_full_shields(sim.state.cfg.max_shield);
+                }
+            }
+            (hits, seen_bolts.len())
+        };
+
+        let (straight_hits, straight_bolts) = run(false);
+        let (jink_hits, jink_bolts) = run(true);
+        assert!(
+            straight_bolts >= 10,
+            "too few straight bolts: {straight_bolts}"
+        );
+        assert!(jink_bolts >= 10, "too few jink bolts: {jink_bolts}");
+        let straight_frac = straight_hits as f32 / straight_bolts as f32;
+        let jink_frac = jink_hits as f32 / jink_bolts as f32;
+        eprintln!(
+            "flak_jink_metrics: straight={straight_hits}/{straight_bolts} ({:.1}%), jink={jink_hits}/{jink_bolts} ({:.1}%)",
+            straight_frac * 100.0,
+            jink_frac * 100.0
+        );
+        assert!(
+            straight_frac > jink_frac + 0.15,
+            "straight hit fraction ({straight_frac:.2}) must clearly exceed jinking ({jink_frac:.2})"
+        );
+        assert!(
+            jink_frac <= 0.40,
+            "jinking hit fraction ({jink_frac:.2}) must be <= 0.40"
         );
     }
 }

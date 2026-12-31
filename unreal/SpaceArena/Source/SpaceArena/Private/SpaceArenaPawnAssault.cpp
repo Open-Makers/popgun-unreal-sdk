@@ -13,7 +13,7 @@ namespace
 	constexpr float RoundResetSecs = 8.0f;
 	constexpr float ShieldsDownBannerSecs = 3.0f;
 	constexpr int32 ExpectedShieldGensPerHull = 2;
-	constexpr int32 ExpectedTurretsPerHull = 6;
+	constexpr int32 ExpectedTurretsPerHull = 12;
 	constexpr int32 ExpectedEnginesPerHull = 4;
 	constexpr int32 ExpectedOuterPerHull = ExpectedShieldGensPerHull + ExpectedTurretsPerHull + ExpectedEnginesPerHull;
 
@@ -54,9 +54,27 @@ bool ASpaceArenaPawn::IsCarriersAssault() const
 	return GameMode && GameMode->IsCarriersLayout();
 }
 
+bool ASpaceArenaPawn::AreCarrierShieldsUp(uint8 Team) const
+{
+	return (Team == 1 || Team == 2) ? Assault.bShieldGenAlive[Team] : false;
+}
+
 bool ASpaceArenaPawn::IsCarrierCoreUnlocked(uint8 Team) const
 {
 	return (Team == 1 || Team == 2) ? Assault.bCoreUnlocked[Team] : false;
+}
+
+bool ASpaceArenaPawn::IsSubsystemImmune(int32 EntityKind, uint8 Team) const
+{
+	if (EntityKind == SpaceArenaAssault::Core)
+	{
+		return !IsCarrierCoreUnlocked(Team);
+	}
+	if (EntityKind == SpaceArenaAssault::Turret || EntityKind == SpaceArenaAssault::Engine)
+	{
+		return AreCarrierShieldsUp(Team);
+	}
+	return false;
 }
 
 bool ASpaceArenaPawn::IsHostileTargetSelectable(const FRemoteShipState& State) const
@@ -271,10 +289,12 @@ void ASpaceArenaPawn::UpdateAssaultState(const TArray<FPopgunEntity>& Entities, 
 	int32 EngineAlive[3] = {};
 	for (int32 Team = 0; Team < 3; ++Team)
 	{
-		Next.bShieldGenAlive[Team] = false;
+		Next.bShieldGenAlive[Team] = true;
 		Next.bShieldGenSeen[Team] = false;
+		Next.ShieldGenAlive[Team] = ExpectedShieldGensPerHull;
 		Next.TurretAlive[Team] = 0;
 		Next.TurretTotal[Team] = 0;
+		Next.EngineAlive[Team] = ExpectedEnginesPerHull;
 		Next.OuterAlive[Team] = ExpectedOuterPerHull;
 		Next.bCoreUnlocked[Team] = false;
 		Next.CoreHp[Team] = 0.0f;
@@ -312,16 +332,18 @@ void ASpaceArenaPawn::UpdateAssaultState(const TArray<FPopgunEntity>& Entities, 
 
 	for (int32 Team = 1; Team <= 2; ++Team)
 	{
-		// Fail closed: unseen outer subsystems stay alive until all 2 gens, 6 turrets and 4 engines are accounted for.
+		// Fail closed: unseen shield gens, turrets and engines stay alive until accounted for.
 		const int32 EffectiveShieldGenAlive = ShieldGenAlive[Team] + FMath::Max(0, ExpectedShieldGensPerHull - ShieldGenSeen[Team]);
 		const int32 EffectiveTurretAlive = Next.TurretAlive[Team] + FMath::Max(0, ExpectedTurretsPerHull - Next.TurretTotal[Team]);
 		const int32 EffectiveEngineAlive = EngineAlive[Team] + FMath::Max(0, ExpectedEnginesPerHull - EngineSeen[Team]);
-		const bool bAllOuterSeen = (ShieldGenSeen[Team] >= ExpectedShieldGensPerHull)
-			&& (Next.TurretTotal[Team] >= ExpectedTurretsPerHull)
+		// Core unlocks once all same-team shield gens AND engines are dead (turrets are optional).
+		const bool bAllCoreGatesSeen = (ShieldGenSeen[Team] >= ExpectedShieldGensPerHull)
 			&& (EngineSeen[Team] >= ExpectedEnginesPerHull);
 
+		Next.ShieldGenAlive[Team] = EffectiveShieldGenAlive;
+		Next.EngineAlive[Team] = EffectiveEngineAlive;
 		Next.OuterAlive[Team] = EffectiveShieldGenAlive + EffectiveTurretAlive + EffectiveEngineAlive;
-		Next.bCoreUnlocked[Team] = bAllOuterSeen && (Next.OuterAlive[Team] == 0);
+		Next.bCoreUnlocked[Team] = bAllCoreGatesSeen && (EffectiveShieldGenAlive == 0) && (EffectiveEngineAlive == 0);
 		Next.bShieldGenSeen[Team] = (ShieldGenSeen[Team] >= ExpectedShieldGensPerHull);
 		Next.bShieldGenAlive[Team] = (EffectiveShieldGenAlive > 0);
 	}
@@ -450,14 +472,12 @@ void ASpaceArenaPawn::UpdateCarrierLaserHits(
 					continue;
 				}
 				const FVector CandidateHitPos = PrevPos + Dir * T;
-				// Match server's outward hit-point check: aft normal for rear engines, ±Z for turrets, dorsal +Z for shield gens.
+				// Match server's outward hit-point check using cached/FFI mount normal.
 				if (bOuterSubsystem)
 				{
-					const FVector OutwardNormal = (Target.EntityKind == SpaceArenaAssault::Engine)
-						? Target.Actor->GetActorForwardVector().GetSafeNormal()
-						: (Target.EntityKind == SpaceArenaAssault::Turret
-							? SpaceArenaAssault::TurretOutwardNormal(Target.Team, TargetPos.Z)
-							: FVector::UpVector);
+					const FVector OutwardNormal = !Target.Objective.MountNormalUe.IsNearlyZero()
+						? Target.Objective.MountNormalUe
+						: SpaceArenaAssault::SubsystemMountNormalUe(Target.EntityKind, Target.Team, TargetPos);
 					if (!OutwardNormal.IsNearlyZero()
 						&& FVector::DotProduct(CandidateHitPos - TargetPos, OutwardNormal) < -SubsystemHullGrazeCm)
 					{
@@ -530,9 +550,24 @@ void ASpaceArenaPawn::UpdateCarrierLaserHits(
 	case ESurface::Entity:
 	{
 		// Visual impact only; server-confirmed hitmarkers and kill credit are driven by ReconcileEntities.
+		const int32 Kind = HitState->EntityKind;
+		const uint8 TargetTeam = static_cast<uint8>(FMath::Clamp(HitState->Team, 0, 255));
+		const bool bShieldDeflect = SpaceArenaAssault::IsSubsystem(Kind)
+			&& IsSubsystemImmune(Kind, TargetTeam)
+			&& AreCarrierShieldsUp(TargetTeam);
+		if (bShieldDeflect)
+		{
+			if (MutableGameMode) { MutableGameMode->SpawnCarrierSurfaceImpact(HitPos, -Dir, true, 0.55f, Seed); }
+			SpawnHitSparks(HitPos, FLinearColor(0.2f, 0.75f, 1.0f), 6);
+			if (Audio && DeflectSoundCooldown <= 0.0f) { Audio->PlayCapitalShipHit(World, true, true); DeflectSoundCooldown = 0.14f; }
+			// Shield-hit feedback without triggering the hull-damage hitmarker.
+			HitFeedbackKind = SpaceArenaAssault::ClassifyHit(Kind, true);
+			HitFeedbackLabel = TEXT("SHIELDED — DESTROY SHIELD EMITTERS");
+			HitFeedbackAlpha = 1.0f;
+			break;
+		}
 		LastPlayerBoltHitTargetId = HitEntityId;
 		LastPlayerBoltHitWorldTimeSec = World ? World->GetTimeSeconds() : -10.0;
-		const int32 Kind = HitState->EntityKind;
 		if (SpaceArenaAssault::IsSubsystem(Kind))
 		{
 			if (MutableGameMode) { MutableGameMode->SpawnCarrierSurfaceImpact(HitPos, -Dir, false, 0.72f, Seed); }
@@ -554,12 +589,15 @@ void ASpaceArenaPawn::UpdateCarrierLaserHits(
 		if (MutableGameMode) { MutableGameMode->SpawnCarrierSurfaceImpact(HitPos, HitNormal, false, 0.72f, Seed); }
 		break;
 	case ESurface::EnemyHull:
-		if (MutableGameMode) { MutableGameMode->SpawnCarrierSurfaceImpact(HitPos, HitNormal, false, 0.60f, Seed); }
-		if (Audio && DeflectSoundCooldown <= 0.0f) { Audio->PlayCapitalShipHit(World, false, true); DeflectSoundCooldown = 0.14f; }
+	{
+		const bool bHullShieldsUp = HullTeam > 0 && AreCarrierShieldsUp(static_cast<uint8>(HullTeam));
+		if (MutableGameMode) { MutableGameMode->SpawnCarrierSurfaceImpact(HitPos, HitNormal, bHullShieldsUp, 0.60f, Seed); }
+		if (Audio && DeflectSoundCooldown <= 0.0f) { Audio->PlayCapitalShipHit(World, bHullShieldsUp, true); DeflectSoundCooldown = 0.14f; }
 		RegisterHitFeedback(
-			SpaceArenaAssault::ClassifyHit(SpaceArenaAssault::HullSurface, false),
-			TEXT("ARMOR DEFLECTED — AIM FOR SUBSYSTEM"));
+			SpaceArenaAssault::ClassifyHit(SpaceArenaAssault::HullSurface, bHullShieldsUp),
+			bHullShieldsUp ? TEXT("SHIELDED — DESTROY SHIELD EMITTERS") : TEXT("ARMOR DEFLECTED — AIM FOR SUBSYSTEM"));
 		break;
+	}
 	default:
 		SpawnHitSparks(HitPos, Bolt.Color, 4);
 		break;
@@ -589,13 +627,9 @@ void ASpaceArenaPawn::EmitSubsystemDamagePlume(FRemoteShipState& State, const FP
 		return;
 	}
 	const float IntervalScale = FMath::Max(1.0f, CameraDistCm / 25000.0f);
-	const FVector Normal = (Entity.Character == SpaceArenaAssault::Engine)
-		? SubsystemActor.GetActorForwardVector()
-		: (Entity.Character == SpaceArenaAssault::Turret
-			? SpaceArenaAssault::TurretOutwardNormal(Entity.Team, ActorPos.Z)
-			: (Entity.Character == SpaceArenaAssault::ShieldGen
-				? SpaceArenaAssault::ShieldGenOutwardNormal(Entity.Team, ActorPos)
-				: FVector::UpVector));
+	const FVector Normal = !State.Objective.MountNormalUe.IsNearlyZero()
+		? State.Objective.MountNormalUe
+		: SpaceArenaAssault::SubsystemMountNormalUe(Entity.Character, Entity.Team, ActorPos);
 	const FVector Origin = ActorPos + Normal * (SpaceArenaAssault::HitRadiusCm(Entity.Character) * 0.6f);
 	const uint32 Seed = HashCombine(GetTypeHash(Entity.Id), static_cast<uint32>(GFrameCounter));
 	if ((bWreck || HpFrac < 0.25f) && NowSec >= State.NextDamageSparkTime)

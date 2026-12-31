@@ -524,6 +524,41 @@ UMaterialInstanceDynamic* USpaceArenaVisualAssets::CreateFireVolumeMaterial(UObj
 	return UMaterialInstanceDynamic::Create(Base, Outer);
 }
 
+UMaterialInstanceDynamic* USpaceArenaVisualAssets::CreateShieldOverlayMaterial(
+	UObject* Outer,
+	const FLinearColor& Color,
+	float Intensity
+)
+{
+	static bool bLoggedMissingShieldOverlay = false;
+	const FString PackagePath = TEXT("/Game/Materials/M_ShieldOverlay");
+	if (!FPackageName::DoesPackageExist(PackagePath))
+	{
+		if (!bLoggedMissingShieldOverlay)
+		{
+			bLoggedMissingShieldOverlay = true;
+			UE_LOG(LogTemp, Warning, TEXT("SpaceArena: M_ShieldOverlay asset missing; carrier shield overlay disabled."));
+		}
+		return nullptr;
+	}
+	UMaterialInterface* Base = LoadMaterialLazy(
+		PackagePath,
+		TEXT("/Game/Materials/M_ShieldOverlay.M_ShieldOverlay")
+	);
+	if (!Base || !Outer || Base == GetDefault<USpaceArenaVisualAssets>()->BasicMaterial.Get())
+	{
+		return nullptr;
+	}
+	UMaterialInstanceDynamic* Dyn = UMaterialInstanceDynamic::Create(Base, Outer);
+	if (Dyn)
+	{
+		Dyn->SetVectorParameterValue(TEXT("ShieldColor"), Color);
+		Dyn->SetScalarParameterValue(TEXT("Intensity"), Intensity);
+		Dyn->SetScalarParameterValue(TEXT("Pulse"), 0.0f);
+	}
+	return Dyn;
+}
+
 UMaterialInstanceDynamic* USpaceArenaVisualAssets::CreateGasGiantMaterial(
 	UObject* Outer,
 	const FVector& UeSunDir,

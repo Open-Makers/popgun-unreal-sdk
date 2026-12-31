@@ -39,11 +39,13 @@ struct FDisplayedRemoteShip
 struct FCarrierAssaultHud
 {
 	float RemainingSecs = SpaceArenaAssault::MatchSecs;
-	bool bShieldGenAlive[3] = {};
+	bool bShieldGenAlive[3] = { true, true, true };
 	bool bShieldGenSeen[3] = {};
+	int32 ShieldGenAlive[3] = { 2, 2, 2 };
 	int32 TurretAlive[3] = {};
 	int32 TurretTotal[3] = {};
-	int32 OuterAlive[3] = { 12, 12, 12 };
+	int32 EngineAlive[3] = { 4, 4, 4 };
+	int32 OuterAlive[3] = { 18, 18, 18 };
 	bool bCoreUnlocked[3] = { false, false, false };
 	float CoreHp[3] = {};
 	bool bCoreSeen[3] = {};
@@ -199,7 +201,9 @@ public:
 	bool IsCarriersAssault() const;
 	int32 GetLocalTeam() const { return LocalTeam; }
 	const FCarrierAssaultHud& GetAssaultHud() const { return Assault; }
+	bool AreCarrierShieldsUp(uint8 Team) const;
 	bool IsCarrierCoreUnlocked(uint8 Team) const;
+	bool IsSubsystemImmune(int32 EntityKind, uint8 Team) const;
 	bool IsSelectedTargetMissileLockEligible() const;
 	void GatherAssaultMarkers(TArray<FDisplayedRemoteShip>& OutMarkers) const;
 	void GatherCarrierSubsystems(int32 Team, TArray<FDisplayedRemoteShip>& OutSubsystems) const;

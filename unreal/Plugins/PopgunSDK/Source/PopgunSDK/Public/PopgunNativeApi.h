@@ -58,6 +58,7 @@ struct POPGUNSDK_API FPopgunNativeApi
 	popgun_space_carrier_contact_fn space_carrier_contact = nullptr;
 	popgun_space_can_request_dock_fn space_can_request_dock = nullptr;
 	popgun_space_carrier_raycast_fn space_carrier_raycast = nullptr;
+	popgun_space_subsystem_mount_normal_fn space_subsystem_mount_normal = nullptr;
 	popgun_client_send_moba_command_fn client_send_moba_command = nullptr;
 	popgun_client_get_moba_hud_fn client_get_moba_hud = nullptr;
 	popgun_client_set_space_shield_cmd_fn client_set_space_shield_cmd = nullptr;

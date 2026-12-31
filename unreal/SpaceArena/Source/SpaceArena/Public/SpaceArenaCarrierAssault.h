@@ -127,6 +127,7 @@ namespace SpaceArenaAssault
 		int64 OwnerId = 0;
 		int64 StickyTargetId = -1;
 		float NextTargetQuerySec = -100.0f;
+		FVector MountNormalUe = FVector::UpVector;
 
 		bool bWreck = false;
 	};
@@ -207,6 +208,9 @@ namespace SpaceArenaAssault
 	{
 		return (PosZCm < CarrierOriginZCm(Team)) ? -FVector::UpVector : FVector::UpVector;
 	}
+
+	// Queries popgun_space_subsystem_mount_normal when available, falling back to heuristic normals.
+	SPACEARENA_API FVector SubsystemMountNormalUe(int32 Kind, int32 Team, const FVector& PosCm);
 
 	// Mirrors rules_space::encode_aim_oct on the server-space direction; (0, 0) is never returned.
 	SPACEARENA_API FVector2D EncodeAimOctahedral(const FVector& DirUe);

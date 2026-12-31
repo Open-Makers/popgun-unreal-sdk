@@ -3,6 +3,7 @@
 #include "Components/StaticMeshComponent.h"
 #include "Engine/World.h"
 #include "Materials/MaterialInstanceDynamic.h"
+#include "PopgunNativeApi.h"
 #include "SpaceArenaVisuals.h"
 #include "popgun_coords_math.h"
 #if WITH_DEV_AUTOMATION_TESTS
@@ -365,6 +366,45 @@ namespace SpaceArenaAssault
 		}
 	}
 
+	FVector SubsystemMountNormalUe(int32 Kind, int32 Team, const FVector& PosCm)
+	{
+		if (!PosCm.ContainsNaN())
+		{
+			if (const popgun_space_subsystem_mount_normal_fn Fn = FPopgunNativeApi::Get().space_subsystem_mount_normal)
+			{
+				const PopgunVec3f SrvPos = popgun_ue_to_server_pos_m(PosCm.X, PosCm.Y, PosCm.Z);
+				float SrvNormal[3] = { 0.0f, 0.0f, 0.0f };
+				if (Fn(SrvPos.x, SrvPos.y, SrvPos.z, SrvNormal) != 0)
+				{
+					const PopgunVec3d UeDir = popgun_server_to_ue_dir(SrvNormal[0], SrvNormal[1], SrvNormal[2]);
+					const FVector Dir(UeDir.x, UeDir.y, UeDir.z);
+					if (!Dir.ContainsNaN())
+					{
+						const FVector Unit = Dir.GetSafeNormal();
+						if (!Unit.IsNearlyZero())
+						{
+							return Unit;
+						}
+					}
+				}
+			}
+		}
+
+		if (Kind == ShieldGen)
+		{
+			return ShieldGenOutwardNormal(Team, PosCm);
+		}
+		if (Kind == Turret)
+		{
+			return TurretOutwardNormal(Team, PosCm.Z);
+		}
+		if (Kind == Engine)
+		{
+			return -FRotator(0.0, CarrierYawDeg(Team), 0.0).RotateVector(FVector::ForwardVector);
+		}
+		return FVector::UpVector;
+	}
+
 	int64 SelectHighestPriorityThreat(const TArray<FThreatCandidate>& Candidates, const FVector& LocalPosCm)
 	{
 		auto Priority = [](int32 Kind) { return Kind == Torpedo ? 2 : (Kind == Bomber ? 1 : 0); };
@@ -567,18 +607,21 @@ namespace SpaceArenaAssault
 		Actor->SetRootComponent(Root);
 		Root->RegisterComponent();
 		Actor->SetActorLocation(PosCm);
+		OutVisual.MountNormalUe = SubsystemMountNormalUe(Kind, Team, PosCm);
 
 		if (Kind == Turret)
 		{
-			const double YawDeg = CarrierYawDeg(Team);
-			const double RollDeg = IsVentralTurret(Kind, Team, PosCm.Z) ? 180.0 : 0.0;
-			Actor->SetActorRotation(FRotator(0.0, YawDeg, RollDeg));
+			const FVector CarrierFwd = FRotator(0.0, CarrierYawDeg(Team), 0.0).RotateVector(FVector::ForwardVector);
+			// Stern turrets have mount normal ~= -CarrierFwd; pick UpVector as X hint to avoid a degenerate basis.
+			const FVector RefX = (FMath::Abs(FVector::DotProduct(OutVisual.MountNormalUe, CarrierFwd)) > 0.9f)
+				? FVector::UpVector
+				: CarrierFwd;
+			Actor->SetActorRotation(FRotationMatrix::MakeFromZX(OutVisual.MountNormalUe, RefX).Rotator());
 		}
 		else if (Kind == ShieldGen)
 		{
 			const FVector CarrierFwd = FRotator(0.0, CarrierYawDeg(Team), 0.0).RotateVector(FVector::ForwardVector);
-			const FVector FlankNormal = ShieldGenOutwardNormal(Team, PosCm);
-			Actor->SetActorRotation(FRotationMatrix::MakeFromXZ(CarrierFwd, FlankNormal).Rotator());
+			Actor->SetActorRotation(FRotationMatrix::MakeFromXZ(CarrierFwd, OutVisual.MountNormalUe).Rotator());
 		}
 
 		const bool bBastion = (Team == 2);

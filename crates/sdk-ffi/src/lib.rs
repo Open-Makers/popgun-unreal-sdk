@@ -749,6 +749,49 @@ pub unsafe extern "C" fn popgun_space_carrier_raycast(
     }
 }
 
+/// Returns 1 when `(x, y, z)` (server axes, metres) is within 10 m of an outer carrier subsystem
+/// anchor on either hull and writes its unit mount normal (3 `f32`, server axes) to
+/// `out_normal_xyz`; returns 0 on a miss, null pointer, non-finite input, panic, or without
+/// `genre-space`.
+///
+/// # Safety
+/// `out_normal_xyz` must be null or valid for writing 3 `f32`.
+#[cfg(not(target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn popgun_space_subsystem_mount_normal(
+    x: f32,
+    y: f32,
+    z: f32,
+    out_normal_xyz: *mut f32,
+) -> u8 {
+    #[cfg(feature = "genre-space")]
+    {
+        if out_normal_xyz.is_null() {
+            return 0;
+        }
+        catch_unwind(AssertUnwindSafe(|| {
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                return 0;
+            }
+            let Some(normal) = rules_space::carriers::outer_mount_normal([x, y, z].into()) else {
+                return 0;
+            };
+            unsafe {
+                out_normal_xyz
+                    .cast::<[f32; 3]>()
+                    .write_unaligned(normal.to_array());
+            }
+            1
+        }))
+        .unwrap_or(0)
+    }
+    #[cfg(not(feature = "genre-space"))]
+    {
+        let _ = (x, y, z, out_normal_xyz);
+        0
+    }
+}
+
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 unsafe fn ffi_connect_pump(client: *mut PopgunClient) -> u8 {
     if client.is_null() {

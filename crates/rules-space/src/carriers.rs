@@ -22,7 +22,7 @@ const fn fnv1a64(bytes: &[u8]) -> u64 {
 }
 
 /// Stable non-zero identity announced in `Welcome.map_hash`; bump the version on layout changes.
-pub const CARRIERS_MAP_HASH: u64 = fnv1a64(b"popgun-space/carriers/v6");
+pub const CARRIERS_MAP_HASH: u64 = fnv1a64(b"popgun-space/carriers/v7");
 
 /// True when a client `Welcome` announces the carriers layout.
 pub fn is_carriers_map(map_name: &str, map_hash: u64) -> bool {
@@ -1152,9 +1152,41 @@ const BASTION_DECK_COLUMNS: [(f32, f32); 4] = [
     (280.0, 70.0),
     (280.0, -70.0),
 ];
+/// Total static subsystem anchors per carrier (`OUTER_ANCHOR_COUNT` outer + 1 internal core).
+pub const SUBSYSTEM_ANCHOR_COUNT: usize = 19;
+/// Outer static subsystem anchors per carrier (everything except the internal core).
+pub const OUTER_ANCHOR_COUNT: usize = 18;
+/// Index ranges inside [`subsystem_anchors`].
+pub const ANCHOR_SHIELDS: std::ops::Range<usize> = 0..2;
+pub const ANCHOR_DECK_TURRETS: std::ops::Range<usize> = 2..6;
+pub const ANCHOR_VENTRAL_TURRETS: std::ops::Range<usize> = 6..8;
+pub const ANCHOR_FLANK_TURRETS: std::ops::Range<usize> = 8..12;
+pub const ANCHOR_STERN_TURRETS: std::ops::Range<usize> = 12..14;
+pub const ANCHOR_TURRETS: std::ops::Range<usize> = 2..14;
+pub const ANCHOR_ENGINES: std::ops::Range<usize> = 14..18;
+pub const ANCHOR_CORE: usize = 18;
+
 /// Hull-local `(x, y)` ventral keel columns of `[ventral_turret x2]`, avoiding lateral hangar bays.
-const AURORA_VENTRAL_COLUMNS: [(f32, f32); 2] = [(500.0, 0.0), (-200.0, 0.0)];
+const AURORA_VENTRAL_COLUMNS: [(f32, f32); 2] = [(500.0, 0.0), (-250.0, 0.0)];
 const BASTION_VENTRAL_COLUMNS: [(f32, f32); 2] = [(400.0, 0.0), (-450.0, 0.0)];
+/// Hull-local `(x, side, z)` flank turret probes (`side = +1` starboard / `-1` port),
+/// fore and aft of the mid-ship shield generators and clear of hangar bays, recesses, and sponsons.
+const AURORA_FLANK_TURRETS: [(f32, f32, f32); 4] = [
+    (520.0, 1.0, -18.0),
+    (520.0, -1.0, -18.0),
+    (-100.0, 1.0, -18.0),
+    (-100.0, -1.0, -18.0),
+];
+const BASTION_FLANK_TURRETS: [(f32, f32, f32); 4] = [
+    (580.0, 1.0, -10.0),
+    (580.0, -1.0, -10.0),
+    (-620.0, 1.0, 15.0),
+    (-620.0, -1.0, 15.0),
+];
+/// Hull-local `[x, y, z]` anchors of the 2 stern turrets (`3 m` aft of the stern transom,
+/// offset vertically from the engine cluster so they neither occlude engines nor overlap engine spheres).
+const AURORA_STERN_TURRETS: [[f32; 3]; 2] = [[-1383.0, -115.0, -90.0], [-1383.0, 115.0, -90.0]];
+const BASTION_STERN_TURRETS: [[f32; 3]; 2] = [[-1383.0, -60.0, 140.0], [-1383.0, 60.0, 140.0]];
 /// Hull-local `[x, y, z]` anchors of the 4 rear engine targets (`3 m` aft of stern / nacelles).
 const AURORA_ENGINE_ANCHORS: [[f32; 3]; 4] = [
     [-1383.0, -170.0, 0.0],
@@ -1174,32 +1206,39 @@ pub fn carrier_origin(hull: Hull) -> Vec3 {
     hull_data(hull).to_server(Vec3::ZERO)
 }
 
-/// Subsystem anchors in order: `[shield_gen x2, dorsal_turret x4, ventral_turret x2, engine x4, internal_core]`.
-/// Shield generators sit `ANCHOR_LIFT` outboard of the port/starboard mid-ship hull flanks with horizontal
-/// outward local `±Y`; dorsal turrets sit `ANCHOR_LIFT` above the topmost deck surface with outward `+Z`
-/// (server `+Y`); ventral turrets sit `ANCHOR_LIFT` below the keel with outward `-Z` (server `-Y`);
-/// rear engines sit aft of the stern/nacelles with outward local `-X`; internal core sits at local `[0, 0, 0]`.
-pub fn subsystem_anchors(hull: Hull) -> [(Vec3, Vec3); 13] {
+/// Subsystem anchors in order: `[shield_gen x2, dorsal_turret x4, ventral_turret x2, flank_turret x4,
+/// stern_turret x2, engine x4, internal_core]` (19 total; 18 outer + 1 core).
+/// Shield generators and flank turrets sit `ANCHOR_LIFT` outboard of the port/starboard hull flanks
+/// with horizontal outward local `±Y`; dorsal turrets sit `ANCHOR_LIFT` above the topmost deck
+/// surface with outward `+Z` (server `+Y`); ventral turrets sit `ANCHOR_LIFT` below the keel with
+/// outward `-Z` (server `-Y`); stern turrets and rear engines sit aft of the stern/nacelles with
+/// outward local `-X`; internal core sits at local `[0, 0, 0]`.
+pub fn subsystem_anchors(hull: Hull) -> [(Vec3, Vec3); SUBSYSTEM_ANCHOR_COUNT] {
     let data = hull_data(hull);
-    let (shield_flanks, deck_columns, ventral_columns, engine_locals) = if hull == Hull::Aurora {
-        (
-            AURORA_SHIELD_FLANKS,
-            AURORA_DECK_COLUMNS,
-            AURORA_VENTRAL_COLUMNS,
-            AURORA_ENGINE_ANCHORS,
-        )
-    } else {
-        (
-            BASTION_SHIELD_FLANKS,
-            BASTION_DECK_COLUMNS,
-            BASTION_VENTRAL_COLUMNS,
-            BASTION_ENGINE_ANCHORS,
-        )
-    };
+    let (shield_flanks, deck_columns, ventral_columns, flank_turrets, stern_locals, engine_locals) =
+        if hull == Hull::Aurora {
+            (
+                AURORA_SHIELD_FLANKS,
+                AURORA_DECK_COLUMNS,
+                AURORA_VENTRAL_COLUMNS,
+                AURORA_FLANK_TURRETS,
+                AURORA_STERN_TURRETS,
+                AURORA_ENGINE_ANCHORS,
+            )
+        } else {
+            (
+                BASTION_SHIELD_FLANKS,
+                BASTION_DECK_COLUMNS,
+                BASTION_VENTRAL_COLUMNS,
+                BASTION_FLANK_TURRETS,
+                BASTION_STERN_TURRETS,
+                BASTION_ENGINE_ANCHORS,
+            )
+        };
     let up = data.dir_to_server(Vec3::Z);
     let down = data.dir_to_server(-Vec3::Z);
     let aft = data.dir_to_server(-Vec3::X);
-    let shields = shield_flanks.map(|(x, side, z)| {
+    let flank_anchor = |(x, side, z): (f32, f32, f32)| {
         let (outer, inner) = (3000.0 * side, 0.0);
         let from = data.to_server(Vec3::new(x, outer, z));
         let to = data.to_server(Vec3::new(x, inner, z));
@@ -1210,7 +1249,8 @@ pub fn subsystem_anchors(hull: Hull) -> [(Vec3, Vec3); 13] {
             data.to_server(Vec3::new(x, surface + side * ANCHOR_LIFT, z)),
             normal,
         )
-    });
+    };
+    let shields = shield_flanks.map(flank_anchor);
     let deck = deck_columns.map(|(x, y)| {
         let (top, bottom) = (3000.0, -3000.0);
         let from = data.to_server(Vec3::new(x, y, top));
@@ -1227,12 +1267,31 @@ pub fn subsystem_anchors(hull: Hull) -> [(Vec3, Vec3); 13] {
             .map_or(0.0, |c| bottom + (top - bottom) * c.t);
         (data.to_server(Vec3::new(x, y, surface - ANCHOR_LIFT)), down)
     });
+    let flanks = flank_turrets.map(flank_anchor);
+    let stern = stern_locals.map(|local| (data.to_server(Vec3::from(local)), aft));
     let engines = engine_locals.map(|local| (data.to_server(Vec3::from(local)), aft));
     let core = (data.to_server(Vec3::ZERO), up);
     [
         shields[0], shields[1], deck[0], deck[1], deck[2], deck[3], ventral[0], ventral[1],
-        engines[0], engines[1], engines[2], engines[3], core,
+        flanks[0], flanks[1], flanks[2], flanks[3], stern[0], stern[1], engines[0], engines[1],
+        engines[2], engines[3], core,
     ]
+}
+
+/// Outward mount normal (server axes) of the nearest outer subsystem anchor across both hulls
+/// within 10 m of `pos` (excludes the internal core).
+pub fn outer_mount_normal(pos: Vec3) -> Option<Vec3> {
+    const MAX_DIST_SQ: f32 = 10.0 * 10.0;
+    let mut best: Option<(f32, Vec3)> = None;
+    for hull in [Hull::Aurora, Hull::Bastion] {
+        for &(anchor_pos, normal) in &subsystem_anchors(hull)[..OUTER_ANCHOR_COUNT] {
+            let d2 = pos.distance_squared(anchor_pos);
+            if d2 <= MAX_DIST_SQ && best.is_none_or(|(b, _)| d2 < b) {
+                best = Some((d2, normal));
+            }
+        }
+    }
+    best.map(|(_, n)| n)
 }
 
 /// Local `-Y` of Aurora, out of its lateral hangar mouths (server `-X`).
@@ -1350,8 +1409,8 @@ mod tests {
     #[test]
     fn welcome_identity_is_stable_and_non_zero() {
         // Pinned from the built constant and cross-checked with an independent FNV-1a 64.
-        assert_eq!(CARRIERS_MAP_HASH, fnv1a64(b"popgun-space/carriers/v6"));
-        assert_eq!(CARRIERS_MAP_HASH, 0xcbdf_13d9_48f4_d5e4);
+        assert_eq!(CARRIERS_MAP_HASH, fnv1a64(b"popgun-space/carriers/v7"));
+        assert_eq!(CARRIERS_MAP_HASH, 0xcbdf_14d9_48f4_d797);
         assert_ne!(CARRIERS_MAP_HASH, 0);
         assert!(is_carriers_map("carriers", CARRIERS_MAP_HASH));
         assert!(!is_carriers_map("carriers", 0));
@@ -1899,22 +1958,94 @@ mod tests {
     }
 
     #[test]
-    fn subsystem_anchors_place_13_targets_with_dorsal_and_ventral_turrets() {
+    fn subsystem_anchors_place_19_targets_with_all_turret_banks_and_clear_rays() {
+        const TURRET_PIVOT_LIFT: f32 = 7.0;
         for hull in [Hull::Aurora, Hull::Bastion] {
             let anchors = subsystem_anchors(hull);
             let origin = carrier_origin(hull);
             let data = hull_data(hull);
             let starboard = data.dir_to_server(Vec3::Y);
-            assert_eq!(anchors.len(), 13);
-            // 0..2 shield gens: recessed on opposite mid-ship hull flanks (horizontal ±lateral),
-            // clear outward ray, outside hangar zones and hangar x-ranges, on vertical flank walls.
+            let aft = data.dir_to_server(-Vec3::X);
+            assert_eq!(anchors.len(), SUBSYSTEM_ANCHOR_COUNT);
+
+            // Every outer anchor: outward ray from anchor AND from pivot (+7 m) clear >= 300 m,
+            // outside hangar zones, pairwise > 20 m apart, and outer_mount_normal round-trips.
+            let outer = &anchors[..OUTER_ANCHOR_COUNT];
+            for (i, &(pos, normal)) in outer.iter().enumerate() {
+                assert!(
+                    !is_in_hangar_zone(pos.to_array()),
+                    "{hull:?} outer anchor {i} inside hangar zone"
+                );
+                assert!(
+                    raycast_hulls(pos.to_array(), (pos + normal * 300.0).to_array()).is_none(),
+                    "{hull:?} outer anchor {i} outward ray blocked"
+                );
+                let pivot = pos + normal * TURRET_PIVOT_LIFT;
+                assert!(
+                    raycast_hulls(pivot.to_array(), (pivot + normal * 300.0).to_array()).is_none(),
+                    "{hull:?} outer anchor {i} pivot outward ray blocked"
+                );
+                let found = outer_mount_normal(pos)
+                    .unwrap_or_else(|| panic!("{hull:?} outer_mount_normal missed anchor {i}"));
+                assert!(
+                    found.distance(normal) < 1e-4,
+                    "{hull:?} outer_mount_normal[{i}]={found} expected {normal}"
+                );
+                for (j, &(other_pos, _)) in outer.iter().enumerate().skip(i + 1) {
+                    let sep = pos.distance(other_pos);
+                    assert!(
+                        sep > 20.0,
+                        "{hull:?} outer anchors {i} and {j} too close ({sep:.1} m)"
+                    );
+                }
+            }
+            // Internal core and distant open space must not match outer_mount_normal.
+            assert!(
+                outer_mount_normal(anchors[ANCHOR_CORE].0).is_none(),
+                "{hull:?} core must not match outer_mount_normal"
+            );
+            assert!(outer_mount_normal(Vec3::new(1e5, 1e5, 1e5)).is_none());
+
+            // Shield gens: opposite mid-ship hull flanks, vertical wall, clear of hangar x-ranges.
             let shield_flanks = if hull == Hull::Aurora {
                 AURORA_SHIELD_FLANKS
             } else {
                 BASTION_SHIELD_FLANKS
             };
-            for (idx, (&(pos, normal), &(lx, side, lz))) in
-                anchors[0..2].iter().zip(shield_flanks.iter()).enumerate()
+            let check_flank_wall = |lx: f32, side: f32, lz: f32, label: &str| {
+                let probe_y = |z_probe: f32| {
+                    let from = data.to_server(Vec3::new(lx, 3000.0 * side, z_probe));
+                    let to = data.to_server(Vec3::new(lx, 0.0, z_probe));
+                    let hit = raycast_hulls(from.to_array(), to.to_array())
+                        .expect("flank probe must hit hull");
+                    3000.0 * side * (1.0 - hit.t)
+                };
+                let y_mid = probe_y(lz);
+                assert!(
+                    (probe_y(lz + 12.0) - y_mid).abs() < 2.0
+                        && (probe_y(lz - 12.0) - y_mid).abs() < 2.0,
+                    "{hull:?} {label} flank not vertical around z={lz} (y_mid={y_mid})"
+                );
+                if hull == Hull::Aurora {
+                    for &(x0, x1) in &AURORA_HANGAR_BAYS_X {
+                        assert!(
+                            f64::from(lx) < x0 - 100.0 || f64::from(lx) > x1 + 100.0,
+                            "Aurora {label} x={lx} too close to hangar [{x0}, {x1}]"
+                        );
+                    }
+                } else {
+                    assert!(
+                        f64::from(lx) < BASTION_BAY_X.0 - 100.0
+                            || f64::from(lx) > BASTION_BAY_X.1 + 100.0,
+                        "Bastion {label} x={lx} too close to hangar {:?}",
+                        BASTION_BAY_X
+                    );
+                }
+            };
+            for (idx, (&(pos, normal), &(lx, side, lz))) in anchors[ANCHOR_SHIELDS]
+                .iter()
+                .zip(shield_flanks.iter())
+                .enumerate()
             {
                 let expected_side = if idx == 0 { 1.0 } else { -1.0 };
                 assert_eq!(side, expected_side);
@@ -1927,47 +2058,10 @@ mod tests {
                     (pos - origin).dot(expected_normal) > 100.0,
                     "{hull:?} shield gen {idx} not outboard on expected flank"
                 );
-                assert!(
-                    !is_in_hangar_zone(pos.to_array()),
-                    "{hull:?} shield gen {idx} inside hangar zone"
-                );
-                assert!(
-                    raycast_hulls(pos.to_array(), (pos + normal * 300.0).to_array()).is_none(),
-                    "{hull:?} shield gen {idx} outward ray blocked"
-                );
-                // Side wall at lz ± 12 m must match surface depth (flat vertical flank).
-                let probe_y = |z_probe: f32| {
-                    let from = data.to_server(Vec3::new(lx, 3000.0 * side, z_probe));
-                    let to = data.to_server(Vec3::new(lx, 0.0, z_probe));
-                    let hit = raycast_hulls(from.to_array(), to.to_array())
-                        .expect("flank probe must hit hull");
-                    3000.0 * side * (1.0 - hit.t)
-                };
-                let y_mid = probe_y(lz);
-                assert!(
-                    (probe_y(lz + 12.0) - y_mid).abs() < 2.0
-                        && (probe_y(lz - 12.0) - y_mid).abs() < 2.0,
-                    "{hull:?} shield gen {idx} flank not vertical around z={lz} (y_mid={y_mid})"
-                );
-                // Clear of lateral hangar x-ranges.
-                if hull == Hull::Aurora {
-                    for &(x0, x1) in &AURORA_HANGAR_BAYS_X {
-                        assert!(
-                            f64::from(lx) < x0 - 100.0 || f64::from(lx) > x1 + 100.0,
-                            "Aurora shield gen {idx} x={lx} too close to hangar [{x0}, {x1}]"
-                        );
-                    }
-                } else {
-                    assert!(
-                        f64::from(lx) < BASTION_BAY_X.0 - 100.0
-                            || f64::from(lx) > BASTION_BAY_X.1 + 100.0,
-                        "Bastion shield gen {idx} x={lx} too close to hangar {:?}",
-                        BASTION_BAY_X
-                    );
-                }
+                check_flank_wall(lx, side, lz, &format!("shield gen {idx}"));
             }
-            // 2..6 dorsal turrets: outward +Y, above origin, clear outward ray.
-            for (idx, &(pos, normal)) in anchors[2..6].iter().enumerate() {
+            // Dorsal turrets: outward +Y, above origin.
+            for (idx, &(pos, normal)) in anchors[ANCHOR_DECK_TURRETS].iter().enumerate() {
                 assert!(
                     normal.distance(Vec3::Y) < 1e-4,
                     "{hull:?} dorsal turret {idx} normal {normal}"
@@ -1976,27 +2070,50 @@ mod tests {
                     pos.y > origin.y,
                     "{hull:?} dorsal turret {idx} not above origin"
                 );
-                assert!(!is_in_hangar_zone(pos.to_array()));
-                assert!(
-                    raycast_hulls(pos.to_array(), (pos + normal * 300.0).to_array()).is_none(),
-                    "{hull:?} dorsal turret {idx} outward ray blocked"
-                );
             }
-            // 6..8 ventral turrets: outward -Y, below origin, clear of hangar zones & outward ray.
-            for (idx, &(pos, normal)) in anchors[6..8].iter().enumerate() {
+            // Ventral turrets: outward -Y, below origin.
+            for (idx, &(pos, normal)) in anchors[ANCHOR_VENTRAL_TURRETS].iter().enumerate() {
                 assert!(
                     normal.distance(-Vec3::Y) < 1e-4,
                     "{hull:?} ventral {idx} normal {normal}"
                 );
                 assert!(pos.y < origin.y, "{hull:?} ventral {idx} not below origin");
+            }
+            // Flank turrets: horizontal ±lateral normal, outboard, vertical wall, clear of hangars.
+            let flank_specs = if hull == Hull::Aurora {
+                AURORA_FLANK_TURRETS
+            } else {
+                BASTION_FLANK_TURRETS
+            };
+            for (idx, (&(pos, normal), &(lx, side, lz))) in anchors[ANCHOR_FLANK_TURRETS]
+                .iter()
+                .zip(flank_specs.iter())
+                .enumerate()
+            {
+                let expected_normal = starboard * side;
                 assert!(
-                    !is_in_hangar_zone(pos.to_array()),
-                    "{hull:?} ventral {idx} inside hangar zone"
+                    normal.y.abs() < 1e-4 && normal.distance(expected_normal) < 1e-4,
+                    "{hull:?} flank turret {idx} normal {normal} expected {expected_normal}"
                 );
                 assert!(
-                    raycast_hulls(pos.to_array(), (pos + normal * 300.0).to_array()).is_none(),
-                    "{hull:?} ventral {idx} outward ray blocked"
+                    (pos - origin).dot(expected_normal) > 100.0,
+                    "{hull:?} flank turret {idx} not outboard on expected flank"
                 );
+                check_flank_wall(lx, side, lz, &format!("flank turret {idx}"));
+            }
+            // Stern turrets: aft normal, clear of engine hit spheres (> 60 m from every engine).
+            for (idx, &(pos, normal)) in anchors[ANCHOR_STERN_TURRETS].iter().enumerate() {
+                assert!(
+                    normal.distance(aft) < 1e-4,
+                    "{hull:?} stern turret {idx} normal {normal} expected {aft}"
+                );
+                for (e_idx, &(e_pos, _)) in anchors[ANCHOR_ENGINES].iter().enumerate() {
+                    let sep = pos.distance(e_pos);
+                    assert!(
+                        sep > 60.0,
+                        "{hull:?} stern turret {idx} too close to engine {e_idx} ({sep:.1} m)"
+                    );
+                }
             }
         }
     }

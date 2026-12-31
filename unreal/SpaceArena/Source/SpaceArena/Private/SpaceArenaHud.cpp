@@ -277,9 +277,9 @@ namespace
 		return FString::Printf(TEXT("ACQUIRING  %d%%"), FMath::RoundToInt(FMath::Clamp(LockProgress, 0.0f, 1.0f) * 100.0f));
 	}
 
-	constexpr int32 CarrierCutawayOuterCount = 12;
+	constexpr int32 CarrierCutawayOuterCount = 18;
 	constexpr int32 CarrierExpectedEngines = 4;
-	constexpr int32 CarrierExpectedTurrets = 6;
+	constexpr int32 CarrierExpectedTurrets = 12;
 	constexpr int32 CarrierExpectedShields = 2;
 
 	// Exact hull bounding boxes (metres, carrier local frame: +X = bow, +Z = up)
@@ -395,6 +395,7 @@ namespace
 		Alive = 1,
 		Destroyed = 2,
 		Locked = 3,
+		Shielded = 4,
 	};
 
 	struct FCarrierCutawayNode
@@ -425,6 +426,7 @@ namespace
 		int32 ShdTotal = CarrierExpectedShields;
 		int32 HullPct = 100;
 		int32 ShieldPct = 100;
+		bool bShieldsUp = true;
 		bool bCoreUnlocked = false;
 		int32 SelectedNodeIndex = -1;
 		bool bHasSelectedSubsystem = false;
@@ -434,24 +436,31 @@ namespace
 		FString FooterText;
 	};
 
-	FString FormatCarrierObjectiveText(int32 EnemyOuterAlive, bool bEnemyCoreUnlocked)
+	FString FormatCarrierObjectiveText(int32 EnemyShieldGensAlive, int32 EnemyEnginesAlive, bool bEnemyCoreUnlocked)
 	{
 		if (bEnemyCoreUnlocked)
 		{
 			return TEXT("OBJECTIVE: CARRIER SHIELDS DOWN — FIRE AT HULL");
 		}
-		if (EnemyOuterAlive > 0)
+		if (EnemyShieldGensAlive > 0)
 		{
-			const int32 ClampedAlive = FMath::Clamp(EnemyOuterAlive, 1, CarrierCutawayOuterCount);
-			const int32 Destroyed = CarrierCutawayOuterCount - ClampedAlive;
+			const int32 ClampedShd = FMath::Clamp(EnemyShieldGensAlive, 1, CarrierExpectedShields);
 			return FString::Printf(
-				TEXT("OBJECTIVE: DESTROY EXTERNAL SUBSYSTEMS (%d/%d) — %d REMAINING"),
-				Destroyed,
-				CarrierCutawayOuterCount,
-				ClampedAlive
+				TEXT("OBJECTIVE: DESTROY SHIELD EMITTERS (%d/%d)"),
+				ClampedShd,
+				CarrierExpectedShields
 			);
 		}
-		return FString::Printf(TEXT("OBJECTIVE: DESTROY %d EXTERNAL SUBSYSTEMS"), CarrierCutawayOuterCount);
+		if (EnemyEnginesAlive > 0)
+		{
+			const int32 ClampedEng = FMath::Clamp(EnemyEnginesAlive, 1, CarrierExpectedEngines);
+			return FString::Printf(
+				TEXT("OBJECTIVE: DESTROY ENGINES (%d/%d) · CORE LOCKED"),
+				ClampedEng,
+				CarrierExpectedEngines
+			);
+		}
+		return TEXT("OBJECTIVE: DESTROY SHIELD EMITTERS");
 	}
 
 	FCarrierCutawayState BuildCarrierCutawayState(
@@ -525,6 +534,22 @@ namespace
 			Node.EntityId = Sub->EntityId;
 			Node.bExternal = true;
 			Node.SpriteUv = ProjectSubsystemToCarrierUv(bBastion, Sub->PositionCm);
+			// Separate symmetric ±lateral flank/stern pairs deterministically in side-profile cutaway space.
+			const FVector LocalM = HullXf.InverseTransformPosition(Sub->PositionCm) * 0.01;
+			if (FMath::Abs(LocalM.Y) > 15.0)
+			{
+				const float LatOffsetV = (LocalM.Y > 0.0) ? -0.045f : 0.045f;
+				Node.SpriteUv.Y = FMath::Clamp(Node.SpriteUv.Y + LatOffsetV, 0.04f, 0.96f);
+			}
+			for (const FCarrierCutawayNode& Existing : Out.Nodes)
+			{
+				if (FMath::Abs(Existing.SpriteUv.X - Node.SpriteUv.X) < 0.025f
+					&& FMath::Abs(Existing.SpriteUv.Y - Node.SpriteUv.Y) < 0.025f)
+				{
+					const float Nudge = (Node.SpriteUv.Y <= Existing.SpriteUv.Y) ? -0.035f : 0.035f;
+					Node.SpriteUv.Y = FMath::Clamp(Node.SpriteUv.Y + Nudge, 0.04f, 0.96f);
+				}
+			}
 			const float MaxHpVal = (Sub->MaxHp > 0.0f) ? Sub->MaxHp : SpaceArenaAssault::MaxHp(Sub->EntityKind);
 			Node.MaxHp = FMath::Max(1, FMath::RoundToInt(MaxHpVal));
 			const bool bAlive = Sub->bAlive && Sub->Hp > 0.0f;
@@ -592,9 +617,22 @@ namespace
 			? FMath::Clamp(FMath::RoundToInt((ShieldHpSum / ShieldMaxSum) * 100.0f), 0, 100)
 			: ((Out.OuterSeenCount > 0) ? 0 : 100);
 
-		const int32 ExpectedOuter = FMath::Max(CarrierCutawayOuterCount, Out.OuterSeenCount);
-		Out.bCoreUnlocked = (Out.OuterAliveCount == 0)
-			&& (bCoreUnlockedHint || Out.OuterSeenCount >= ExpectedOuter);
+		const bool bAllCoreGatesSeen = (Shields.Num() >= CarrierExpectedShields) && (Engines.Num() >= CarrierExpectedEngines);
+		Out.bShieldsUp = (Out.ShdAlive > 0) || (Shields.Num() < CarrierExpectedShields && !bCoreUnlockedHint);
+		Out.bCoreUnlocked = (Out.ShdAlive == 0 && Out.EngAlive == 0)
+			&& (bCoreUnlockedHint || bAllCoreGatesSeen);
+
+		if (Out.bShieldsUp)
+		{
+			for (FCarrierCutawayNode& Node : Out.Nodes)
+			{
+				if (Node.State == ECarrierCutawayNodeState::Alive
+					&& (Node.EntityKind == Turret || Node.EntityKind == Engine))
+				{
+					Node.State = ECarrierCutawayNodeState::Shielded;
+				}
+			}
+		}
 
 		if (CoreSub)
 		{
@@ -627,14 +665,14 @@ namespace
 			Out.CoreNodeIndex = Out.Nodes.Add(MoveTemp(CoreNode));
 		}
 
-		// Selection pass: only a live, unlocked node matching both SelectedSubsystemId and PawnLockedTargetId may be selected.
+		// Selection pass: only a live, unlocked (or shielded) node matching both SelectedSubsystemId and PawnLockedTargetId may be selected.
 		for (int32 Idx = 0; Idx < Out.Nodes.Num(); ++Idx)
 		{
 			FCarrierCutawayNode& Node = Out.Nodes[Idx];
 			if (SelectedSubsystemId >= 0
 				&& SelectedSubsystemId == PawnLockedTargetId
 				&& Node.EntityId == SelectedSubsystemId
-				&& Node.State == ECarrierCutawayNodeState::Alive)
+				&& (Node.State == ECarrierCutawayNodeState::Alive || Node.State == ECarrierCutawayNodeState::Shielded))
 			{
 				Node.bSelected = true;
 				Out.SelectedNodeIndex = Idx;
@@ -646,28 +684,38 @@ namespace
 		if (Out.bHasSelectedSubsystem && Out.Nodes.IsValidIndex(Out.SelectedNodeIndex))
 		{
 			const FCarrierCutawayNode& Sel = Out.Nodes[Out.SelectedNodeIndex];
-			Out.LockProgress = FMath::Clamp(PawnLockProgress, 0.0f, 1.0f);
-			Out.bLockActive = bPawnMissileLocked || Out.LockProgress >= 1.0f;
-			FString LockStatus;
-			if (OrdnanceAmmo <= 0)
+			if (Sel.State == ECarrierCutawayNodeState::Shielded)
 			{
-				LockStatus = TEXT("NO ORDNANCE");
-			}
-			else if (Out.bLockActive)
-			{
-				LockStatus = TEXT("LOCK");
-			}
-			else if (Out.LockProgress > 0.02f)
-			{
-				LockStatus = FString::Printf(TEXT("LOCKING %d%%"), FMath::RoundToInt(Out.LockProgress * 100.0f));
+				Out.LockProgress = 0.0f;
+				Out.bLockActive = false;
+				Out.SelectedSummaryText = FString::Printf(TEXT("%s  SHIELDED (%d/%d HP)"), *Sel.Name, Sel.Hp, Sel.MaxHp);
+				Out.FooterText = FString::Printf(TEXT("TARGET: %s · SHIELDED (DESTROY SHIELD EMITTERS)"), *Sel.Name);
 			}
 			else
 			{
-				LockStatus = TEXT("NO LOCK");
+				Out.LockProgress = FMath::Clamp(PawnLockProgress, 0.0f, 1.0f);
+				Out.bLockActive = bPawnMissileLocked || Out.LockProgress >= 1.0f;
+				FString LockStatus;
+				if (OrdnanceAmmo <= 0)
+				{
+					LockStatus = TEXT("NO ORDNANCE");
+				}
+				else if (Out.bLockActive)
+				{
+					LockStatus = TEXT("LOCK");
+				}
+				else if (Out.LockProgress > 0.02f)
+				{
+					LockStatus = FString::Printf(TEXT("LOCKING %d%%"), FMath::RoundToInt(Out.LockProgress * 100.0f));
+				}
+				else
+				{
+					LockStatus = TEXT("NO LOCK");
+				}
+				const TCHAR* Prefix = Out.bLockActive ? TEXT("LOCK") : TEXT("TARGET");
+				Out.SelectedSummaryText = FString::Printf(TEXT("%s  %d/%d HP (%d%%)"), *Sel.Name, Sel.Hp, Sel.MaxHp, Sel.HpPct);
+				Out.FooterText = FString::Printf(TEXT("%s: %s %d/%d HP · %s"), Prefix, *Sel.Name, Sel.Hp, Sel.MaxHp, *LockStatus);
 			}
-			const TCHAR* Prefix = Out.bLockActive ? TEXT("LOCK") : TEXT("TARGET");
-			Out.SelectedSummaryText = FString::Printf(TEXT("%s  %d/%d HP (%d%%)"), *Sel.Name, Sel.Hp, Sel.MaxHp, Sel.HpPct);
-			Out.FooterText = FString::Printf(TEXT("%s: %s %d/%d HP · %s"), Prefix, *Sel.Name, Sel.Hp, Sel.MaxHp, *LockStatus);
 		}
 		else
 		{
@@ -678,18 +726,26 @@ namespace
 				if (Out.Nodes.IsValidIndex(Out.CoreNodeIndex) && Out.Nodes[Out.CoreNodeIndex].State == ECarrierCutawayNodeState::Alive)
 				{
 					const FCarrierCutawayNode& CoreNode = Out.Nodes[Out.CoreNodeIndex];
-					Out.SelectedSummaryText = FString::Printf(TEXT("ALL %d EXT DESTROYED · CORE %d/%d HP"), CarrierCutawayOuterCount, CoreNode.Hp, CoreNode.MaxHp);
+					Out.SelectedSummaryText = FString::Printf(TEXT("SHIELDS & ENGINES DOWN · CORE %d/%d HP"), CoreNode.Hp, CoreNode.MaxHp);
 				}
 				else
 				{
-					Out.SelectedSummaryText = FString::Printf(TEXT("ALL %d EXT DESTROYED · HULL EXPOSED"), CarrierCutawayOuterCount);
+					Out.SelectedSummaryText = TEXT("SHIELDS & ENGINES DOWN · HULL EXPOSED");
 				}
 				Out.FooterText = TEXT("CORE UNLOCKED · FIRE AT HULL");
 			}
 			else if (Out.OuterSeenCount > 0)
 			{
-				Out.SelectedSummaryText = FString::Printf(TEXT("EXTERNAL SUBSYSTEMS: %d/%d ALIVE · CORE LOCKED"), Out.OuterAliveCount, ExpectedOuter);
-				Out.FooterText = TEXT("NO SUBSYSTEM SELECTED · [R] TARGET CAPITAL");
+				if (Out.bShieldsUp)
+				{
+					Out.SelectedSummaryText = FString::Printf(TEXT("SHIELD EMITTERS: %d/%d ALIVE · SUBSYSTEMS SHIELDED"), Out.ShdAlive, Out.ShdTotal);
+					Out.FooterText = TEXT("DESTROY SHIELD EMITTERS · [R] TARGET CAPITAL");
+				}
+				else
+				{
+					Out.SelectedSummaryText = FString::Printf(TEXT("ENGINES: %d/%d ALIVE · CORE LOCKED"), Out.EngAlive, Out.EngTotal);
+					Out.FooterText = TEXT("DESTROY ENGINES · CORE LOCKED");
+				}
 			}
 			else
 			{
@@ -3435,7 +3491,7 @@ void ASpaceArenaHud::DrawCarrierAssaultHud(const ASpaceArenaPawn* Pawn, UFont* F
 
 	const uint8 EnemyTeam = (LocalTeam == 2) ? 1 : 2;
 	const bool bEnemyCoreUnlocked = Battle.bCoreUnlocked[EnemyTeam] || Pawn->IsCarrierCoreUnlocked(EnemyTeam);
-	const FString Objective = FormatCarrierObjectiveText(Battle.OuterAlive[EnemyTeam], bEnemyCoreUnlocked);
+	const FString Objective = FormatCarrierObjectiveText(Battle.ShieldGenAlive[EnemyTeam], Battle.EngineAlive[EnemyTeam], bEnemyCoreUnlocked);
 	const float ObjScale = 0.85f * S;
 	float ObjW = 0.0f;
 	float ObjH = 0.0f;
@@ -3519,17 +3575,23 @@ void ASpaceArenaHud::DrawCarrierAssaultHud(const ASpaceArenaPawn* Pawn, UFont* F
 				continue;
 			}
 			const bool bSelected = Marker.EntityId == Pawn->GetLockedTargetId();
-			const float LockProg = bSelected ? Pawn->GetMissileLockProgress() : 0.0f;
-			const FLinearColor MarkerCol = bSelected
-				? (LockProg >= 1.0f ? FLinearColor(1.0f, 0.25f, 0.22f, 1.0f) : FLinearColor(1.0f, 0.96f, 0.55f, 1.0f))
-				: Col;
+			const bool bShielded = !Marker.bIsFriendly
+				&& (Marker.EntityKind == Turret || Marker.EntityKind == Engine)
+				&& Pawn->AreCarrierShieldsUp(Marker.Team);
+			const float LockProg = (bSelected && !bShielded) ? Pawn->GetMissileLockProgress() : 0.0f;
+			const FLinearColor ShieldCyan(0.24f, 0.88f, 1.0f, 0.95f);
+			const FLinearColor MarkerCol = bShielded
+				? ShieldCyan
+				: (bSelected
+					? (LockProg >= 1.0f ? FLinearColor(1.0f, 0.25f, 0.22f, 1.0f) : FLinearColor(1.0f, 0.96f, 0.55f, 1.0f))
+					: Col);
 			DrawDiamond(Screen.X, Screen.Y, (bSelected ? 14.5f : 9.0f) * S, MarkerCol, (bSelected ? 2.8f : 1.8f) * S);
 			if (bSelected)
 			{
-				DrawDiamond(Screen.X, Screen.Y, 9.5f * S, Col, 1.6f * S);
+				DrawDiamond(Screen.X, Screen.Y, 9.5f * S, bShielded ? ShieldCyan : Col, 1.6f * S);
 			}
-			FString DisplayTag = Tag;
-			if (bSelected)
+			FString DisplayTag = bShielded ? FString::Printf(TEXT("%s [SHIELDED]"), *Tag) : Tag;
+			if (bSelected && !bShielded)
 			{
 				const bool bSeekerLocked = !Marker.bIsFriendly && (Pawn->IsMissileLocked() || LockProg >= 1.0f);
 				if (!bSeekerLocked)
@@ -4124,6 +4186,28 @@ void ASpaceArenaHud::DrawCarrierGhostHologram(
 			const float C = R * 0.56f;
 			DrawLine(Px - C, Py - C, Px + C, Py + C, MintBright, 1.4f * S);
 			DrawLine(Px + C, Py - C, Px - C, Py + C, MintBright, 1.4f * S);
+		}
+		else if (Node.State == ECarrierCutawayNodeState::Shielded)
+		{
+			// Shielded turret/engine while any same-team shield emitter is alive: distinct cyan
+			const FLinearColor ShieldCyan(0.20f, 0.88f, 1.0f, 0.92f);
+			if (bIsEngine)
+			{
+				DrawRect(FLinearColor(ShieldCyan.R, ShieldCyan.G, ShieldCyan.B, 0.72f), Px - 5.5f * S, Py - 2.8f * S, 11.0f * S, 5.6f * S);
+				DrawRect(MintBright, Px - 1.2f * S, Py - 1.2f * S, 2.4f * S, 2.4f * S);
+			}
+			else
+			{
+				const float R = 7.2f * S;
+				DrawFilledDiamond(Canvas, Px, Py, R, FLinearColor(ShieldCyan.R, ShieldCyan.G, ShieldCyan.B, 0.24f));
+				DrawDiamondOutline(*this, Px, Py, R, ShieldCyan, 1.6f * S);
+			}
+			if (Node.bSelected)
+			{
+				const float R = 10.5f * S;
+				DrawDiamondOutline(*this, Px, Py, R, ShieldCyan, 1.8f * S);
+				DrawLine(Px, Py - R - 2.0f * S, Px, SpriteY - 6.0f * S, FLinearColor(ShieldCyan.R, ShieldCyan.G, ShieldCyan.B, 0.70f), 1.1f * S);
+			}
 		}
 		else if (Node.bSelected)
 		{
@@ -4732,19 +4816,44 @@ void FSpaceArenaObjectiveToastTracker::Update(
 		}
 	}
 
-	int32 OuterCount[3] = { 0, 0, 0 };
-	int32 OuterAlive[3] = { 0, 0, 0 };
+	int32 ShieldGenCount[3] = { 0, 0, 0 };
+	int32 ShieldGenAlive[3] = { 0, 0, 0 };
+	int32 EngineCount[3] = { 0, 0, 0 };
+	int32 EngineAlive[3] = { 0, 0, 0 };
 	for (const FSpaceArenaObjectiveSnapshot& Snap : Snapshots)
 	{
-		if ((Snap.Team == 1 || Snap.Team == 2) && SpaceArenaAssault::IsOuterSubsystem(Snap.Kind))
+		if (Snap.Team != 1 && Snap.Team != 2)
 		{
-			OuterCount[Snap.Team] += 1;
+			continue;
+		}
+		if (Snap.Kind == SpaceArenaAssault::ShieldGen)
+		{
+			ShieldGenCount[Snap.Team] += 1;
 			if (Snap.bAlive)
 			{
-				OuterAlive[Snap.Team] += 1;
+				ShieldGenAlive[Snap.Team] += 1;
+			}
+		}
+		else if (Snap.Kind == SpaceArenaAssault::Engine)
+		{
+			EngineCount[Snap.Team] += 1;
+			if (Snap.bAlive)
+			{
+				EngineAlive[Snap.Team] += 1;
 			}
 		}
 	}
+
+	auto IsCoreExposedNow = [&](int32 TeamIdx)
+	{
+		const bool bAllGatesSeen = ShieldGenCount[TeamIdx] >= CarrierExpectedShields && EngineCount[TeamIdx] >= CarrierExpectedEngines;
+		return (bAllGatesSeen && ShieldGenAlive[TeamIdx] == 0 && EngineAlive[TeamIdx] == 0) || bCoreUnlockedHint[TeamIdx];
+	};
+	auto HasCoreGateBaseline = [&](int32 TeamIdx)
+	{
+		const bool bAllGatesSeen = ShieldGenCount[TeamIdx] >= CarrierExpectedShields && EngineCount[TeamIdx] >= CarrierExpectedEngines;
+		return ShieldGenAlive[TeamIdx] > 0 || EngineAlive[TeamIdx] > 0 || bAllGatesSeen || bCoreUnlockedHint[TeamIdx];
+	};
 
 	if (bRoundResetDetected)
 	{
@@ -4764,11 +4873,10 @@ void FSpaceArenaObjectiveToastTracker::Update(
 		}
 		for (int32 TeamIdx = 1; TeamIdx <= 2; ++TeamIdx)
 		{
-			const bool bNowExposed = (OuterCount[TeamIdx] >= CarrierCutawayOuterCount && OuterAlive[TeamIdx] == 0) || bCoreUnlockedHint[TeamIdx];
-			if (OuterAlive[TeamIdx] > 0 || OuterCount[TeamIdx] >= CarrierCutawayOuterCount || bCoreUnlockedHint[TeamIdx])
+			if (HasCoreGateBaseline(TeamIdx))
 			{
 				bCoreExposedBaselineSeen[TeamIdx] = true;
-				bCoreExposedBaseline[TeamIdx] = bNowExposed;
+				bCoreExposedBaseline[TeamIdx] = IsCoreExposedNow(TeamIdx);
 			}
 		}
 		return;
@@ -4832,10 +4940,10 @@ void FSpaceArenaObjectiveToastTracker::Update(
 
 	for (int32 TeamIdx = 1; TeamIdx <= 2; ++TeamIdx)
 	{
-		const bool bNowExposed = (OuterCount[TeamIdx] >= CarrierCutawayOuterCount && OuterAlive[TeamIdx] == 0) || bCoreUnlockedHint[TeamIdx];
+		const bool bNowExposed = IsCoreExposedNow(TeamIdx);
 		if (!bCoreExposedBaselineSeen[TeamIdx])
 		{
-			if (OuterAlive[TeamIdx] > 0 || OuterCount[TeamIdx] >= CarrierCutawayOuterCount || bCoreUnlockedHint[TeamIdx])
+			if (HasCoreGateBaseline(TeamIdx))
 			{
 				bCoreExposedBaselineSeen[TeamIdx] = true;
 				bCoreExposedBaseline[TeamIdx] = bNowExposed;
@@ -5066,8 +5174,11 @@ void ASpaceArenaHud::DrawCarrierAssaultFlightHud(
 					}
 					else
 					{
+						const bool bSubShielded = (Disp.EntityKind == Turret || Disp.EntityKind == Engine) && Pawn->AreCarrierShieldsUp(Disp.Team);
 						const float ObjRad = 5.5f * S;
-						const FLinearColor ObjCol(EnemyTeamCol.R, EnemyTeamCol.G, EnemyTeamCol.B, ObjAlpha * 0.72f);
+						const FLinearColor ObjCol = bSubShielded
+							? FLinearColor(0.24f, 0.88f, 1.0f, ObjAlpha * 0.82f)
+							: FLinearColor(EnemyTeamCol.R, EnemyTeamCol.G, EnemyTeamCol.B, ObjAlpha * 0.72f);
 						DrawDiamondOutline(*this, Proj.X, Proj.Y, ObjRad, ObjCol, 1.25f * S);
 					}
 				}
@@ -5180,13 +5291,20 @@ void ASpaceArenaHud::DrawCarrierAssaultFlightHud(
 		DrawLine(LockedTargetScreen.X + (LabelPos.X >= LockedTargetScreen.X ? 18.0f * S : -18.0f * S), LockedTargetScreen.Y - 12.0f * S, AnchorX, UnderlineY, FLinearColor(MintBright.R, MintBright.G, MintBright.B, 0.65f), 1.1f * S);
 		DrawLine(LabelPos.X, UnderlineY, LabelPos.X + CalloutW, UnderlineY, FLinearColor(MintBright.R, MintBright.G, MintBright.B, 0.65f), 1.1f * S);
 
-		DrawHudText(Canvas, HudFont, LockedTargetName, LabelPos.X + 2.0f * S, LabelPos.Y, 15.5f * S, FName(TEXT("Bold")), MintBright);
+		const bool bTargetShielded = IsSubsystem(LockedTargetDisp.EntityKind)
+			&& !LockedTargetDisp.bIsFriendly
+			&& Pawn->IsSubsystemImmune(LockedTargetDisp.EntityKind, LockedTargetDisp.Team);
+		const FLinearColor ShieldCyan(0.24f, 0.88f, 1.0f, 0.96f);
+		DrawHudText(Canvas, HudFont, LockedTargetName, LabelPos.X + 2.0f * S, LabelPos.Y, 15.5f * S, FName(TEXT("Bold")), bTargetShielded ? ShieldCyan : MintBright);
 		const FString DistText = (DistKm >= 0.95f)
 			? FString::Printf(TEXT("%.1f KM"), DistKm)
 			: FString::Printf(TEXT("%d M"), FMath::RoundToInt(DistKm * 1000.0f));
 		DrawHudText(Canvas, HudFont, DistText, LabelPos.X + 2.0f * S, LabelPos.Y + 18.0f * S, 12.5f * S, FName(TEXT("SemiBold")), Mint);
-		DrawHudText(Canvas, HudFont, FString::Printf(TEXT("%d%%"), HpPct), LabelPos.X + CalloutW - 2.0f * S, LabelPos.Y + 18.0f * S, 13.0f * S, FName(TEXT("Bold")), MintBright, EAlignH::Right);
-		DrawSegmentedBar(*this, LabelPos.X + 2.0f * S, UnderlineY + 3.5f * S, CalloutW - 4.0f * S, 4.5f * S, 12, HpFrac, CritRed, FLinearColor(0.35f, 0.45f, 0.48f, 0.35f), 2.0f * S);
+		const FString RightStatus = bTargetShielded
+			? ((LockedTargetDisp.EntityKind == Core) ? TEXT("LOCKED") : TEXT("SHIELDED"))
+			: FString::Printf(TEXT("%d%%"), HpPct);
+		DrawHudText(Canvas, HudFont, RightStatus, LabelPos.X + CalloutW - 2.0f * S, LabelPos.Y + 18.0f * S, 13.0f * S, FName(TEXT("Bold")), bTargetShielded ? ShieldCyan : MintBright, EAlignH::Right);
+		DrawSegmentedBar(*this, LabelPos.X + 2.0f * S, UnderlineY + 3.5f * S, CalloutW - 4.0f * S, 4.5f * S, 12, HpFrac, bTargetShielded ? ShieldCyan : CritRed, FLinearColor(0.35f, 0.45f, 0.48f, 0.35f), 2.0f * S);
 	}
 
 	// Off-screen edge arrows: the locked target (red) and the current objective (nearest enemy shield gen,
@@ -5673,25 +5791,44 @@ void ASpaceArenaHud::DrawCarrierAssaultFlightHud(
 		const float Throttle = FMath::Clamp(Pawn->GetEffectiveThrottle(), 0.0f, 1.0f);
 		const int32 SpeedMps = FMath::RoundToInt(Pawn->GetLocalVelocityCm().Size() * 0.01f);
 
-		// Vertical throttle ladder ticks
+		// Vertical throttle ladder ticks + turn sweet-spot band (50-70% of cruise speed)
 		const int32 NumTicks = 22;
 		const float FilledTopY = LadderTopY + LadderH * (1.0f - Throttle);
+		const float SweetBottomY = LadderTopY + LadderH * (1.0f - 0.50f);
+		const float SweetTopY = LadderTopY + LadderH * (1.0f - 0.70f);
+		const float SpeedFrac = (Pawn->GetLocalVelocityCm().Size() * 0.01f) / 130.0f;
+		const bool bInSweetSpot = !Pawn->IsBoosting() && SpeedFrac >= 0.50f && SpeedFrac <= 0.70f;
+		const FLinearColor SweetBandCol = bInSweetSpot
+			? FLinearColor(0.24f, 0.96f, 0.56f, 0.42f)
+			: FLinearColor(0.24f, 0.90f, 0.52f, 0.18f);
+		const FLinearColor SweetAccentCol = bInSweetSpot
+			? FLinearColor(0.34f, 1.0f, 0.64f, 0.98f)
+			: FLinearColor(0.26f, 0.88f, 0.54f, 0.65f);
+		DrawRect(SweetBandCol, LadderX - 3.0f * S, SweetTopY, 15.0f * S, SweetBottomY - SweetTopY);
+		DrawLine(LadderX - 3.0f * S, SweetTopY, LadderX + 12.0f * S, SweetTopY, SweetAccentCol, 1.2f * S);
+		DrawLine(LadderX - 3.0f * S, SweetBottomY, LadderX + 12.0f * S, SweetBottomY, SweetAccentCol, 1.2f * S);
+
+		const FLinearColor BarFillCol = bInSweetSpot ? SweetAccentCol : Mint;
+		const FLinearColor CaretCol = bInSweetSpot ? SweetAccentCol : MintBright;
 		DrawLine(LadderX, LadderTopY, LadderX, LadderTopY + LadderH, MintHair, 1.4f * S);
-		DrawLine(LadderX, FilledTopY, LadderX, LadderTopY + LadderH, Mint, 3.0f * S);
+		DrawLine(LadderX, FilledTopY, LadderX, LadderTopY + LadderH, BarFillCol, 3.0f * S);
 		for (int32 i = 0; i <= NumTicks; ++i)
 		{
 			const float T = static_cast<float>(i) / static_cast<float>(NumTicks);
 			const float Ty = LadderTopY + LadderH * (1.0f - T);
 			const bool bMajor = (i % 5 == 0);
 			const float Tw = bMajor ? 10.0f * S : 5.5f * S;
-			DrawLine(LadderX + 2.0f * S, Ty, LadderX + 2.0f * S + Tw, Ty, (T <= Throttle + 0.01f) ? Mint : MintHair, bMajor ? 1.5f * S : 1.0f * S);
+			const FLinearColor TickCol = (T <= Throttle + 0.01f)
+				? BarFillCol
+				: ((T >= 0.49f && T <= 0.71f) ? SweetAccentCol : MintHair);
+			DrawLine(LadderX + 2.0f * S, Ty, LadderX + 2.0f * S + Tw, Ty, TickCol, bMajor ? 1.5f * S : 1.0f * S);
 		}
 
 		// Right-pointing caret at current throttle
 		const float CaretX = LadderX - 10.0f * S;
-		DrawLine(CaretX, FilledTopY - 4.5f * S, CaretX + 6.5f * S, FilledTopY, MintBright, 1.8f * S);
-		DrawLine(CaretX, FilledTopY + 4.5f * S, CaretX + 6.5f * S, FilledTopY, MintBright, 1.8f * S);
-		DrawLine(CaretX, FilledTopY - 4.5f * S, CaretX, FilledTopY + 4.5f * S, MintBright, 1.6f * S);
+		DrawLine(CaretX, FilledTopY - 4.5f * S, CaretX + 6.5f * S, FilledTopY, CaretCol, 1.8f * S);
+		DrawLine(CaretX, FilledTopY + 4.5f * S, CaretX + 6.5f * S, FilledTopY, CaretCol, 1.8f * S);
+		DrawLine(CaretX, FilledTopY - 4.5f * S, CaretX, FilledTopY + 4.5f * S, CaretCol, 1.6f * S);
 
 		// Big speed readout + M/S
 		const float TextRightX = LadderX - 22.0f * S;
@@ -6243,16 +6380,17 @@ bool FSpaceArenaHudCarrierCutawayAndLabelsTest::RunTest(const FString&)
 		const FCarrierCutawayState State = BuildCarrierCutawayState(true, EmptySubs, -1, 999, 1.0f, true, 6, false);
 		TestEqual(TEXT("Empty cutaway has 0 nodes"), State.Nodes.Num(), 0);
 		TestEqual(TEXT("Empty cutaway CoreNodeIndex is -1"), State.CoreNodeIndex, -1);
-		TestEqual(TEXT("Empty cutaway TurTotal defaults to 6"), State.TurTotal, 6);
+		TestEqual(TEXT("Empty cutaway TurTotal defaults to 12"), State.TurTotal, 12);
 		TestEqual(TEXT("Empty cutaway EngTotal defaults to 4"), State.EngTotal, 4);
 		TestEqual(TEXT("Empty cutaway ShdTotal defaults to 2"), State.ShdTotal, 2);
+		TestTrue(TEXT("Empty cutaway defaults shields up (fail-closed)"), State.bShieldsUp);
 		TestFalse(TEXT("Core stays locked on empty cutaway"), State.bCoreUnlocked);
 		TestFalse(TEXT("No false selection on empty cutaway"), State.bHasSelectedSubsystem);
 		TestFalse(TEXT("No false lock on empty cutaway"), State.bLockActive);
 		TestFalse(TEXT("Footer does not use ANY TARGET ORDER wording"), State.FooterText.Contains(TEXT("ANY TARGET ORDER")));
 	}
 
-	// 2. Aurora (team 1): 2 ShieldGen, 6 Turrets (4 dorsal + 2 ventral), 4 Engines, 1 locked Core -> 12 outer
+	// 2. Aurora (team 1): 2 ShieldGen, 12 Turrets (4 deck + 2 ventral + 4 flank + 2 stern), 4 Engines, 1 locked Core -> 18 outer
 	{
 		const FTransform AuroraXf(FRotator(0.0, SpaceArenaAssault::CarrierYawDeg(1), 0.0), SpaceArenaAssault::CarrierOriginCm(1));
 		auto AuroraPos = [&](double Xm, double Ym, double Zm)
@@ -6269,6 +6407,12 @@ bool FSpaceArenaHudCarrierCutawayAndLabelsTest::RunTest(const FString&)
 		Subs.Add(MakeSub(111, Turret,    true,  350.0f, 350.0f, AuroraPos( 120.0,   60.0,  140.0))); // dorsal alive
 		Subs.Add(MakeSub(112, Turret,    true,  350.0f, 350.0f, AuroraPos(-100.0,  -55.0, -110.0))); // ventral alive
 		Subs.Add(MakeSub(113, Turret,    false,   0.0f, 350.0f, AuroraPos( 200.0,   55.0, -110.0))); // ventral dead
+		Subs.Add(MakeSub(114, Turret,    true,  350.0f, 350.0f, AuroraPos(-200.0, -180.0,   20.0))); // flank -Y
+		Subs.Add(MakeSub(115, Turret,    true,  350.0f, 350.0f, AuroraPos(-200.0,  180.0,   20.0))); // flank +Y
+		Subs.Add(MakeSub(116, Turret,    true,  350.0f, 350.0f, AuroraPos( 220.0, -175.0,   20.0))); // flank -Y
+		Subs.Add(MakeSub(117, Turret,    true,  350.0f, 350.0f, AuroraPos( 220.0,  175.0,   20.0))); // flank +Y
+		Subs.Add(MakeSub(118, Turret,    true,  350.0f, 350.0f, AuroraPos(-1320.0, -90.0,   50.0))); // stern -Y
+		Subs.Add(MakeSub(119, Turret,    true,  350.0f, 350.0f, AuroraPos(-1320.0,  90.0,   50.0))); // stern +Y
 		Subs.Add(MakeSub(105, Engine,    true,  500.0f, 500.0f, AuroraPos(-1350.0, -170.0,   30.0)));
 		Subs.Add(MakeSub(106, Engine,    true,  350.0f, 500.0f, AuroraPos(-1350.0,  -60.0,   30.0)));
 		Subs.Add(MakeSub(107, Engine,    false,   0.0f, 500.0f, AuroraPos(-1350.0,   60.0,  -30.0)));
@@ -6276,33 +6420,44 @@ bool FSpaceArenaHudCarrierCutawayAndLabelsTest::RunTest(const FString&)
 		Subs.Add(MakeSub(109, Core,      true, 2800.0f, 2800.0f, AuroraPos(0.0, 0.0, 0.0)));
 
 		const FCarrierCutawayState FighterLocked = BuildCarrierCutawayState(false, Subs, -1, 555, 1.0f, true, 6, false);
-		TestEqual(TEXT("Aurora OuterSeenCount == 12"), FighterLocked.OuterSeenCount, 12);
-		TestEqual(TEXT("Aurora OuterAliveCount == 9"), FighterLocked.OuterAliveCount, 9);
-		TestEqual(TEXT("Aurora TurTotal == 6"), FighterLocked.TurTotal, 6);
-		TestEqual(TEXT("Aurora TurAlive == 4"), FighterLocked.TurAlive, 4);
+		TestEqual(TEXT("Aurora OuterSeenCount == 18"), FighterLocked.OuterSeenCount, 18);
+		TestEqual(TEXT("Aurora OuterAliveCount == 15"), FighterLocked.OuterAliveCount, 15);
+		TestEqual(TEXT("Aurora TurTotal == 12"), FighterLocked.TurTotal, 12);
+		TestEqual(TEXT("Aurora TurAlive == 10"), FighterLocked.TurAlive, 10);
 		TestEqual(TEXT("Aurora EngTotal == 4"), FighterLocked.EngTotal, 4);
 		TestEqual(TEXT("Aurora EngAlive == 3"), FighterLocked.EngAlive, 3);
 		TestEqual(TEXT("Aurora ShdTotal == 2"), FighterLocked.ShdTotal, 2);
 		TestEqual(TEXT("Aurora ShdAlive == 2"), FighterLocked.ShdAlive, 2);
-		TestFalse(TEXT("Core stays locked while 9/12 outer subsystems alive"), FighterLocked.bCoreUnlocked);
+		TestTrue(TEXT("Shields up while ShieldGens alive"), FighterLocked.bShieldsUp);
+		TestFalse(TEXT("Core stays locked while shields and engines alive"), FighterLocked.bCoreUnlocked);
 		TestTrue(TEXT("CoreNodeIndex valid"), FighterLocked.CoreNodeIndex >= 0);
 		TestEqual(TEXT("Core is Locked"), static_cast<uint8>(FighterLocked.Nodes[FighterLocked.CoreNodeIndex].State), static_cast<uint8>(ECarrierCutawayNodeState::Locked));
 		TestFalse(TEXT("Fighter lock never selects cutaway node"), FighterLocked.bHasSelectedSubsystem);
 
-		// Verify local-frame bbox UV projection: dorsal turret projects above ventral turret; stern engine near left edge
+		// Verify local-frame bbox UV projection, SHIELDED state, and ±lateral separation for flank pairs
 		float DorsalV = 1.0f, VentralV = 0.0f, EngineU = 1.0f;
+		FVector2D FlankNegUv = FVector2D::ZeroVector, FlankPosUv = FVector2D::ZeroVector;
+		ECarrierCutawayNodeState Turret104State = ECarrierCutawayNodeState::Unknown;
+		ECarrierCutawayNodeState Shield101State = ECarrierCutawayNodeState::Unknown;
 		for (const FCarrierCutawayNode& N : FighterLocked.Nodes)
 		{
-			if (N.EntityId == 104) DorsalV = N.SpriteUv.Y;
+			if (N.EntityId == 101) Shield101State = N.State;
+			if (N.EntityId == 104) { DorsalV = N.SpriteUv.Y; Turret104State = N.State; }
 			if (N.EntityId == 112) VentralV = N.SpriteUv.Y;
+			if (N.EntityId == 114) FlankNegUv = N.SpriteUv;
+			if (N.EntityId == 115) FlankPosUv = N.SpriteUv;
 			if (N.EntityId == 105) EngineU = N.SpriteUv.X;
 		}
+		TestEqual(TEXT("ShieldGen stays Alive while shields up"), static_cast<uint8>(Shield101State), static_cast<uint8>(ECarrierCutawayNodeState::Alive));
+		TestEqual(TEXT("Turret is Shielded while ShieldGen alive"), static_cast<uint8>(Turret104State), static_cast<uint8>(ECarrierCutawayNodeState::Shielded));
 		TestTrue(TEXT("Dorsal turret projects above ventral turret (smaller V)"), DorsalV < VentralV);
 		TestTrue(TEXT("Stern engine projects near left edge (U < 0.10)"), EngineU < 0.10f);
+		TestTrue(TEXT("Flank ±Y turret pair is separated in cutaway UV"), FMath::Abs(FlankNegUv.Y - FlankPosUv.Y) >= 0.05f);
 
-		// Selecting live Engine 106 shows individual HP 350/500
+		// Selecting shielded Engine 106 shows SHIELDED + individual HP 350/500
 		const FCarrierCutawayState EngSelected = BuildCarrierCutawayState(false, Subs, 106, 106, 1.0f, true, 6, false);
-		TestTrue(TEXT("Live Engine selected"), EngSelected.bHasSelectedSubsystem);
+		TestTrue(TEXT("Shielded Engine selected"), EngSelected.bHasSelectedSubsystem);
+		TestTrue(TEXT("SelectedSummaryText includes SHIELDED"), EngSelected.SelectedSummaryText.Contains(TEXT("SHIELDED")));
 		TestTrue(TEXT("SelectedSummaryText includes 350/500 HP"), EngSelected.SelectedSummaryText.Contains(TEXT("350/500 HP")));
 
 		// Selecting dead subsystem 103 or locked Core 109 never marks selected
@@ -6312,7 +6467,7 @@ bool FSpaceArenaHudCarrierCutawayAndLabelsTest::RunTest(const FString&)
 		TestFalse(TEXT("Locked Core cannot be selected"), LockedCoreSelected.bHasSelectedSubsystem);
 	}
 
-	// 3. Bastion (team 2): all 12 external subsystems dead -> Core unlocks (2800 HP), Core selectable
+	// 3. Bastion (team 2): all ShieldGens + Engines dead while turrets remain alive -> Core unlocks (turrets optional)
 	{
 		const FTransform BastionXf(FRotator(0.0, SpaceArenaAssault::CarrierYawDeg(2), 0.0), SpaceArenaAssault::CarrierOriginCm(2));
 		auto BastionPos = [&](double Xm, double Ym, double Zm)
@@ -6323,12 +6478,8 @@ bool FSpaceArenaHudCarrierCutawayAndLabelsTest::RunTest(const FString&)
 		TArray<FDisplayedRemoteShip> Subs;
 		Subs.Add(MakeSub(201, ShieldGen, false, 0.0f, 600.0f, BastionPos(-100.0,   3.0,  200.0)));
 		Subs.Add(MakeSub(202, ShieldGen, false, 0.0f, 600.0f, BastionPos( 600.0,   7.0,  200.0)));
-		Subs.Add(MakeSub(203, Turret,    false, 0.0f, 350.0f, BastionPos(-420.0, -70.0,  240.0)));
-		Subs.Add(MakeSub(204, Turret,    false, 0.0f, 350.0f, BastionPos(-420.0,  70.0,  240.0)));
-		Subs.Add(MakeSub(210, Turret,    false, 0.0f, 350.0f, BastionPos( 180.0, -70.0,  220.0)));
-		Subs.Add(MakeSub(211, Turret,    false, 0.0f, 350.0f, BastionPos( 180.0,  70.0,  220.0)));
-		Subs.Add(MakeSub(212, Turret,    false, 0.0f, 350.0f, BastionPos(-120.0, -50.0,  -90.0)));
-		Subs.Add(MakeSub(213, Turret,    false, 0.0f, 350.0f, BastionPos( 260.0,  50.0,  -90.0)));
+		Subs.Add(MakeSub(203, Turret,    true, 350.0f, 350.0f, BastionPos(-420.0, -70.0,  240.0)));
+		Subs.Add(MakeSub(204, Turret,    true, 350.0f, 350.0f, BastionPos(-420.0,  70.0,  240.0)));
 		Subs.Add(MakeSub(205, Engine,    false, 0.0f, 500.0f, BastionPos(-1420.0, -70.0,  62.0)));
 		Subs.Add(MakeSub(206, Engine,    false, 0.0f, 500.0f, BastionPos(-1420.0, -70.0, -18.0)));
 		Subs.Add(MakeSub(207, Engine,    false, 0.0f, 500.0f, BastionPos(-1420.0,  70.0,  62.0)));
@@ -6336,7 +6487,8 @@ bool FSpaceArenaHudCarrierCutawayAndLabelsTest::RunTest(const FString&)
 		Subs.Add(MakeSub(209, Core,      true, 2100.0f, 2800.0f, BastionPos(0.0, 0.0, 100.0)));
 
 		const FCarrierCutawayState UnlockedIdle = BuildCarrierCutawayState(true, Subs, -1, -1, 0.0f, false, 6, false);
-		TestTrue(TEXT("Bastion Core unlocked once all 12 external dead"), UnlockedIdle.bCoreUnlocked);
+		TestFalse(TEXT("Shields down when all ShieldGens dead"), UnlockedIdle.bShieldsUp);
+		TestTrue(TEXT("Bastion Core unlocks once gens+engines dead even with turrets alive"), UnlockedIdle.bCoreUnlocked);
 		TestEqual(TEXT("Bastion Core state Alive"), static_cast<uint8>(UnlockedIdle.Nodes[UnlockedIdle.CoreNodeIndex].State), static_cast<uint8>(ECarrierCutawayNodeState::Alive));
 		TestEqual(TEXT("Bastion Core HP 2100"), UnlockedIdle.Nodes[UnlockedIdle.CoreNodeIndex].Hp, 2100);
 		TestTrue(TEXT("Unlocked unselected footer says FIRE AT HULL"), UnlockedIdle.FooterText.Contains(TEXT("FIRE AT HULL")));
@@ -6346,16 +6498,20 @@ bool FSpaceArenaHudCarrierCutawayAndLabelsTest::RunTest(const FString&)
 		TestTrue(TEXT("Core selection shows 2100/2800 HP"), CoreSelected.SelectedSummaryText.Contains(TEXT("2100/2800 HP")));
 	}
 
-	// 4. Objective text progression: 12 outer subsystems -> FIRE AT HULL, never hardcoded 8
+	// 4. Objective text progression: Shield Emitters -> Engines -> Core Unlocked
 	{
-		const FString PreRep = FormatCarrierObjectiveText(0, false);
+		const FString PreRep = FormatCarrierObjectiveText(0, 0, false);
 		TestFalse(TEXT("Pre-replication objective never prematurely says FIRE AT HULL"), PreRep.Contains(TEXT("FIRE AT HULL")));
+		TestTrue(TEXT("Pre-replication objective prompts SHIELD EMITTERS"), PreRep.Contains(TEXT("SHIELD EMITTERS")));
 
-		const FString MidProg = FormatCarrierObjectiveText(3, false);
-		TestTrue(TEXT("Mid-progress objective shows 9/12"), MidProg.Contains(TEXT("9/12")));
-		TestTrue(TEXT("Mid-progress objective shows 3 REMAINING"), MidProg.Contains(TEXT("3 REMAINING")));
+		const FString ShieldStage = FormatCarrierObjectiveText(2, 4, false);
+		TestTrue(TEXT("Shield stage says DESTROY SHIELD EMITTERS"), ShieldStage.Contains(TEXT("DESTROY SHIELD EMITTERS")));
 
-		const FString Unlocked = FormatCarrierObjectiveText(0, true);
+		const FString EngineStage = FormatCarrierObjectiveText(0, 3, false);
+		TestTrue(TEXT("Engine stage says DESTROY ENGINES"), EngineStage.Contains(TEXT("DESTROY ENGINES")));
+		TestTrue(TEXT("Engine stage says CORE LOCKED"), EngineStage.Contains(TEXT("CORE LOCKED")));
+
+		const FString Unlocked = FormatCarrierObjectiveText(0, 0, true);
 		TestTrue(TEXT("Unlocked objective says FIRE AT HULL"), Unlocked.Contains(TEXT("FIRE AT HULL")));
 	}
 

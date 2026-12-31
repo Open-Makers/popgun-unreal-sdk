@@ -204,6 +204,13 @@ bool FPopgunNativeApi::Load(const FString& PluginBaseDir)
 		UE_LOG(LogPopgunSDK, Warning, TEXT("popgun_ffi has no popgun_space_carrier_raycast export; carrier hull raycasts disabled."));
 	}
 
+	space_subsystem_mount_normal = reinterpret_cast<popgun_space_subsystem_mount_normal_fn>(
+		FPlatformProcess::GetDllExport(DllHandle, TEXT("popgun_space_subsystem_mount_normal")));
+	if (space_subsystem_mount_normal == nullptr)
+	{
+		UE_LOG(LogPopgunSDK, Warning, TEXT("popgun_ffi has no popgun_space_subsystem_mount_normal export; falling back to heuristic subsystem normals."));
+	}
+
 	client_set_space_shield_cmd = reinterpret_cast<popgun_client_set_space_shield_cmd_fn>(
 		FPlatformProcess::GetDllExport(DllHandle, TEXT("popgun_client_set_space_shield_cmd")));
 	if (client_set_space_shield_cmd == nullptr)
@@ -339,6 +346,7 @@ void FPopgunNativeApi::ResetPointers()
 	space_carrier_contact = nullptr;
 	space_can_request_dock = nullptr;
 	space_carrier_raycast = nullptr;
+	space_subsystem_mount_normal = nullptr;
 	client_send_moba_command = nullptr;
 	client_get_moba_hud = nullptr;
 	client_set_space_shield_cmd = nullptr;

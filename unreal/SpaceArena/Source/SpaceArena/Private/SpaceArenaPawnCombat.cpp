@@ -154,29 +154,55 @@ namespace
 		return EntityKind == SpaceArenaAssault::Core && !bCoreUnlocked;
 	}
 
+	// Computes the Carriers hitscan aim-assist cone half-angle in degrees.
+	// BotDifficultyIndex: 0 = Easy (5 deg cap for bots/subsystems), 1+ = Medium/Hard (3 deg cap).
+	// Human-controlled ships are capped at 1.5 deg.
+	float ComputeCarriersAimAssistConeDeg(
+		float TargetRadiusCm,
+		float DistanceCm,
+		bool bIsBotOrSubsystem,
+		int32 InBotDifficultyIndex
+	)
+	{
+		const float CapDeg = !bIsBotOrSubsystem
+			? 1.5f
+			: ((InBotDifficultyIndex == 0) ? 5.0f : 3.0f);
+		if (DistanceCm <= 1.0f || TargetRadiusCm <= 0.0f)
+		{
+			return CapDeg;
+		}
+		const float AngularRadiusDeg = FMath::RadiansToDegrees(FMath::Atan(TargetRadiusCm / DistanceCm));
+		return FMath::Clamp(1.5f * AngularRadiusDeg, 1.0f, CapDeg);
+	}
+
 	FVector ComputeOuterSubsystemLosEnd(
 		int32 EntityKind,
 		const FVector& TargetPosCm,
 		const FVector& ActorForwardDir,
 		double CarrierOriginZCm = 0.0,
-		int32 Team = 1
+		int32 Team = 1,
+		const FVector* CachedMountNormalUe = nullptr
 	)
 	{
 		FVector OutwardDir = FVector::UpVector;
-		if (EntityKind == SpaceArenaAssault::Engine)
+		if (CachedMountNormalUe && IsFiniteVector(*CachedMountNormalUe) && !CachedMountNormalUe->IsNearlyZero())
+		{
+			OutwardDir = CachedMountNormalUe->GetSafeNormal();
+		}
+		else if (EntityKind == SpaceArenaAssault::Engine)
 		{
 			const FVector SafeFwd = IsFiniteVector(ActorForwardDir)
 				? ActorForwardDir.GetSafeNormal()
 				: FVector::ZeroVector;
 			OutwardDir = !SafeFwd.IsNearlyZero() ? SafeFwd : FVector::ForwardVector;
 		}
-		else if (EntityKind == SpaceArenaAssault::ShieldGen)
+		else if (EntityKind == SpaceArenaAssault::ShieldGen || EntityKind == SpaceArenaAssault::Turret)
 		{
-			OutwardDir = SpaceArenaAssault::ShieldGenOutwardNormal(Team, TargetPosCm);
-		}
-		else if (EntityKind == SpaceArenaAssault::Turret && TargetPosCm.Z < CarrierOriginZCm)
-		{
-			OutwardDir = -FVector::UpVector;
+			OutwardDir = SpaceArenaAssault::SubsystemMountNormalUe(EntityKind, Team, TargetPosCm);
+			if (EntityKind == SpaceArenaAssault::Turret && TargetPosCm.Z < CarrierOriginZCm && OutwardDir.Equals(FVector::UpVector))
+			{
+				OutwardDir = -FVector::UpVector;
+			}
 		}
 		return TargetPosCm + OutwardDir * (SpaceArenaAssault::HitRadiusCm(EntityKind) * 0.6f);
 	}
@@ -506,12 +532,70 @@ FVector ASpaceArenaPawn::GetAimConvergenceWorld(float* OutAimRangeCm, bool* bOut
 	const bool bCarriers = IsCarriersAssault();
 	if (bCarriers)
 	{
-		// Independent reticle ray on Carriers: never magnetically snap onto LockedTargetId (e.g., Core when aiming at a generator).
 		bAimMagnetLatched = false;
 		AimMagnetTargetId = 0;
 
 		const FVector RayStart = (!bCockpitView && Camera != nullptr) ? ViewOrigin : MuzzleOrigin;
 		const FVector RayDir = (!bCockpitView && Camera != nullptr) ? ViewDir : GimbalDir;
+
+		// Carriers lasers are server lag-compensated hitscan: snap toward the locked target's
+		// current rendered position (not lead) when within the assist cone and 26 deg server gimbal.
+		if (LockedTargetId >= 0)
+		{
+			if (const FRemoteShipState* LockedState = RemoteShips.Find(LockedTargetId))
+			{
+				const bool bLockedSubsystem = SpaceArenaAssault::IsSubsystem(LockedState->EntityKind);
+				const uint8 LockedTeam = static_cast<uint8>(FMath::Clamp(LockedState->Team, 0, 255));
+				const bool bValidAssistTarget = !LockedState->bIsFriendly
+					&& LockedState->bClientAlive
+					&& LockedState->Actor.IsValid()
+					&& !SpaceArenaAssault::IsProjectile(LockedState->EntityKind)
+					&& LockedState->EntityKind != SpaceArenaAssault::HullSurface
+					&& LockedState->EntityKind != SpaceArenaAssault::Core
+					&& (!bLockedSubsystem || (LockedState->ClientHp > 0.0f && !IsSubsystemImmune(LockedState->EntityKind, LockedTeam)));
+				if (bValidAssistTarget)
+				{
+					const FVector TargetPos = LockedState->Actor->GetActorLocation();
+					if (IsFiniteVector(TargetPos))
+					{
+						const FVector MuzzleToTarget = TargetPos - MuzzleOrigin;
+						const float DistCm = MuzzleToTarget.Size();
+						if (DistCm >= 300.0f && DistCm <= CarriersLaserRangeCm)
+						{
+							const FVector ToTargetDir = MuzzleToTarget / DistCm;
+							const float ServerGimbalCos = FMath::Cos(FMath::DegreesToRadians(26.0f));
+							if (FVector::DotProduct(ShipFwd, ToTargetDir) >= ServerGimbalCos)
+							{
+								const bool bIsBotOrSub = LockedState->bIsBot || bLockedSubsystem;
+								const float ConeDeg = ComputeCarriersAimAssistConeDeg(
+									SpaceArenaAssault::CarriersLaserHitRadiusCm(LockedState->EntityKind),
+									DistCm,
+									bIsBotOrSub,
+									BotDifficultyIndex);
+								const FVector RayToTargetDir = SafeUnitDir(TargetPos - RayStart, RayDir);
+								if (FVector::DotProduct(RayDir, RayToTargetDir) >= FMath::Cos(FMath::DegreesToRadians(ConeDeg)))
+								{
+									if (OutAimRangeCm)
+									{
+										*OutAimRangeCm = DistCm;
+									}
+									if (bOutSnappedToLead)
+									{
+										*bOutSnappedToLead = false;
+									}
+									if (OutSnappedTargetId)
+									{
+										*OutSnappedTargetId = LockedTargetId;
+									}
+									return TargetPos;
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+
 		float BestHitDistCm = CarriersLaserRangeCm;
 		bool bHasRayHit = false;
 
@@ -1558,13 +1642,18 @@ bool ASpaceArenaPawn::IsSelectedTargetMissileLockEligible() const
 	const FVector TargetPos = TargetActor->GetActorLocation();
 	const bool bCarriers = IsCarriersAssault();
 	const bool bSubsystem = SpaceArenaAssault::IsSubsystem(TargetState->EntityKind);
+	const uint8 TargetTeam = static_cast<uint8>(FMath::Clamp(TargetState->Team, 0, 255));
 	if (bSubsystem && (!bCarriers || TargetState->ClientHp <= 0.0f))
+	{
+		return false;
+	}
+	if (bCarriers && bSubsystem && IsSubsystemImmune(TargetState->EntityKind, TargetTeam))
 	{
 		return false;
 	}
 	if (IsProtectedCarrierCoreTarget(
 		TargetState->EntityKind,
-		IsCarrierCoreUnlocked(static_cast<uint8>(FMath::Clamp(TargetState->Team, 0, 255)))))
+		IsCarrierCoreUnlocked(TargetTeam)))
 	{
 		return false;
 	}
@@ -1622,7 +1711,8 @@ bool ASpaceArenaPawn::IsSelectedTargetMissileLockEligible() const
 			TargetPos,
 			TargetActor->GetActorForwardVector(),
 			SpaceArenaAssault::CarrierOriginZCm(TargetState->Team),
-			TargetState->Team)
+			TargetState->Team,
+			&TargetState->Objective.MountNormalUe)
 		: TargetPos;
 
 	if (GameMode)
@@ -3017,6 +3107,37 @@ bool FSpaceArenaMissileLockPawnStaleFireTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Menu preserves navigation selection"), Pawn->GetLockedTargetId(), HostileId);
 
 	TestWorld->DestroyWorld(false);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FSpaceArenaCarriersAimAssistConeTest,
+	"SpaceArena.Combat.CarriersAimAssistCone",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter
+)
+
+bool FSpaceArenaCarriersAimAssistConeTest::RunTest(const FString& Parameters)
+{
+	// Far target clamps to 1.0 deg minimum regardless of cap.
+	TestTrue(TEXT("Far bot clamps to 1.0 deg min"),
+		FMath::IsNearlyEqual(ComputeCarriersAimAssistConeDeg(350.0f, 100000.0f, true, 1), 1.0f, 1e-4f));
+	TestTrue(TEXT("Far human clamps to 1.0 deg min"),
+		FMath::IsNearlyEqual(ComputeCarriersAimAssistConeDeg(350.0f, 100000.0f, false, 0), 1.0f, 1e-4f));
+
+	// Close target clamps to CapDeg: 5.0 Easy bot/sub, 3.0 Medium/Hard bot/sub, 1.5 human.
+	TestTrue(TEXT("Close Easy bot/sub caps at 5.0 deg"),
+		FMath::IsNearlyEqual(ComputeCarriersAimAssistConeDeg(600.0f, 5000.0f, true, 0), 5.0f, 1e-4f));
+	TestTrue(TEXT("Close Medium bot/sub caps at 3.0 deg"),
+		FMath::IsNearlyEqual(ComputeCarriersAimAssistConeDeg(600.0f, 5000.0f, true, 1), 3.0f, 1e-4f));
+	TestTrue(TEXT("Close Hard bot/sub caps at 3.0 deg"),
+		FMath::IsNearlyEqual(ComputeCarriersAimAssistConeDeg(600.0f, 5000.0f, true, 2), 3.0f, 1e-4f));
+	TestTrue(TEXT("Close human ship caps at 1.5 deg even on Easy"),
+		FMath::IsNearlyEqual(ComputeCarriersAimAssistConeDeg(600.0f, 5000.0f, false, 0), 1.5f, 1e-4f));
+
+	// Mid-range target scales with 1.5 * atan(r / d).
+	const float ExpectedMidDeg = 1.5f * FMath::RadiansToDegrees(FMath::Atan(600.0f / 25000.0f));
+	TestTrue(TEXT("Mid-range bot scales with 1.5 * angular radius"),
+		FMath::IsNearlyEqual(ComputeCarriersAimAssistConeDeg(600.0f, 25000.0f, true, 1), ExpectedMidDeg, 1e-4f));
 	return true;
 }
 

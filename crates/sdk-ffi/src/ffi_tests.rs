@@ -565,3 +565,41 @@ fn space_missile_target_and_nose_exports_are_null_safe() {
         popgun_client_destroy(client);
     }
 }
+
+#[cfg(feature = "genre-space")]
+#[test]
+fn space_subsystem_mount_normal_round_trips_both_hulls_and_rejects_miss_or_null() {
+    unsafe {
+        for hull in [
+            rules_space::carriers::Hull::Aurora,
+            rules_space::carriers::Hull::Bastion,
+        ] {
+            let anchors = rules_space::carriers::subsystem_anchors(hull);
+            let (pos, expected) = anchors[rules_space::carriers::ANCHOR_FLANK_TURRETS.start];
+            let mut out = [0.0_f32; 3];
+            assert_eq!(
+                popgun_space_subsystem_mount_normal(pos.x, pos.y, pos.z, out.as_mut_ptr()),
+                1,
+                "{hull:?} flank anchor must match"
+            );
+            let dot = out[0] * expected.x + out[1] * expected.y + out[2] * expected.z;
+            assert!(
+                dot > 0.999,
+                "{hull:?} normal mismatch: got {out:?}, expected {expected:?}"
+            );
+            assert_eq!(
+                popgun_space_subsystem_mount_normal(pos.x, pos.y, pos.z, ptr::null_mut()),
+                0
+            );
+        }
+        let mut out = [0.0_f32; 3];
+        assert_eq!(
+            popgun_space_subsystem_mount_normal(0.0, 0.0, 0.0, out.as_mut_ptr()),
+            0
+        );
+        assert_eq!(
+            popgun_space_subsystem_mount_normal(f32::NAN, 0.0, 0.0, out.as_mut_ptr()),
+            0
+        );
+    }
+}

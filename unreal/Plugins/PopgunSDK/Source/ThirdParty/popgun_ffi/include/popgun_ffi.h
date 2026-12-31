@@ -209,6 +209,11 @@ typedef uint8_t (*popgun_space_carrier_raycast_fn)(
     float *out_hit_xyz,
     float *out_normal_xyz,
     uint8_t *out_team);
+typedef uint8_t (*popgun_space_subsystem_mount_normal_fn)(
+    float x,
+    float y,
+    float z,
+    float *out_normal_xyz);
 typedef uint8_t (*popgun_client_send_moba_command_fn)(
     PopgunClient *client,
     uint8_t cmd_kind,
@@ -291,6 +296,14 @@ uint8_t popgun_space_carrier_raycast(
     float *out_hit_xyz,
     float *out_normal_xyz,
     uint8_t *out_team);
+/* Resolves the mount normal (server axes, unit, 3 floats) of the nearest static carrier outer
+ * subsystem anchor within 10 m of (x, y, z) in server axes. Returns 1 on hit, 0 on miss or
+ * invalid input. Native targets only (absent on wasm32). */
+uint8_t popgun_space_subsystem_mount_normal(
+    float x,
+    float y,
+    float z,
+    float *out_normal_xyz);
 uint8_t popgun_client_send_moba_command(
     PopgunClient *client,
     uint8_t cmd_kind,

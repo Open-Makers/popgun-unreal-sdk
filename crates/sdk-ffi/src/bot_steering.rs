@@ -64,6 +64,7 @@ pub(crate) struct DifficultyProfile {
     pub(crate) fire_cadence: u64,
     pub(crate) burst_shots: u8,
     pub(crate) burst_pause_secs: f32,
+    pub(crate) fire_delay_secs: f32,
 }
 
 impl DifficultyProfile {
@@ -97,6 +98,7 @@ impl DifficultyProfile {
                 fire_cadence: 12,
                 burst_shots: 3,
                 burst_pause_secs: 1.25,
+                fire_delay_secs: 0.0,
             },
             BotDifficulty::Normal => Self {
                 difficulty: d,
@@ -126,6 +128,7 @@ impl DifficultyProfile {
                 fire_cadence: 8,
                 burst_shots: 4,
                 burst_pause_secs: 0.80,
+                fire_delay_secs: 0.0,
             },
             BotDifficulty::Hard => Self {
                 difficulty: d,
@@ -155,6 +158,7 @@ impl DifficultyProfile {
                 fire_cadence: 5,
                 burst_shots: 6,
                 burst_pause_secs: 0.45,
+                fire_delay_secs: 0.0,
             },
         }
     }
@@ -164,6 +168,7 @@ impl DifficultyProfile {
             BotDifficulty::Easy => {
                 self.fire_min_cos = 0.985;
                 self.aim_error_m = 14.0;
+                self.fire_delay_secs = 2.0;
             }
             BotDifficulty::Normal => {
                 self.patrol_speed = 100.0;
@@ -173,6 +178,7 @@ impl DifficultyProfile {
                 self.tail_patience_secs = 5.0;
                 self.stalemate_secs = 7.0;
                 self.aim_error_m = 11.0;
+                self.fire_delay_secs = 1.0;
             }
             BotDifficulty::Hard => {
                 self.patrol_speed = 118.0;
@@ -182,6 +188,7 @@ impl DifficultyProfile {
                 self.tail_patience_secs = 2.5;
                 self.stalemate_secs = 4.5;
                 self.aim_error_m = 7.0;
+                self.fire_delay_secs = 0.0;
             }
         }
         self

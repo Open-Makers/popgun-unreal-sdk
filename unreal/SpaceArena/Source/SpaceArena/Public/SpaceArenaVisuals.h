@@ -101,6 +101,12 @@ public:
 	);
 	// Null when M_FireVolume has not been imported (no opaque fallback for translucent fire)
 	static UMaterialInstanceDynamic* CreateFireVolumeMaterial(UObject* Outer);
+	// Null when M_ShieldOverlay has not been imported (no opaque fallback for carrier shield overlay)
+	static UMaterialInstanceDynamic* CreateShieldOverlayMaterial(
+		UObject* Outer,
+		const FLinearColor& Color = FLinearColor(0.25f, 0.75f, 1.0f),
+		float Intensity = 0.75f
+	);
 	static UMaterialInstanceDynamic* CreateHollowRingMaterial(
 		UObject* Outer,
 		const FLinearColor& Color,

@@ -133,6 +133,29 @@ namespace
 	float CruiseMaxSpeedCm(bool bCarriers) { return bCarriers ? CarriersCruiseMaxSpeedCm : ShipCruiseMaxSpeedCm; }
 	float BoostSpeedMultiplier(bool bCarriers) { return bCarriers ? CarriersBoostSpeedMultiplier : ShipBoostSpeedMultiplier; }
 
+	// Carriers-only turn agility multiplier from speed fraction f = currentSpeed / normalMaxSpeed:
+	// 1.15 in [0.5, 0.7], smoothly down to 1.0 at f <= 0.3 and 0.92 at f >= 1.0.
+	float ComputeCarriersTurnSweetSpotFactor(float SpeedFraction)
+	{
+		if (!FMath::IsFinite(SpeedFraction) || SpeedFraction <= 0.3f)
+		{
+			return 1.0f;
+		}
+		if (SpeedFraction < 0.5f)
+		{
+			return FMath::Lerp(1.0f, 1.15f, (SpeedFraction - 0.3f) / 0.2f);
+		}
+		if (SpeedFraction <= 0.7f)
+		{
+			return 1.15f;
+		}
+		if (SpeedFraction < 1.0f)
+		{
+			return FMath::Lerp(1.15f, 0.92f, (SpeedFraction - 0.7f) / 0.3f);
+		}
+		return 0.92f;
+	}
+
 	// Shaped before both StepPredictedPosition and SetSpaceMoveWorld so prediction stays identical to the server.
 	FVector ShapeCarriersThrust(const FVector& LocalMove, bool bDrift)
 	{
@@ -2289,7 +2312,10 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 		const bool bHoldingS = PC->IsInputKeyDown(EKeys::S);
 		bBoosting = !bLocalDead && !bOwnDocked && !bHoldingS && PC->IsInputKeyDown(EKeys::LeftShift);
 		const bool bBrakeTurn = !bOwnDocked && PC->IsInputKeyDown(EKeys::X);
-		const float MaxTurnDeg = BaseMaxTurnDeg * (bBoosting ? 0.72f : (bBrakeTurn ? 1.28f : 1.0f));
+		const float TurnSweetSpotFactor = IsCarriersAssault()
+			? ComputeCarriersTurnSweetSpotFactor(LocalVelocityCm.Size() / CarriersCruiseMaxSpeedCm)
+			: 1.0f;
+		const float MaxTurnDeg = BaseMaxTurnDeg * (bBoosting ? 0.72f : (bBrakeTurn ? 1.28f : TurnSweetSpotFactor));
 		const bool bAllowSteerInput = bMouseCaptured && bAppForeground && !bLocalDead && !bOwnDocked;
 
 		float RawYawDelta = 0.0f;
@@ -4466,6 +4492,32 @@ bool FSpaceArenaViperCockpitAndChaseRegressionTest::RunTest(const FString& Param
 			AperturePlane->GetRelativeLocation().Equals(InitLoc, 0.0001f));
 	}
 
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FSpaceArenaCarriersTurnSweetSpotTest,
+	"SpaceArena.Carriers.TurnSweetSpot",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter
+)
+
+bool FSpaceArenaCarriersTurnSweetSpotTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+	TestTrue(TEXT("f <= 0.3 stays at 1.0"),
+		FMath::IsNearlyEqual(ComputeCarriersTurnSweetSpotFactor(0.0f), 1.0f, 1e-4f)
+		&& FMath::IsNearlyEqual(ComputeCarriersTurnSweetSpotFactor(0.3f), 1.0f, 1e-4f));
+	TestTrue(TEXT("f = 0.4 ramps halfway to 1.15"),
+		FMath::IsNearlyEqual(ComputeCarriersTurnSweetSpotFactor(0.4f), 1.075f, 1e-4f));
+	TestTrue(TEXT("f in [0.5, 0.7] hits 1.15 peak"),
+		FMath::IsNearlyEqual(ComputeCarriersTurnSweetSpotFactor(0.5f), 1.15f, 1e-4f)
+		&& FMath::IsNearlyEqual(ComputeCarriersTurnSweetSpotFactor(0.6f), 1.15f, 1e-4f)
+		&& FMath::IsNearlyEqual(ComputeCarriersTurnSweetSpotFactor(0.7f), 1.15f, 1e-4f));
+	TestTrue(TEXT("f = 0.85 ramps halfway from 1.15 to 0.92"),
+		FMath::IsNearlyEqual(ComputeCarriersTurnSweetSpotFactor(0.85f), 1.035f, 1e-4f));
+	TestTrue(TEXT("f >= 1.0 clamps to 0.92"),
+		FMath::IsNearlyEqual(ComputeCarriersTurnSweetSpotFactor(1.0f), 0.92f, 1e-4f)
+		&& FMath::IsNearlyEqual(ComputeCarriersTurnSweetSpotFactor(1.5f), 0.92f, 1e-4f));
 	return true;
 }
 

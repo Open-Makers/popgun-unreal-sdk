@@ -18,6 +18,13 @@ use rules_space::{
 
 /// Carriers-map speed cap, equal to `SpaceConfig::carriers().max_speed`.
 const CARRIERS_MAX_SPEED: f32 = 130.0;
+/// Carriers-map boost multiplier, equal to `SpaceConfig::carriers().boost_multiplier`.
+const CARRIERS_BOOST_MULTIPLIER: f32 = 205.0 / 130.0;
+const NORMAL_BOOST_BURST_MAX_SECS: f32 = 2.5;
+const NORMAL_BOOST_COOLDOWN_SECS: f32 = 8.0;
+const HUMAN_ENGAGE_RANGE: f32 = 1500.0;
+const HUMAN_COLLISION_PEEL_DIST: f32 = 55.0;
+const HUMAN_COLLISION_PEEL_SECS: f32 = 0.9;
 const LAUNCH_SPEED: f32 = 120.0;
 const AURORA_LAUNCH_MAX_SECS: f32 = 6.0;
 const BASTION_LAUNCH_SECS: f32 = 1.2;
@@ -73,28 +80,40 @@ fn is_stage1_subsystem(e: DecodedEntity) -> bool {
     )
 }
 
-fn core_is_locked(team: u8, entities: &[DecodedEntity]) -> bool {
+fn shields_are_up(team: u8, entities: &[DecodedEntity]) -> bool {
     entities
         .iter()
-        .any(|e| e.alive && e.team == team && is_stage1_subsystem(*e))
+        .any(|e| e.alive && e.team == team && e.character == KIND_SHIELD_GEN)
+}
+
+fn core_is_locked(team: u8, entities: &[DecodedEntity]) -> bool {
+    entities.iter().any(|e| {
+        e.alive && e.team == team && matches!(e.character, KIND_SHIELD_GEN | KIND_CARRIER_ENGINE)
+    })
+}
+
+fn subsystem_is_immune(target: DecodedEntity, entities: &[DecodedEntity]) -> bool {
+    match target.character {
+        KIND_CARRIER_TURRET | KIND_CARRIER_ENGINE => shields_are_up(target.team, entities),
+        KIND_CARRIER_CORE => core_is_locked(target.team, entities),
+        _ => false,
+    }
+}
+
+fn human_attacker_cap(difficulty: BotDifficulty) -> usize {
+    match difficulty {
+        BotDifficulty::Easy => 1,
+        BotDifficulty::Normal => 2,
+        BotDifficulty::Hard => usize::MAX,
+    }
 }
 
 pub(crate) fn subsystem_outward(target: DecodedEntity) -> [f32; 3] {
-    if is_stage1_subsystem(target) {
-        let pos = [target.x, target.y, target.z];
-        let anchors = rules_space::carriers::subsystem_anchors(hull_of_team(target.team));
-        let best = anchors[..12]
-            .iter()
-            .map(|&(anchor_pos, normal)| {
-                let d = v_sub(pos, anchor_pos.to_array());
-                (v_dot(d, d), normal.to_array())
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0));
-        if let Some((dist_sq, normal)) = best
-            && dist_sq <= 25.0
-        {
-            return normal;
-        }
+    if is_stage1_subsystem(target)
+        && let Some(normal) =
+            rules_space::carriers::outer_mount_normal([target.x, target.y, target.z].into())
+    {
+        return normal.to_array();
     }
     match target.character {
         KIND_CARRIER_ENGINE | KIND_SHIELD_GEN => [target.yaw.cos(), 0.0, target.yaw.sin()],
@@ -199,6 +218,9 @@ pub struct SpaceBotAi {
     obstacles: Vec<rules_space::Obstacle>,
     carriers_map: bool,
     team: u8,
+    boost_burst_secs: f32,
+    boost_cooldown_secs: f32,
+    fire_solution_secs: f32,
 }
 
 impl SpaceBotAi {
@@ -262,6 +284,9 @@ impl SpaceBotAi {
             obstacles: rules_space::default_arena_obstacles(),
             carriers_map: false,
             team: 0,
+            boost_burst_secs: 0.0,
+            boost_cooldown_secs: 0.0,
+            fire_solution_secs: 0.0,
         }
     }
 
@@ -374,7 +399,7 @@ impl SpaceBotAi {
         let damage_drop = self.update_self_kinematics(me, snapshot_tick, tick_hz, profile);
         self.damage_accum += damage_drop;
         let target = if self.carriers_map {
-            self.pick_carrier_target(me, entities)
+            self.pick_carrier_target(me, own_player_id, entities)
         } else {
             self.pick_target(me, own_player_id, entities)
         };
@@ -386,18 +411,25 @@ impl SpaceBotAi {
             self.last_target_tick = None;
             self.prev_target_pos = None;
             self.target_vel = [0.0; 3];
+            self.fire_solution_secs = 0.0;
         }
+
+        let targeting_human =
+            target.is_some_and(|t| own_player_id == Some(t.owner) && t.character <= KIND_BOMBER);
+        let suppress_human_extend =
+            self.carriers_map && self.difficulty != BotDifficulty::Hard && targeting_human;
 
         let me_pos = [me.x, me.y, me.z];
         let plan = if self.carriers_map {
-            self.carrier_plan(me, target, dt, profile)
+            self.carrier_plan(me, target, dt, profile, suppress_human_extend)
         } else {
             None
         };
         let (tail_holding, flank_side) = if plan.is_some() {
             (false, 0.0)
         } else {
-            let tail_holding = self.update_maneuver(me_pos, target, dt, bot_tick, profile);
+            let tail_holding =
+                self.update_maneuver(me_pos, target, dt, bot_tick, profile, suppress_human_extend);
             let flank_side =
                 self.update_flank_stagger(me, target, entities, tail_holding, dt, bot_tick);
             (tail_holding, flank_side)
@@ -412,13 +444,18 @@ impl SpaceBotAi {
         } else {
             0.0
         };
-        let boost_active = plan.as_ref().map_or(
+        let raw_boost = plan.as_ref().map_or(
             profile.allow_boost
                 && self.maneuver == BotManeuver::GetAway
                 && state_elapsed < 0.55
                 && dist_to_target < 135.0,
             |p| p.boost,
         );
+        let boost_active = if self.carriers_map {
+            self.resolve_carriers_boost(raw_boost, dt)
+        } else {
+            raw_boost
+        };
 
         let (target_heading, target_speed) = self.target_heading();
         let aim_error = deterministic_aim_error(self.seed as u32, bot_tick, profile.aim_error_m);
@@ -530,22 +567,32 @@ impl SpaceBotAi {
             dt,
         );
 
-        let speed_rate = if goal_speed < self.cmd_speed {
+        let (effective_goal_speed, effective_max_speed) = if self.carriers_map && boost_active {
+            // Server multiplies thrust by `max_speed * boost_multiplier` when BTN_BOOST is set;
+            // normalize against the boosted cap so commanded speed matches actual speed.
+            (
+                goal_speed * CARRIERS_BOOST_MULTIPLIER,
+                max_speed * CARRIERS_BOOST_MULTIPLIER,
+            )
+        } else {
+            (goal_speed, max_speed)
+        };
+        let speed_rate = if effective_goal_speed < self.cmd_speed {
             profile.speed_accel * 2.2
         } else {
             profile.speed_accel
         };
         let max_delta = speed_rate * dt;
-        let delta_spd = (goal_speed - self.cmd_speed).clamp(-max_delta, max_delta);
-        self.cmd_speed = (self.cmd_speed + delta_spd).clamp(MIN_CMD_SPEED, max_speed);
+        let delta_spd = (effective_goal_speed - self.cmd_speed).clamp(-max_delta, max_delta);
+        self.cmd_speed = (self.cmd_speed + delta_spd).clamp(MIN_CMD_SPEED, effective_max_speed);
 
-        let out_speed = if boost_active {
+        let out_speed = if !self.carriers_map && boost_active {
             self.cmd_speed.min(125.0)
         } else {
             self.cmd_speed
         };
         let desired_vel = v_scale(self.heading, out_speed);
-        let (tx, ty, tz) = velocity_to_thrust_at(desired_vel, max_speed);
+        let (tx, ty, tz) = velocity_to_thrust_at(desired_vel, effective_max_speed);
         let (nose_oct_x, nose_oct_y) = {
             let (ox, oy) = rules_space::encode_aim_oct(self.heading);
             if (ox, oy) == (0, 0) { (1, 0) } else { (ox, oy) }
@@ -607,9 +654,21 @@ impl SpaceBotAi {
 
                 let offensive =
                     matches!(self.maneuver, BotManeuver::Attack | BotManeuver::GetBehind);
-                if offensive
+                let on_solution = offensive
                     && dist <= profile.fire_range
-                    && v_dot(self.heading, dir_to_lead) >= profile.fire_min_cos
+                    && v_dot(self.heading, dir_to_lead) >= profile.fire_min_cos;
+                if profile.fire_delay_secs > 0.0 {
+                    if on_solution {
+                        self.fire_solution_secs =
+                            (self.fire_solution_secs + dt).min(profile.fire_delay_secs);
+                    } else {
+                        self.fire_solution_secs = (self.fire_solution_secs - 2.0 * dt).max(0.0);
+                    }
+                }
+                let fire_ready = profile.fire_delay_secs <= 0.0
+                    || self.fire_solution_secs >= profile.fire_delay_secs - 1e-4;
+                if on_solution
+                    && fire_ready
                     && self.burst_cooldown <= 0.0
                     && (u64::from(bot_tick) + self.seed).is_multiple_of(profile.fire_cadence)
                 {
@@ -656,6 +715,40 @@ impl SpaceBotAi {
         self.turn_fight_timer = 0.0;
     }
 
+    /// Carriers-mode boost policy: Easy never boosts; Normal gets a 2.5 s burst then >= 8 s
+    /// cooldown; Hard is unchanged.
+    fn resolve_carriers_boost(&mut self, raw_boost: bool, dt: f32) -> bool {
+        match self.difficulty {
+            BotDifficulty::Easy => {
+                self.boost_burst_secs = 0.0;
+                self.boost_cooldown_secs = 0.0;
+                false
+            }
+            BotDifficulty::Normal => {
+                if self.boost_cooldown_secs > 0.0 {
+                    self.boost_cooldown_secs = (self.boost_cooldown_secs - dt).max(0.0);
+                    self.boost_burst_secs = 0.0;
+                    return false;
+                }
+                if raw_boost {
+                    if self.boost_burst_secs + dt <= NORMAL_BOOST_BURST_MAX_SECS + 1e-4 {
+                        self.boost_burst_secs += dt;
+                        return true;
+                    }
+                    self.boost_burst_secs = 0.0;
+                    self.boost_cooldown_secs = NORMAL_BOOST_COOLDOWN_SECS;
+                    return false;
+                }
+                if self.boost_burst_secs > 0.0 {
+                    self.boost_burst_secs = 0.0;
+                    self.boost_cooldown_secs = NORMAL_BOOST_COOLDOWN_SECS;
+                }
+                false
+            }
+            BotDifficulty::Hard => raw_boost,
+        }
+    }
+
     /// Carriers-map overrides in priority order: hangar launch, bomber rearm, boost extend,
     /// direct assault on torpedoes/subsystems. `None` leaves the dogfight machine in charge.
     fn carrier_plan(
@@ -664,6 +757,7 @@ impl SpaceBotAi {
         target: Option<DecodedEntity>,
         dt: f32,
         profile: DifficultyProfile,
+        suppress_human_extend: bool,
     ) -> Option<CarrierPlan> {
         let me_pos = [me.x, me.y, me.z];
         self.torpedo_cd = (self.torpedo_cd - dt).max(0.0);
@@ -710,6 +804,12 @@ impl SpaceBotAi {
                 },
                 far,
             ));
+        }
+
+        if suppress_human_extend {
+            self.extend_timer = 0.0;
+            self.turn_fight_timer = 0.0;
+            return None;
         }
 
         if self.extend_timer > 0.0 {
@@ -843,7 +943,7 @@ impl SpaceBotAi {
             }
             return;
         }
-        if target.character == KIND_CARRIER_CORE && core_is_locked(target.team, entities) {
+        if subsystem_is_immune(target, entities) {
             return;
         }
         let me_pos = [me.x, me.y, me.z];
@@ -939,6 +1039,9 @@ impl SpaceBotAi {
         self.pass_side = [0.0; 3];
         self.flank_timer = 0.0;
         self.flank_cooldown = 0.0;
+        self.boost_burst_secs = 0.0;
+        self.boost_cooldown_secs = 0.0;
+        self.fire_solution_secs = 0.0;
         self.launch_if_carriers();
     }
 
@@ -960,6 +1063,9 @@ impl SpaceBotAi {
         self.torpedo_cd = 0.0;
         self.extend_timer = 0.0;
         self.turn_fight_timer = 0.0;
+        self.boost_burst_secs = 0.0;
+        self.boost_cooldown_secs = 0.0;
+        self.fire_solution_secs = 0.0;
         self.prev_pos = Some(me_pos);
         self.vel = [0.0; 3];
         self.ang_vel = [0.0; 3];
@@ -1041,6 +1147,7 @@ impl SpaceBotAi {
             self.tail_timer = 0.0;
             self.flank_timer = 0.0;
             self.flank_cooldown = 0.0;
+            self.fire_solution_secs = 0.0;
             return;
         }
         let snap_dt = match self.last_target_tick {
@@ -1121,10 +1228,13 @@ impl SpaceBotAi {
         best.map(|(_, e)| e)
     }
 
-    /// Carrier Assault targeting: teams decide hostility; humans and bots are treated alike.
+    /// Carrier Assault targeting: Easy/Normal fighters prioritize (1) torpedoes, (2) a nearby
+    /// human player up to the per-difficulty attacker cap, (3) enemy shield generators, then
+    /// existing fighter logic. Bombers and Hard fighters follow shield-stage immunity rules.
     fn pick_carrier_target(
         &self,
         me: DecodedEntity,
+        own_player_id: Option<u32>,
         entities: &[DecodedEntity],
     ) -> Option<DecodedEntity> {
         let me_pos = [me.x, me.y, me.z];
@@ -1141,18 +1251,28 @@ impl SpaceBotAi {
         let nearest = |it: &mut dyn Iterator<Item = DecodedEntity>| {
             it.min_by(|a, b| dist_to(a).total_cmp(&dist_to(b)))
         };
+        let weakest = |it: &mut dyn Iterator<Item = DecodedEntity>| {
+            it.min_by(|a, b| {
+                (dist_to(a) + a.hp + a.shield).total_cmp(&(dist_to(b) + b.hp + b.shield))
+            })
+        };
         let is_ship = |e: &DecodedEntity| e.character <= KIND_BOMBER;
 
         if me.character == KIND_BOMBER {
-            let weakest_stage1 = enemies()
-                .filter(|e| is_stage1_subsystem(*e))
-                .min_by(|a, b| {
-                    (dist_to(a) + a.hp + a.shield).total_cmp(&(dist_to(b) + b.hp + b.shield))
-                });
-            return weakest_stage1
+            return weakest(&mut enemies().filter(|e| e.character == KIND_SHIELD_GEN))
+                .or_else(|| {
+                    weakest(&mut enemies().filter(|e| {
+                        e.character == KIND_CARRIER_ENGINE && !subsystem_is_immune(*e, entities)
+                    }))
+                })
                 .or_else(|| {
                     nearest(&mut enemies().filter(|e| {
                         e.character == KIND_CARRIER_CORE && !core_is_locked(e.team, entities)
+                    }))
+                })
+                .or_else(|| {
+                    weakest(&mut enemies().filter(|e| {
+                        e.character == KIND_CARRIER_TURRET && !subsystem_is_immune(*e, entities)
                     }))
                 })
                 .or_else(|| nearest(&mut enemies().filter(is_ship)));
@@ -1161,16 +1281,61 @@ impl SpaceBotAi {
         if let Some(torpedo) = nearest(&mut enemies().filter(|e| e.character == KIND_TORPEDO)) {
             return Some(torpedo);
         }
+
+        let mut excluded_human_id: Option<u64> = None;
+        if self.difficulty != BotDifficulty::Hard {
+            if let Some(human_owner) = own_player_id
+                && let Some(human) = enemies().find(|e| {
+                    is_ship(e)
+                        && e.owner == human_owner
+                        && dist_to(e) <= HUMAN_ENGAGE_RANGE
+                        && !rules_space::carriers::is_in_team_hangar_zone(
+                            e.team,
+                            [e.x, e.y, e.z].into(),
+                        )
+                })
+            {
+                let human_pos = [human.x, human.y, human.z];
+                let d_me = v_sub(me_pos, human_pos);
+                let my_dist_sq = v_dot(d_me, d_me);
+                let closer_allies = entities
+                    .iter()
+                    .filter(|f| {
+                        f.alive
+                            && f.team == me.team
+                            && f.character == KIND_FIGHTER
+                            && f.id != me.id
+                            && (f.aux & 0b11) == 0
+                            && {
+                                let d = v_sub([f.x, f.y, f.z], human_pos);
+                                let d_sq = v_dot(d, d);
+                                d_sq < my_dist_sq || (d_sq == my_dist_sq && f.id < me.id)
+                            }
+                    })
+                    .count();
+                if closer_allies < human_attacker_cap(self.difficulty) {
+                    return Some(human);
+                }
+                excluded_human_id = Some(human.id);
+            }
+
+            if let Some(shield_gen) =
+                nearest(&mut enemies().filter(|e| e.character == KIND_SHIELD_GEN))
+            {
+                return Some(shield_gen);
+            }
+        }
+
         let near_home = |e: &DecodedEntity| min_home_dist(me.team, [e.x, e.y, e.z]) < 1200.0;
-        if let Some(bomber) =
-            nearest(&mut enemies().filter(|e| e.character == KIND_BOMBER && near_home(e)))
-        {
+        if let Some(bomber) = nearest(&mut enemies().filter(|e| {
+            e.character == KIND_BOMBER && near_home(e) && Some(e.id) != excluded_human_id
+        })) {
             return Some(bomber);
         }
 
         let locked = self
             .tracked_target
-            .and_then(|id| enemies().find(|e| e.id == id));
+            .and_then(|id| enemies().find(|e| e.id == id && Some(e.id) != excluded_human_id));
         if let Some(locked) =
             locked.filter(|e| is_ship(e) && self.target_lock_timer < TARGET_LOCK_SECS)
         {
@@ -1204,11 +1369,21 @@ impl SpaceBotAi {
             dist_to(e) + crowd_penalty - lock_bonus
         };
         let best_ship = enemies()
-            .filter(is_ship)
+            .filter(|e| is_ship(e) && Some(e.id) != excluded_human_id)
             .min_by(|a, b| score(a).total_cmp(&score(b)));
         best_ship
-            .or_else(|| nearest(&mut enemies().filter(|e| e.character == KIND_CARRIER_TURRET)))
-            .or_else(|| nearest(&mut enemies().filter(|e| is_stage1_subsystem(*e))))
+            .or_else(|| nearest(&mut enemies().filter(|e| e.character == KIND_SHIELD_GEN)))
+            .or_else(|| {
+                nearest(&mut enemies().filter(|e| {
+                    e.character == KIND_CARRIER_TURRET && !subsystem_is_immune(*e, entities)
+                }))
+            })
+            .or_else(|| {
+                nearest(
+                    &mut enemies()
+                        .filter(|e| is_stage1_subsystem(*e) && !subsystem_is_immune(*e, entities)),
+                )
+            })
             .or_else(|| {
                 nearest(&mut enemies().filter(|e| {
                     e.character == KIND_CARRIER_CORE && !core_is_locked(e.team, entities)
@@ -1233,6 +1408,7 @@ impl SpaceBotAi {
         dt: f32,
         bot_tick: u32,
         profile: DifficultyProfile,
+        suppress_human_extend: bool,
     ) -> bool {
         let Some(t) = target else {
             self.maneuver = BotManeuver::Patrol;
@@ -1317,11 +1493,21 @@ impl SpaceBotAi {
                         (BotManeuver::Evade, 2.3)
                     }
                 }
-                BotDifficulty::Normal => match seq % 3 {
-                    0 => (BotManeuver::GetAway, 2.6 + dur_roll * 0.4),
-                    1 => (BotManeuver::Evade, 2.9),
-                    _ => (BotManeuver::ContinuousTurn, 2.6),
-                },
+                BotDifficulty::Normal => {
+                    if suppress_human_extend {
+                        if seq.is_multiple_of(2) {
+                            (BotManeuver::Evade, 2.9)
+                        } else {
+                            (BotManeuver::ContinuousTurn, 2.6)
+                        }
+                    } else {
+                        match seq % 3 {
+                            0 => (BotManeuver::GetAway, 2.6 + dur_roll * 0.4),
+                            1 => (BotManeuver::Evade, 2.9),
+                            _ => (BotManeuver::ContinuousTurn, 2.6),
+                        }
+                    }
+                }
                 BotDifficulty::Hard => match seq % 4 {
                     0 | 2 => (BotManeuver::Evade, 3.0),
                     1 => (BotManeuver::GetAway, 2.5 + dur_roll * 0.4),
@@ -1335,7 +1521,11 @@ impl SpaceBotAi {
             return false;
         }
 
-        let close_merge = dist < profile.close_pass_dist && dot_to_target > 0.15;
+        let close_merge = if suppress_human_extend {
+            dist < HUMAN_COLLISION_PEEL_DIST && dot_to_target > 0.15
+        } else {
+            dist < profile.close_pass_dist && dot_to_target > 0.15
+        };
         let collision_risk = dist < 34.0 && !tail_holding;
         let tail_ram_risk = dist < 24.0 && tail_holding;
         let evade_head_on_ram =
@@ -1343,10 +1533,14 @@ impl SpaceBotAi {
         let can_break_close = !matches!(self.maneuver, BotManeuver::GetAway | BotManeuver::Evade)
             || evade_head_on_ram;
         if (close_merge || collision_risk || tail_ram_risk) && can_break_close {
-            let dur = match self.difficulty {
-                BotDifficulty::Easy => 3.3 + dur_roll * 0.4,
-                BotDifficulty::Normal => 2.8 + dur_roll * 0.4,
-                BotDifficulty::Hard => 4.7 + dur_roll * 0.4,
+            let dur = if suppress_human_extend {
+                HUMAN_COLLISION_PEEL_SECS
+            } else {
+                match self.difficulty {
+                    BotDifficulty::Easy => 3.3 + dur_roll * 0.4,
+                    BotDifficulty::Normal => 2.8 + dur_roll * 0.4,
+                    BotDifficulty::Hard => 4.7 + dur_roll * 0.4,
+                }
             };
             self.enter_defensive(BotManeuver::GetAway, me_pos, t_pos, dur, profile);
             return false;
@@ -1356,17 +1550,21 @@ impl SpaceBotAi {
         // trackable before the bot turns back in for a counter-attack.
         if self.maneuver == BotManeuver::GetAway {
             let elapsed = self.state_duration - self.state_timer;
-            let (min_elapsed, exit_dist) = match self.difficulty {
-                BotDifficulty::Easy => (2.8, 280.0),
-                BotDifficulty::Normal => (2.5, 295.0),
-                BotDifficulty::Hard => (3.3, 330.0),
+            let (min_elapsed, exit_dist) = if suppress_human_extend {
+                (0.45, 95.0)
+            } else {
+                match self.difficulty {
+                    BotDifficulty::Easy => (2.8, 280.0),
+                    BotDifficulty::Normal => (2.5, 295.0),
+                    BotDifficulty::Hard => (3.3, 330.0),
+                }
             };
             if elapsed >= min_elapsed && dist > exit_dist {
                 self.state_timer = 0.0;
             }
         }
 
-        if dot_to_target > 0.65 {
+        if suppress_human_extend || dot_to_target > 0.65 {
             self.stalemate_timer = 0.0;
         } else if in_defensive || tail_holding || self.flank_timer > 0.0 {
             // Do not accumulate stalemate while executing a committed break, flank setup, or tail hold.
@@ -1374,7 +1572,8 @@ impl SpaceBotAi {
             self.stalemate_timer += dt;
         }
 
-        if self.stalemate_timer >= profile.stalemate_secs && !in_defensive {
+        if !suppress_human_extend && self.stalemate_timer >= profile.stalemate_secs && !in_defensive
+        {
             let dur = match self.difficulty {
                 BotDifficulty::Easy => 2.6,
                 BotDifficulty::Normal => 2.5,

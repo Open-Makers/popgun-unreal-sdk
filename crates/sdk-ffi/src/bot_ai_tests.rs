@@ -2315,7 +2315,7 @@ fn carriers_stern_engine_los_and_accessible_approach_run() {
     let dt = 1.0 / 30.0;
     let mut max_overlap = 0.0_f32;
     let mut fired_torpedo = false;
-    for tick in 1..=540u32 {
+    for tick in 1..=780u32 {
         let me = mk_unit(1, bot_pos, TEAM_AURORA, KIND_BOMBER);
         let (inp, vert) = ai.step(
             dt,
@@ -2461,7 +2461,7 @@ fn carriers_flank_shield_gen_outward_normal_and_los() {
     let ai = carriers_bot(1);
     for (team, hull) in [(TEAM_AURORA, Hull::Aurora), (TEAM_BASTION, Hull::Bastion)] {
         let anchors = subsystem_anchors(hull);
-        for (idx, &(pos, normal)) in anchors[0..2].iter().enumerate() {
+        for (idx, &(pos, normal)) in anchors.iter().take(2).enumerate() {
             let shield_gen = DecodedEntity {
                 yaw: normal.z.atan2(normal.x),
                 hp: 600.0,
@@ -2698,5 +2698,361 @@ fn carriers_normal_bot_laser_aim_misses_6m_sphere_frequently() {
         miss_rate > 0.25,
         "expected >25% misses on 6 m sphere at 150 m, got {misses}/{shots} ({:.1}%)",
         miss_rate * 100.0
+    );
+}
+
+#[test]
+fn carriers_easy_never_boosts_in_extend_stalemate_or_intercept() {
+    use rules_space::{KIND_BOMBER, KIND_FIGHTER, KIND_SHIELD_GEN, KIND_TORPEDO};
+
+    let dt = 1.0 / 30.0;
+
+    // 1. Torpedo intercept >150 m (would normally request boost=true).
+    let mut ai = carriers_bot(1);
+    ai.clear_launch_phase();
+    let me = mk_unit(1, [0.0, 0.0, 0.0], 1, KIND_FIGHTER);
+    let torp = mk_unit(2, [500.0, 0.0, 0.0], 2, KIND_TORPEDO);
+    for tick in 1..=120u32 {
+        let (inp, _) = ai.step(
+            dt,
+            1,
+            None,
+            BotDifficulty::Easy,
+            tick,
+            30,
+            tick,
+            &[me, torp],
+        );
+        assert_eq!(
+            inp.buttons & BTN_BOOST,
+            0,
+            "Easy carriers bot must never boost on torpedo intercept (tick {tick})"
+        );
+    }
+
+    // 2. Turn-fight stalemate against an enemy fighter.
+    let mut ai = carriers_bot(2);
+    ai.clear_launch_phase();
+    let enemy = mk_unit(2, [0.0, 0.0, 120.0], 2, KIND_FIGHTER);
+    for tick in 1..=360u32 {
+        ai.set_heading([1.0, 0.0, 0.0]);
+        let (inp, _) = ai.step(
+            dt,
+            1,
+            None,
+            BotDifficulty::Easy,
+            tick,
+            30,
+            tick,
+            &[me, enemy],
+        );
+        assert_eq!(
+            inp.buttons & BTN_BOOST,
+            0,
+            "Easy carriers bot must never boost on stalemate extend (tick {tick})"
+        );
+    }
+
+    // 3. Bomber post-pass extend on a close subsystem.
+    let mut ai = carriers_bot(3);
+    ai.clear_launch_phase();
+    let bomber = mk_unit(1, [0.0, 0.0, 0.0], 1, KIND_BOMBER);
+    let shield_gen = mk_unit(2, [100.0, 0.0, 0.0], 2, KIND_SHIELD_GEN);
+    for tick in 1..=180u32 {
+        let (inp, _) = ai.step(
+            dt,
+            1,
+            None,
+            BotDifficulty::Easy,
+            tick,
+            30,
+            tick,
+            &[bomber, shield_gen],
+        );
+        assert_eq!(
+            inp.buttons & BTN_BOOST,
+            0,
+            "Easy carriers bomber must never boost on extend (tick {tick})"
+        );
+    }
+}
+
+#[test]
+fn carriers_normal_boost_burst_and_cooldown_budget() {
+    use rules_space::{KIND_FIGHTER, KIND_TORPEDO};
+
+    let dt = 1.0 / 30.0;
+    let mut ai = carriers_bot(1);
+    ai.clear_launch_phase();
+    let me = mk_unit(1, [0.0, 0.0, 0.0], 1, KIND_FIGHTER);
+    let torp = mk_unit(2, [600.0, 0.0, 0.0], 2, KIND_TORPEDO);
+
+    let mut cur_burst = 0u32;
+    let mut max_burst = 0u32;
+    let mut cur_gap = 0u32;
+    let mut min_gap_between_bursts = u32::MAX;
+    let mut saw_first_burst = false;
+    let mut saw_second_burst = false;
+
+    for tick in 1..=600u32 {
+        let (inp, _) = ai.step(
+            dt,
+            1,
+            None,
+            BotDifficulty::Normal,
+            tick,
+            30,
+            tick,
+            &[me, torp],
+        );
+        let boosted = (inp.buttons & BTN_BOOST) != 0;
+        if boosted {
+            if saw_first_burst && cur_burst == 0 {
+                min_gap_between_bursts = min_gap_between_bursts.min(cur_gap);
+                saw_second_burst = true;
+            }
+            saw_first_burst = true;
+            cur_gap = 0;
+            cur_burst += 1;
+            max_burst = max_burst.max(cur_burst);
+        } else {
+            cur_burst = 0;
+            if saw_first_burst {
+                cur_gap += 1;
+            }
+        }
+    }
+
+    assert!(
+        saw_second_burst,
+        "Normal bot should boost again after cooldown"
+    );
+    assert!(
+        max_burst <= 75,
+        "Normal boost burst must be <= 2.5 s (75 ticks), got {max_burst} ticks"
+    );
+    assert!(
+        min_gap_between_bursts >= 240,
+        "Normal boost cooldown must be >= 8.0 s (240 ticks), got {min_gap_between_bursts} ticks"
+    );
+}
+
+#[test]
+fn carriers_easy_and_normal_target_nearby_human_with_attacker_cap() {
+    use rules_space::{KIND_FIGHTER, KIND_SHIELD_GEN};
+
+    let dt = 1.0 / 30.0;
+    let human = mk_unit(10, [0.0, 0.0, 0.0], 2, KIND_FIGHTER);
+    let shield_gen = mk_unit(20, [400.0, 0.0, 0.0], 2, KIND_SHIELD_GEN);
+    let bot1 = mk_unit(1, [300.0, 0.0, 0.0], 1, KIND_FIGHTER);
+    let bot2 = mk_unit(2, [500.0, 0.0, 0.0], 1, KIND_FIGHTER);
+    let bot3 = mk_unit(3, [700.0, 0.0, 0.0], 1, KIND_FIGHTER);
+    let snap = [bot1, bot2, bot3, human, shield_gen];
+
+    // Easy cap = 1: closest fighter (1) targets human (10), others fall through to shield gen (20).
+    let mut easy_targets = Vec::new();
+    for id in [1u32, 2, 3] {
+        let mut ai = carriers_bot(id);
+        ai.clear_launch_phase();
+        ai.step(dt, id, Some(10), BotDifficulty::Easy, 1, 30, 1, &snap);
+        easy_targets.push(ai.tracked_target());
+    }
+    assert_eq!(easy_targets, vec![Some(10), Some(20), Some(20)]);
+
+    // Normal cap = 2: two closest fighters (1, 2) target human (10), third (3) targets shield gen (20).
+    let mut normal_targets = Vec::new();
+    for id in [1u32, 2, 3] {
+        let mut ai = carriers_bot(id);
+        ai.clear_launch_phase();
+        ai.step(dt, id, Some(10), BotDifficulty::Normal, 1, 30, 1, &snap);
+        normal_targets.push(ai.tracked_target());
+    }
+    assert_eq!(normal_targets, vec![Some(10), Some(10), Some(20)]);
+
+    // Beyond 1.5 km, Easy fighter skips the human and picks the shield gen.
+    let far_human = mk_unit(10, [1900.0, 0.0, 0.0], 2, KIND_FIGHTER);
+    let mut ai = carriers_bot(1);
+    ai.clear_launch_phase();
+    ai.step(
+        dt,
+        1,
+        Some(10),
+        BotDifficulty::Easy,
+        1,
+        30,
+        1,
+        &[bot1, far_human, shield_gen],
+    );
+    assert_eq!(ai.tracked_target(), Some(20));
+}
+
+#[test]
+fn carriers_easy_fire_delay_and_jinking_recovery() {
+    use rules_space::KIND_FIGHTER;
+
+    let dt = 1.0 / 30.0;
+    let me = mk_unit(1, [0.0, 0.0, 0.0], 1, KIND_FIGHTER);
+    let ahead = mk_unit(2, [140.0, 0.0, 0.0], 2, KIND_FIGHTER);
+    let off_nose = mk_unit(2, [0.0, 0.0, 140.0], 2, KIND_FIGHTER);
+
+    // Continuous solution: first shot must not occur before 2.0 s (tick 60).
+    let mut ai = carriers_bot(1);
+    ai.clear_launch_phase();
+    let mut first_shot_tick = None;
+    for tick in 1..=120u32 {
+        ai.set_heading([1.0, 0.0, 0.0]);
+        let (inp, _) = ai.step(
+            dt,
+            1,
+            Some(2),
+            BotDifficulty::Easy,
+            tick,
+            30,
+            tick,
+            &[me, ahead],
+        );
+        if inp.buttons & BTN_FIRE != 0 {
+            first_shot_tick = Some(tick);
+            break;
+        }
+    }
+    let first = first_shot_tick.expect("Easy bot must fire after accumulating 2.0 s solution");
+    assert!(
+        first >= 60,
+        "Easy bot fired too early at tick {first} (< 60 / 2.0 s)"
+    );
+
+    // Jinking target: on-solution for 12 ticks, off-solution for 3 ticks (net +6 ticks per 15-tick
+    // cycle with 2x decay) must still be shot within a bounded time.
+    let mut ai = carriers_bot(1);
+    ai.clear_launch_phase();
+    let mut jink_shot_tick = None;
+    for tick in 1..=240u32 {
+        ai.set_heading([1.0, 0.0, 0.0]);
+        let enemy = if (tick - 1) % 15 < 12 {
+            ahead
+        } else {
+            off_nose
+        };
+        let (inp, _) = ai.step(
+            dt,
+            1,
+            Some(2),
+            BotDifficulty::Easy,
+            tick,
+            30,
+            tick,
+            &[me, enemy],
+        );
+        if inp.buttons & BTN_FIRE != 0 {
+            jink_shot_tick = Some(tick);
+            break;
+        }
+    }
+    assert!(
+        jink_shot_tick.is_some(),
+        "Easy bot must still shoot a jinking target within 8 s despite brief solution drops"
+    );
+}
+
+#[test]
+fn carriers_shield_stage_immunity_and_core_unlock() {
+    use rules_space::{
+        KIND_BOMBER, KIND_CARRIER_CORE, KIND_CARRIER_ENGINE, KIND_CARRIER_TURRET, KIND_FIGHTER,
+        KIND_SHIELD_GEN, TEAM_AURORA, TEAM_BASTION,
+    };
+
+    let dt = 1.0 / 30.0;
+    let fighter = mk_unit(1, [0.0, 0.0, 0.0], TEAM_AURORA, KIND_FIGHTER);
+    let bomber = mk_unit(1, [0.0, 0.0, 0.0], TEAM_AURORA, KIND_BOMBER);
+    // Turret and core are closer than the shield gen and engine so priority must override distance.
+    let turret = mk_unit(10, [200.0, 0.0, 0.0], TEAM_BASTION, KIND_CARRIER_TURRET);
+    let engine = mk_unit(11, [350.0, 0.0, 0.0], TEAM_BASTION, KIND_CARRIER_ENGINE);
+    let shield_gen = mk_unit(12, [500.0, 0.0, 0.0], TEAM_BASTION, KIND_SHIELD_GEN);
+    let core = mk_unit(13, [150.0, 0.0, 0.0], TEAM_BASTION, KIND_CARRIER_CORE);
+
+    // Stage 1: shield gen alive -> both fighter and bomber pick shield gen (12).
+    for (unit, diff) in [
+        (fighter, BotDifficulty::Easy),
+        (fighter, BotDifficulty::Hard),
+        (bomber, BotDifficulty::Normal),
+    ] {
+        let mut ai = carriers_bot(1);
+        ai.clear_launch_phase();
+        ai.step(
+            dt,
+            1,
+            None,
+            diff,
+            1,
+            30,
+            1,
+            &[unit, turret, engine, shield_gen, core],
+        );
+        assert_eq!(
+            ai.tracked_target(),
+            Some(12),
+            "must pick shield gen while any enemy shield gen lives"
+        );
+    }
+
+    // Stage 2: shield gen dead, engine + turret alive -> turret/engine eligible, core still locked.
+    let mut dead_gen = shield_gen;
+    dead_gen.alive = false;
+    let mut f_ai = carriers_bot(1);
+    f_ai.clear_launch_phase();
+    f_ai.step(
+        dt,
+        1,
+        None,
+        BotDifficulty::Normal,
+        1,
+        30,
+        1,
+        &[fighter, turret, engine, dead_gen, core],
+    );
+    assert_eq!(
+        f_ai.tracked_target(),
+        Some(10),
+        "fighter picks turret once shield gens are dead"
+    );
+
+    let mut b_ai = carriers_bot(2);
+    b_ai.clear_launch_phase();
+    b_ai.step(
+        dt,
+        1,
+        None,
+        BotDifficulty::Normal,
+        1,
+        30,
+        1,
+        &[bomber, turret, engine, dead_gen, core],
+    );
+    assert_eq!(
+        b_ai.tracked_target(),
+        Some(11),
+        "bomber picks engine once shield gens are dead"
+    );
+
+    // Stage 3: shield gen AND engine dead, turret still alive -> core unlocks (turrets no longer lock core).
+    let mut dead_engine = engine;
+    dead_engine.alive = false;
+    let mut b_ai = carriers_bot(3);
+    b_ai.clear_launch_phase();
+    b_ai.step(
+        dt,
+        1,
+        None,
+        BotDifficulty::Normal,
+        1,
+        30,
+        1,
+        &[bomber, turret, dead_engine, dead_gen, core],
+    );
+    assert_eq!(
+        b_ai.tracked_target(),
+        Some(13),
+        "bomber must target unlocked core once shield gens and engines are dead, even with turrets alive"
     );
 }
