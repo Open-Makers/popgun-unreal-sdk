@@ -32,7 +32,7 @@ pub struct PopgunEntity {
     pub shot_seq: u8,
     pub weapon: u8,
     pub character: u8,
-    pub _pad: u8,
+    pub aux: u8,
 }
 
 #[repr(C)]

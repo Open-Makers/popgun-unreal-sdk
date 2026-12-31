@@ -101,6 +101,12 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "PopGun|Space")
 	void SetSpaceRoll(float RollRad);
 
+	UFUNCTION(BlueprintCallable, Category = "PopGun|Space")
+	void SetSpaceMissileTarget(int32 OwnerId);
+
+	UFUNCTION(BlueprintCallable, Category = "PopGun|Space")
+	void SetSpaceNose(FVector2D Oct);
+
 	UFUNCTION(BlueprintCallable, Category = "Popgun|MOBA")
 	bool SendMobaMoveTo(FVector TargetWorldCm);
 

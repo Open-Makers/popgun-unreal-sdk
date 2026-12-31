@@ -33,30 +33,24 @@
 #include "Misc/AutomationTest.h"
 #endif
 
+namespace SpaceArenaCarriers
+{
+	bool IsInEitherCarrierHangarCm(const FVector& WorldPosCm);
+}
+
 namespace
 {
 	const TCHAR* ConfigSection = TEXT("SpaceArena");
 
 	constexpr float OutOfBoundsRadiusCm = 300000.0f; // 3000 m
-	constexpr float CarriersOutOfBoundsRadiusCm = 600000.0f; // 6000 m (carriers/v5)
+	constexpr float CarriersOutOfBoundsRadiusCm = 800000.0f; // 8000 m (carriers/v6)
 
-	constexpr float FullDeflectionUeDeltaUnits = 14.0f;
-	constexpr double VirtualStickDeadzone = 0.05;
-	constexpr float SteeringRateTauSec = 0.028f;
-	constexpr float StickRecenterTauSec = 0.14f; // FreeSpace 2-style auto-centering
-	constexpr double VirtualStickCurveExponent = 1.6;
-
-	FVector2D ApplyVirtualStickDeadzone(const FVector2D& RawStick)
-	{
-		const double Mag = RawStick.Size();
-		if (Mag <= VirtualStickDeadzone)
-		{
-			return FVector2D::ZeroVector;
-		}
-		const double Linear = FMath::Min((Mag - VirtualStickDeadzone) / (1.0 - VirtualStickDeadzone), 1.0);
-		const double Remapped = FMath::Pow(Linear, VirtualStickCurveExponent);
-		return (RawStick / Mag) * Remapped;
-	}
+	// Mouse-aim: the mouse moves an aim point inside a cone around the nose; the ship turns to put its nose on it.
+	// The stick is that aim offset normalized to the cone, so it drains to zero as the ship catches up (no centring needed).
+	constexpr float FullDeflectionUeDeltaUnits = 20.0f;
+	constexpr float AimConeDeg = 30.0f;
+	constexpr float AimChaseGainPerSec = 4.5f;
+	constexpr float SteeringRateTauSec = 0.08f;
 
 	constexpr float ShipRollRateDeg = 108.0f;
 
@@ -82,36 +76,38 @@ namespace
 		float MaxTurnDeg
 	)
 	{
-		const double RecenterDecay = FMath::Exp(-SafeDt / StickRecenterTauSec);
-		for (int32 Axis = 0; Axis < 2; ++Axis)
-		{
-			if (StickDelta[Axis] == 0.0)
-			{
-				Stick[Axis] = FMath::Abs(Stick[Axis]) * RecenterDecay < 1e-4 ? 0.0 : Stick[Axis] * RecenterDecay;
-			}
-			else
-			{
-				Stick[Axis] += StickDelta[Axis];
-			}
-		}
+		Stick += StickDelta;
 		const double StickMag = Stick.Size();
 		if (StickMag > 1.0)
 		{
 			Stick /= StickMag;
 		}
 
-		const FVector2D EffectiveStick = ApplyVirtualStickDeadzone(Stick);
-		const float RateAlpha = 1.0f - FMath::Exp(-SafeDt / SteeringRateTauSec);
-		YawRateDeg = FMath::Lerp(YawRateDeg, static_cast<float>(EffectiveStick.X * MaxTurnDeg), RateAlpha);
-		PitchRateDeg = FMath::Lerp(PitchRateDeg, static_cast<float>(EffectiveStick.Y * MaxTurnDeg), RateAlpha);
-
-		if (EffectiveStick.IsNearlyZero() && YawRateDeg * YawRateDeg + PitchRateDeg * PitchRateDeg < 0.0225f)
+		const FVector2D OffsetDeg = Stick * AimConeDeg;
+		FVector2D DesiredRate = OffsetDeg * AimChaseGainPerSec;
+		const double DesiredMag = DesiredRate.Size();
+		if (DesiredMag > MaxTurnDeg)
 		{
-			YawRateDeg = 0.0f;
-			PitchRateDeg = 0.0f;
+			DesiredRate *= MaxTurnDeg / DesiredMag;
 		}
+		const float RateAlpha = 1.0f - FMath::Exp(-SafeDt / SteeringRateTauSec);
+		YawRateDeg = FMath::Lerp(YawRateDeg, static_cast<float>(DesiredRate.X), RateAlpha);
+		PitchRateDeg = FMath::Lerp(PitchRateDeg, static_cast<float>(DesiredRate.Y), RateAlpha);
 
-		return FVector2D(YawRateDeg * SafeDt, PitchRateDeg * SafeDt);
+		// Never turn past the aim point: a step that would overshoot (or runs against it) consumes only the remaining offset
+		auto ClampToOffset = [](float Step, double Remaining)
+		{
+			return (Step * Remaining <= 0.0) ? 0.0f : static_cast<float>(FMath::Sign(Remaining) * FMath::Min(FMath::Abs(static_cast<double>(Step)), FMath::Abs(Remaining)));
+		};
+		const FVector2D Step(ClampToOffset(YawRateDeg * SafeDt, OffsetDeg.X), ClampToOffset(PitchRateDeg * SafeDt, OffsetDeg.Y));
+		if (FMath::IsNearlyZero(Step.X)) { YawRateDeg = 0.0f; }
+		if (FMath::IsNearlyZero(Step.Y)) { PitchRateDeg = 0.0f; }
+		Stick -= Step / AimConeDeg;
+		if (Stick.IsNearlyZero(1e-4))
+		{
+			Stick = FVector2D::ZeroVector;
+		}
+		return Step;
 	}
 
 	constexpr float ShipCruiseMaxSpeedCm = 25000.0f; // 250 m/s (matches rules-space max_speed)
@@ -615,6 +611,7 @@ void ASpaceArenaPawn::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	}
 	PlasmaBoltPool.Reset();
 	ActivePlasmaBoltSlots.Reset();
+	PlasmaImpactPool.Reset();
 	RemoteShips.Empty();
 
 	for (FLaserBoltState& Bolt : ActiveBolts)
@@ -689,6 +686,10 @@ void ASpaceArenaPawn::UnmountMenuWidget()
 void ASpaceArenaPawn::SetMenuVisible(bool bVisible)
 {
 	bMenuVisible = bVisible;
+	if (bMenuVisible)
+	{
+		bShowControlsOverlay = false;
+	}
 	if (MenuWidget.IsValid())
 	{
 		MenuWidget->SetVisibility(bMenuVisible ? EVisibility::Visible : EVisibility::Collapsed);
@@ -841,6 +842,7 @@ void ASpaceArenaPawn::ConnectToServer(const FString& Address)
 		ConfiguredServerAddress = Trimmed;
 	}
 	SaveUserPreferences();
+	KeyHintElapsedSec = 0.0f;
 
 	if (PopgunClient)
 	{
@@ -861,6 +863,12 @@ void ASpaceArenaPawn::DisconnectFromServer()
 	}
 	bHasLocalPosition = false;
 	bWasConnected = false;
+	OwnDockPhase = SpaceArenaDock::DockPhaseNone;
+	bOwnExteriorDockApproach = false;
+	bHasServerDockPose = false;
+	bHasLastOwnServerPos = false;
+	EstimatedOwnServerVelCm = FVector::ZeroVector;
+	OwnGearAlpha = 0.0f;
 	LastLocalReconciledSnapTick = 0;
 	PredictionHistoryHead = 0;
 	PredictionHistoryCount = 0;
@@ -879,11 +887,27 @@ void ASpaceArenaPawn::DisconnectFromServer()
 	PlayerSpawnInvulnTimer = 1.8f;
 	bLocalDead = false;
 	RespawnTimer = 0.0f;
+	KeyHintElapsedSec = 0.0f;
 	CruiseThrottle = 0.0f;
 	EffectiveThrottle = 0.0f;
 	ResetSteeringAndCameraState(true);
 	ResetMissileLock(-1);
 	UpdateCockpitMeshVisibility();
+}
+
+float ASpaceArenaPawn::GetKeyHintAlpha() const
+{
+	constexpr float HoldSec = 50.0f;
+	constexpr float FadeEndSec = 60.0f;
+	if (KeyHintElapsedSec <= HoldSec)
+	{
+		return 1.0f;
+	}
+	if (KeyHintElapsedSec >= FadeEndSec)
+	{
+		return 0.0f;
+	}
+	return 1.0f - (KeyHintElapsedSec - HoldSec) / (FadeEndSec - HoldSec);
 }
 
 void ASpaceArenaPawn::GatherRadarContacts(TArray<FSpaceArenaRadarContact>& OutContacts) const
@@ -1133,8 +1157,123 @@ void ASpaceArenaPawn::ShiftPredictionHistory(const FVector& DeltaCm)
 	}
 }
 
+namespace
+{
+	// 3-strut procedural landing gear (nose + 2 mains) mounted at underside Z=-25 cm.
+	// At full extension (scale Z=1), skid pads sit at Z=-425 cm (ship radius 4.0 m + 0.25 m pad clearance).
+	USceneComponent* BuildLandingGearComponents(
+		AActor* OwnerActor,
+		USceneComponent* ParentComp,
+		const USpaceArenaVisualAssets* VisualAssets
+	)
+	{
+		if (!OwnerActor || !ParentComp || !VisualAssets || !VisualAssets->CylinderMesh || !VisualAssets->CubeMesh)
+		{
+			return nullptr;
+		}
+
+		USceneComponent* GearRoot = NewObject<USceneComponent>(OwnerActor);
+		if (!GearRoot)
+		{
+			return nullptr;
+		}
+		GearRoot->SetMobility(EComponentMobility::Movable);
+		GearRoot->SetupAttachment(ParentComp);
+		GearRoot->SetRelativeLocation(FVector(0.0f, 0.0f, -25.0f));
+		GearRoot->SetRelativeRotation(FRotator::ZeroRotator);
+		GearRoot->SetRelativeScale3D(FVector(1.0f, 1.0f, 0.01f));
+		GearRoot->RegisterComponent();
+
+		const FLinearColor StrutColor(0.20f, 0.23f, 0.28f);
+		const FLinearColor FootColor(0.34f, 0.38f, 0.44f);
+
+		USpaceArenaVisualAssets::CreateColoredMeshComponent(
+			OwnerActor, GearRoot, VisualAssets->CylinderMesh, StrutColor,
+			FVector(0.14f, 0.14f, 4.0f), FRotator::ZeroRotator, FVector(115.0f, 0.0f, -200.0f)
+		);
+		USpaceArenaVisualAssets::CreateColoredMeshComponent(
+			OwnerActor, GearRoot, VisualAssets->CubeMesh, FootColor,
+			FVector(0.48f, 0.36f, 0.08f), FRotator::ZeroRotator, FVector(115.0f, 0.0f, -396.0f)
+		);
+
+		for (const float SideSign : { -1.0f, 1.0f })
+		{
+			const float SideY = SideSign * 115.0f;
+			USpaceArenaVisualAssets::CreateColoredMeshComponent(
+				OwnerActor, GearRoot, VisualAssets->CylinderMesh, StrutColor,
+				FVector(0.16f, 0.16f, 4.0f), FRotator::ZeroRotator, FVector(-75.0f, SideY, -200.0f)
+			);
+			USpaceArenaVisualAssets::CreateColoredMeshComponent(
+				OwnerActor, GearRoot, VisualAssets->CubeMesh, FootColor,
+				FVector(0.64f, 0.40f, 0.08f), FRotator::ZeroRotator, FVector(-75.0f, SideY, -396.0f)
+			);
+		}
+
+		GearRoot->SetVisibility(false, true);
+		return GearRoot;
+	}
+
+	void ApplyLandingGearVisual(USceneComponent* GearRoot, float Alpha, bool bParentVisible)
+	{
+		if (!GearRoot)
+		{
+			return;
+		}
+		const float ClampedAlpha = FMath::Clamp(Alpha, 0.0f, 1.0f);
+		const bool bShowGear = bParentVisible && (ClampedAlpha > 0.01f);
+		GearRoot->SetRelativeScale3D(FVector(1.0f, 1.0f, FMath::Max(0.01f, ClampedAlpha)));
+		GearRoot->SetVisibility(bShowGear, true);
+	}
+}
+
+bool ASpaceArenaPawn::IsInOwnHangar() const
+{
+	if (!IsCarriersAssault() || bLocalDead || !bHasLocalPosition)
+	{
+		return false;
+	}
+	const FVector PosCm = GetActorLocation();
+	return SpaceArenaCarriers::IsInEitherCarrierHangarCm(PosCm)
+		&& SpaceArenaAssault::IsInResupplyZone(LocalTeam, PosCm);
+}
+
+bool ASpaceArenaPawn::CanRequestDock() const
+{
+	if (!IsCarriersAssault() || bLocalDead || !bHasLocalPosition)
+	{
+		return false;
+	}
+	if (OwnDockPhase != SpaceArenaDock::DockPhaseNone)
+	{
+		return true;
+	}
+	const auto CanDockFn = FPopgunNativeApi::Get().space_can_request_dock;
+	if (CanDockFn != nullptr)
+	{
+		const FVector PosCm = GetActorLocation();
+		const PopgunVec3f ServerPos = popgun_ue_to_server_pos_m(PosCm.X, PosCm.Y, PosCm.Z);
+		return CanDockFn(static_cast<uint8>(LocalTeam), ServerPos.x, ServerPos.y, ServerPos.z) == 1;
+	}
+	return IsInOwnHangar();
+}
+
 void ASpaceArenaPawn::RebuildOwnShipVisual()
 {
+	if (USceneComponent* OldGearRoot = OwnLandingGearRoot.Get())
+	{
+		TArray<USceneComponent*> GearChildren;
+		OldGearRoot->GetChildrenComponents(true, GearChildren);
+		for (USceneComponent* Child : GearChildren)
+		{
+			if (Child)
+			{
+				Child->DestroyComponent();
+			}
+		}
+		OldGearRoot->DestroyComponent();
+	}
+	OwnLandingGearRoot.Reset();
+
 	for (UStaticMeshComponent* Comp : HullMeshes)
 	{
 		if (Comp)
@@ -1216,6 +1355,8 @@ void ASpaceArenaPawn::RebuildOwnShipVisual()
 			: nullptr;
 		CockpitMesh->SetStaticMesh(LoadedCockpit);
 	}
+	OwnLandingGearRoot = BuildLandingGearComponents(this, HullRoot, Assets);
+	ApplyLandingGearVisual(OwnLandingGearRoot.Get(), OwnGearAlpha, bMenuVisible || (!bCockpitView && !bLocalDead));
 	UpdateCockpitMeshVisibility();
 }
 
@@ -1341,7 +1482,13 @@ void ASpaceArenaPawn::ApplyMouseCapture(bool bCapture)
 
 FVector2D ASpaceArenaPawn::GetVirtualSteerStick() const
 {
-	return ApplyVirtualStickDeadzone(VirtualSteerStick);
+	return VirtualSteerStick;
+}
+
+FVector ASpaceArenaPawn::GetMouseAimPointWorld() const
+{
+	const FVector LocalDir = FRotator(VirtualSteerStick.Y * AimConeDeg, VirtualSteerStick.X * AimConeDeg, 0.0).Vector();
+	return GetActorLocation() + ShipQuat.RotateVector(LocalDir) * 100000.0;
 }
 
 bool ASpaceArenaPawn::HasLoadedCockpitMesh() const
@@ -1442,6 +1589,7 @@ void ASpaceArenaPawn::ApplyCameraMode(float DeltaSeconds)
 	if (bMenuVisible)
 	{
 		HullRoot->SetVisibility(true, true);
+		ApplyLandingGearVisual(OwnLandingGearRoot.Get(), OwnGearAlpha, true);
 		UpdateCockpitMeshVisibility();
 		return;
 	}
@@ -1477,11 +1625,13 @@ void ASpaceArenaPawn::ApplyCameraMode(float DeltaSeconds)
 		const float Throttle01 = FMath::Clamp(EffectiveThrottle, 0.0f, 1.0f);
 		const float TargetFov = 86.0f + Throttle01 * 3.0f + (bBoosting ? 6.0f : 0.0f);
 		Camera->SetFieldOfView(FMath::FInterpTo(Camera->FieldOfView, TargetFov, FMath::Max(SafeDt, 0.016f), 7.0f));
+		ApplyLandingGearVisual(OwnLandingGearRoot.Get(), OwnGearAlpha, false);
 		UpdateCockpitMeshVisibility();
 	}
 	else
 	{
 		HullRoot->SetVisibility(!bLocalDead, true);
+		ApplyLandingGearVisual(OwnLandingGearRoot.Get(), OwnGearAlpha, !bLocalDead);
 		UpdateCockpitMeshVisibility();
 		if (!ShipVisualQuat.ContainsNaN())
 		{
@@ -1568,7 +1718,7 @@ void ASpaceArenaPawn::CycleTarget(bool bNearestUnderReticle, bool bPlayAudio, Sp
 		return;
 	}
 
-	constexpr float TargetSensorRangeCm = 750000.0f;
+	constexpr float TargetSensorRangeCm = 1200000.0f;
 	UWorld* World = GetWorld();
 	USpaceArenaAudioSubsystem* Audio = World ? USpaceArenaAudioSubsystem::Get(World) : nullptr;
 	const FVector LocalPos = GetActorLocation();
@@ -1768,6 +1918,7 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 	if (bIsConnected && !bWasConnected)
 	{
 		bWasConnected = true;
+		KeyHintElapsedSec = 0.0f;
 		if (GameMode)
 		{
 			GameMode->NotifyServerSessionStarted();
@@ -1782,11 +1933,18 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 	{
 		bWasConnected = false;
 		bHasLocalPosition = false;
+		OwnDockPhase = SpaceArenaDock::DockPhaseNone;
+		bOwnExteriorDockApproach = false;
+		bHasServerDockPose = false;
+		bHasLastOwnServerPos = false;
+		EstimatedOwnServerVelCm = FVector::ZeroVector;
+		OwnGearAlpha = 0.0f;
 		SetMenuVisible(true);
 	}
 	if (GameMode && GameMode->ConsumeCarrierSpawnFacingReset())
 	{
 		// Carriers spawn faces world -Y (Aurora) or toward Aurora (Bastion)
+		KeyHintElapsedSec = 0.0f;
 		ApplyLaunchFacing();
 		LocalVelocityCm = FVector::ZeroVector;
 		ResetSteeringAndCameraState(true);
@@ -1823,18 +1981,7 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 			CameraBoom->bEnableCameraRotationLag = false;
 			CameraBoom->TargetArmLength = 700.0f;
 			CameraBoom->SetWorldRotation(FRotator(-14.0f, MenuOrbitAngleDeg, 0.0f));
-
-			FVector2D ViewportSize(1280.0f, 720.0f);
-			float DpiScale = 1.0f;
-			if (GEngine && GEngine->GameViewport)
-			{
-				GEngine->GameViewport->GetViewportSize(ViewportSize);
-				DpiScale = FMath::Max(GEngine->GameViewport->GetDPIScale(), 0.5f);
-			}
-			// Center ship in the right area uncovered by the 464px left-docked hangar menu
-			const float MenuFrac = FMath::Clamp((464.0f * DpiScale) / FMath::Max(ViewportSize.X, 1.0f), 0.22f, 0.52f);
-			const float HalfFovRad = FMath::DegreesToRadians(Camera->FieldOfView * 0.5f);
-			CameraBoom->SocketOffset = FVector(0.0f, -MenuFrac * 700.0f * FMath::Tan(HalfFovRad), 40.0f);
+			CameraBoom->SocketOffset = FVector(0.0f, 0.0f, 40.0f);
 			Camera->SetRelativeLocation(FVector::ZeroVector);
 		}
 		if (HullRoot)
@@ -1857,6 +2004,11 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 		return;
 	}
 
+	if (!bLocalDead)
+	{
+		KeyHintElapsedSec = FMath::Min(60.0f, KeyHintElapsedSec + SafeDt);
+	}
+
 	bMissileQueuedThisTick = false;
 	bool bShouldFireLasers = false;
 
@@ -1866,6 +2018,10 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 
 	if (PC)
 	{
+		if (PC->WasInputKeyJustPressed(EKeys::F1))
+		{
+			bShowControlsOverlay = !bShowControlsOverlay;
+		}
 		if (PC->WasInputKeyJustPressed(EKeys::Escape))
 		{
 			SetMenuVisible(true);
@@ -1942,28 +2098,41 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 			ToggleMatchTargetSpeed();
 		}
 
-		// FS2-style quadrant shield management (Carriers Assault): Arrow keys transfer to quadrant, Backspace equalizes
+		const bool bOwnDocked = (OwnDockPhase != SpaceArenaDock::DockPhaseNone);
+		const bool bOwnLanded = (OwnDockPhase == SpaceArenaDock::DockPhaseLanded);
+
+		// FS2-style quadrant shield management + hangar dock/launch toggle (Carriers Assault)
 		if (IsCarriersAssault() && PopgunClient && !bLocalDead)
 		{
-			if (PC->WasInputKeyJustPressed(EKeys::Up))
+			if (PC->WasInputKeyJustPressed(EKeys::L))
 			{
-				PopgunClient->SetSpaceShieldCommand(2);
+				if (CanRequestDock())
+				{
+					PopgunClient->SetSpaceShieldCommand(SpaceArenaDock::DockToggleShieldCmd);
+				}
 			}
-			else if (PC->WasInputKeyJustPressed(EKeys::Down))
+			else if (!bOwnDocked)
 			{
-				PopgunClient->SetSpaceShieldCommand(3);
-			}
-			else if (PC->WasInputKeyJustPressed(EKeys::Left))
-			{
-				PopgunClient->SetSpaceShieldCommand(4);
-			}
-			else if (PC->WasInputKeyJustPressed(EKeys::Right))
-			{
-				PopgunClient->SetSpaceShieldCommand(5);
-			}
-			else if (PC->WasInputKeyJustPressed(EKeys::BackSpace))
-			{
-				PopgunClient->SetSpaceShieldCommand(1);
+				if (PC->WasInputKeyJustPressed(EKeys::Up))
+				{
+					PopgunClient->SetSpaceShieldCommand(2);
+				}
+				else if (PC->WasInputKeyJustPressed(EKeys::Down))
+				{
+					PopgunClient->SetSpaceShieldCommand(3);
+				}
+				else if (PC->WasInputKeyJustPressed(EKeys::Left))
+				{
+					PopgunClient->SetSpaceShieldCommand(4);
+				}
+				else if (PC->WasInputKeyJustPressed(EKeys::Right))
+				{
+					PopgunClient->SetSpaceShieldCommand(5);
+				}
+				else if (PC->WasInputKeyJustPressed(EKeys::BackSpace))
+				{
+					PopgunClient->SetSpaceShieldCommand(1);
+				}
 			}
 		}
 
@@ -1973,12 +2142,12 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 			CruiseThrottle = 0.0f;
 		}
 
-		if (PC->WasInputKeyJustPressed(EKeys::MouseScrollUp))
+		if (PC->WasInputKeyJustPressed(EKeys::MouseScrollUp) && (!bOwnDocked || bOwnLanded))
 		{
 			bMatchTargetSpeed = false;
 			CruiseThrottle = FMath::Clamp(CruiseThrottle + 0.10f, 0.0f, 1.0f);
 		}
-		if (PC->WasInputKeyJustPressed(EKeys::MouseScrollDown))
+		if (PC->WasInputKeyJustPressed(EKeys::MouseScrollDown) && (!bOwnDocked || bOwnLanded))
 		{
 			bMatchTargetSpeed = false;
 			CruiseThrottle = FMath::Clamp(CruiseThrottle - 0.10f, 0.0f, 1.0f);
@@ -1987,10 +2156,10 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 		// Persistent normalized unit-disk virtual mouse stick steering
 		const bool bHoldingW = PC->IsInputKeyDown(EKeys::W);
 		const bool bHoldingS = PC->IsInputKeyDown(EKeys::S);
-		bBoosting = !bLocalDead && !bHoldingS && PC->IsInputKeyDown(EKeys::LeftShift);
-		const bool bBrakeTurn = PC->IsInputKeyDown(EKeys::X);
+		bBoosting = !bLocalDead && !bOwnDocked && !bHoldingS && PC->IsInputKeyDown(EKeys::LeftShift);
+		const bool bBrakeTurn = !bOwnDocked && PC->IsInputKeyDown(EKeys::X);
 		const float MaxTurnDeg = BaseMaxTurnDeg * (bBoosting ? 0.72f : (bBrakeTurn ? 1.28f : 1.0f));
-		const bool bAllowSteerInput = bMouseCaptured && bAppForeground && !bLocalDead;
+		const bool bAllowSteerInput = bMouseCaptured && bAppForeground && !bLocalDead && !bOwnDocked;
 
 		float RawYawDelta = 0.0f;
 		float RawPitchDelta = 0.0f;
@@ -2040,7 +2209,7 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 
 		// A / D = FreeSpace 2-style Roll Left / Right around forward axis
 		float RollCmd = 0.0f;
-		if (!bLocalDead)
+		if (!bLocalDead && !bOwnDocked)
 		{
 			if (PC->IsInputKeyDown(EKeys::A))
 			{
@@ -2052,24 +2221,27 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 			}
 		}
 
-		// Q / E = Lateral Strafe Left / Right
-		if (PC->IsInputKeyDown(EKeys::Q))
+		if (!bOwnDocked)
 		{
-			RightCmd -= 1.0f;
-		}
-		if (PC->IsInputKeyDown(EKeys::E))
-		{
-			RightCmd += 1.0f;
-		}
+			// Q / E = Lateral Strafe Left / Right
+			if (PC->IsInputKeyDown(EKeys::Q))
+			{
+				RightCmd -= 1.0f;
+			}
+			if (PC->IsInputKeyDown(EKeys::E))
+			{
+				RightCmd += 1.0f;
+			}
 
-		// Space / LeftControl = Strafe Up / Down
-		if (PC->IsInputKeyDown(EKeys::SpaceBar))
-		{
-			UpCmd += 1.0f;
-		}
-		if (PC->IsInputKeyDown(EKeys::LeftControl))
-		{
-			UpCmd -= 1.0f;
+			// Space / LeftControl = Strafe Up / Down
+			if (PC->IsInputKeyDown(EKeys::SpaceBar))
+			{
+				UpCmd += 1.0f;
+			}
+			if (PC->IsInputKeyDown(EKeys::LeftControl))
+			{
+				UpCmd -= 1.0f;
+			}
 		}
 
 		FVector2D StickDelta = FVector2D::ZeroVector;
@@ -2108,13 +2280,13 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 		// Positive RollCmd (D) banks right wing down: around UE +X forward, -angle rotates +Y right toward -Z down.
 		const FQuat LocalRoll(FVector::ForwardVector, -RollStepRad);
 
+		if (!bOwnDocked)
 		{
 			FQuat NextShipQuat = (ShipQuat * LocalYaw * LocalPitch * LocalRoll).GetNormalized();
 
-			// Horizon auto-level is disabled in Carriers Assault (full 6-DOF FS2 bank) and suspended whenever rolling.
-			const bool bCarriersLayoutMode = GameMode && GameMode->IsCarriersLayout();
+			// Horizon auto-level keeps the ship upright in the arena plane; suspended while A/D roll is active.
 			const bool bRollingActive = !FMath::IsNearlyZero(RollCmd) || (FMath::Abs(SmoothedRollRateDeg) > 0.5f);
-			if (!bCarriersLayoutMode && !bRollingActive)
+			if (!bRollingActive)
 			{
 				const FVector NextFwd = NextShipQuat.GetForwardVector();
 				const FVector NextUp = NextShipQuat.GetUpVector();
@@ -2214,7 +2386,23 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 			}
 		}
 
-		if (GameMode && GameMode->IsCarriersLayout())
+		if (bOwnDocked)
+		{
+			RightCmd = 0.0f;
+			UpCmd = 0.0f;
+			if (bOwnLanded)
+			{
+				// Keep positive throttle-up flowing to the server so raising W/scroll launches from the pad.
+				ForwardCmd = FMath::Max(0.0f, ForwardCmd);
+			}
+			else
+			{
+				ForwardCmd = 0.0f;
+				CruiseThrottle = 0.0f;
+			}
+		}
+
+		if (GameMode && GameMode->IsCarriersLayout() && !bOwnDocked)
 		{
 			const FVector Shaped = ShapeCarriersThrust(FVector(ForwardCmd, RightCmd, UpCmd), PC->IsInputKeyDown(EKeys::LeftAlt));
 			ForwardCmd = Shaped.X;
@@ -2222,7 +2410,7 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 			UpCmd = Shaped.Z;
 		}
 
-		EffectiveThrottle = FMath::FInterpTo(EffectiveThrottle, ForwardCmd, SafeDt, 7.0f);
+		EffectiveThrottle = FMath::FInterpTo(EffectiveThrottle, bOwnDocked ? 0.0f : ForwardCmd, SafeDt, 7.0f);
 
 		if (PopgunClient && !bLocalDead)
 		{
@@ -2237,11 +2425,11 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 				PopgunClient->ClearMoveInput();
 			}
 
-			const bool bFire = (bMouseCaptured && PC->IsInputKeyDown(EKeys::LeftMouseButton)) || PC->IsInputKeyDown(EKeys::F);
-			const bool bMissilePressed =
+			const bool bFire = !bOwnDocked && ((bMouseCaptured && PC->IsInputKeyDown(EKeys::LeftMouseButton)) || PC->IsInputKeyDown(EKeys::F));
+			const bool bMissilePressed = !bOwnDocked && (
 				(bMouseCaptured && PC->WasInputKeyJustPressed(EKeys::RightMouseButton)) ||
-				PC->WasInputKeyJustPressed(EKeys::G);
-			const bool bDrift = PC->IsInputKeyDown(EKeys::LeftAlt);
+				PC->WasInputKeyJustPressed(EKeys::G));
+			const bool bDrift = !bOwnDocked && PC->IsInputKeyDown(EKeys::LeftAlt);
 
 			if (bMissilePressed)
 			{
@@ -2264,6 +2452,25 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 				PopgunClient->SetSpaceRoll(ComputeShipRollRad(ShipQuat));
 			}
 
+			// Replicate ship nose and locked missile target every input tick in all space modes.
+			PopgunClient->SetSpaceNose(SpaceArenaAssault::EncodeAimOctahedral(SafeUnitDir(ShipQuat.GetForwardVector())));
+
+			int32 MissileTargetOwnerId = 0;
+			if (IsMissileLocked())
+			{
+				if (const FRemoteShipState* LockedShip = RemoteShips.Find(LockedTargetId))
+				{
+					const bool bLockableCraft = (LockedShip->EntityKind == SpaceArenaAssault::Fighter
+						|| LockedShip->EntityKind == SpaceArenaAssault::Bomber
+						|| LockedShip->EntityKind == SpaceArenaAssault::Torpedo);
+					if (bLockableCraft && LockedShip->bClientAlive && !LockedShip->bIsFriendly && LockedShip->OwnerId > 0)
+					{
+						MissileTargetOwnerId = static_cast<int32>(LockedShip->OwnerId);
+					}
+				}
+			}
+			PopgunClient->SetSpaceMissileTarget(MissileTargetOwnerId);
+
 			// Suppress shared laser fire while missile aim is latched across the 20 Hz send window so lasers never fire along the latched ordnance vector.
 			const bool bEffectiveFire = bFire && !bMissileAimLatched;
 			PopgunClient->SetFireInput(bEffectiveFire);
@@ -2281,31 +2488,56 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 	// Exact rules-space server physics match for local velocity & RTT-aware position prediction
 	if (bHasLocalPosition && !bLocalDead)
 	{
-		const FVector LocalMove(ForwardCmd, RightCmd, UpCmd);
-		const bool bHasAnyThrust = !LocalMove.IsNearlyZero(0.01f);
-		const bool bCarriers = GameMode && GameMode->IsCarriersLayout();
-		const float MaxSpeedCm = CruiseMaxSpeedCm(bCarriers) * ((bBoosting || OverdriveTimer > 0.0f) ? BoostSpeedMultiplier(bCarriers) : 1.0f);
-		const FVector DesiredWorldVelCm = bHasAnyThrust
-			? (ShipQuat.RotateVector(LocalMove.GetClampedToMaxSize(1.0f)) * MaxSpeedCm)
-			: FVector::ZeroVector;
-		const float Response = bHasAnyThrust ? 6.0f : 4.0f;
-
-		LocalVelocityCm += (DesiredWorldVelCm - LocalVelocityCm) * FMath::Min(1.0f, Response * SafeDt);
-		LocalVelocityCm = LocalVelocityCm.GetClampedToMaxSize(MaxSpeedCm);
-
-		StepPredictedPosition(bCarriers, SimPositionCm, LocalVelocityCm, LocalVelocityCm * SafeDt);
-		VisualCorrectionOffsetCm *= FMath::Exp(-SafeDt * 12.0f);
-		ClampVisualOffsetToHull(bCarriers, SimPositionCm, VisualCorrectionOffsetCm);
-
-		if (World)
+		if (OwnDockPhase != SpaceArenaDock::DockPhaseNone)
 		{
-			RecordPredictionSample(World->GetTimeSeconds(), SimPositionCm);
+			// Server owns position and attitude during Approach / Landed: follow smoothly without client prediction.
+			LocalVelocityCm = FVector::ZeroVector;
+			VisualCorrectionOffsetCm = FVector::ZeroVector;
+			if (bHasServerDockPose && !ServerDockPosCm.ContainsNaN())
+			{
+				if (FVector::DistSquared(SimPositionCm, ServerDockPosCm) > 225000000.0)
+				{
+					SimPositionCm = ServerDockPosCm;
+				}
+				else
+				{
+					SimPositionCm = FMath::VInterpTo(SimPositionCm, ServerDockPosCm, SafeDt, 14.0f);
+				}
+				if (!ServerDockQuat.ContainsNaN())
+				{
+					ShipQuat = FQuat::Slerp(ShipQuat, ServerDockQuat, 1.0f - FMath::Exp(-SafeDt * 10.0f)).GetNormalized();
+				}
+				SetActorLocation(SimPositionCm);
+			}
 		}
-
-		const FVector RenderPosCm = SimPositionCm + VisualCorrectionOffsetCm;
-		if (!RenderPosCm.ContainsNaN())
+		else
 		{
-			SetActorLocation(RenderPosCm);
+			const FVector LocalMove(ForwardCmd, RightCmd, UpCmd);
+			const bool bHasAnyThrust = !LocalMove.IsNearlyZero(0.01f);
+			const bool bCarriers = GameMode && GameMode->IsCarriersLayout();
+			const float MaxSpeedCm = CruiseMaxSpeedCm(bCarriers) * ((bBoosting || OverdriveTimer > 0.0f) ? BoostSpeedMultiplier(bCarriers) : 1.0f);
+			const FVector DesiredWorldVelCm = bHasAnyThrust
+				? (ShipQuat.RotateVector(LocalMove.GetClampedToMaxSize(1.0f)) * MaxSpeedCm)
+				: FVector::ZeroVector;
+			const float Response = bHasAnyThrust ? 6.0f : 4.0f;
+
+			LocalVelocityCm += (DesiredWorldVelCm - LocalVelocityCm) * FMath::Min(1.0f, Response * SafeDt);
+			LocalVelocityCm = LocalVelocityCm.GetClampedToMaxSize(MaxSpeedCm);
+
+			StepPredictedPosition(bCarriers, SimPositionCm, LocalVelocityCm, LocalVelocityCm * SafeDt);
+			VisualCorrectionOffsetCm *= FMath::Exp(-SafeDt * 12.0f);
+			ClampVisualOffsetToHull(bCarriers, SimPositionCm, VisualCorrectionOffsetCm);
+
+			if (World)
+			{
+				RecordPredictionSample(World->GetTimeSeconds(), SimPositionCm);
+			}
+
+			const FVector RenderPosCm = SimPositionCm + VisualCorrectionOffsetCm;
+			if (!RenderPosCm.ContainsNaN())
+			{
+				SetActorLocation(RenderPosCm);
+			}
 		}
 	}
 	else if (bLocalDead)
@@ -2339,6 +2571,8 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 	}
 
 	ReconcileEntities(SafeDt);
+	const uint8 OwnGearPhase = bOwnExteriorDockApproach ? SpaceArenaDock::DockPhaseNone : OwnDockPhase;
+	OwnGearAlpha = SpaceArenaDock::StepLandingGearAlpha(OwnGearAlpha, OwnGearPhase, SafeDt);
 	UpdateLocalThrusterPlumes();
 	UpdateMissileLockAndRack(SafeDt);
 	StepBotVisualFire(SafeDt);
@@ -2374,9 +2608,11 @@ AActor* ASpaceArenaPawn::SpawnRemoteShipActor(
 	const FVector& SpawnLocation,
 	TArray<TWeakObjectPtr<UStaticMeshComponent>>& OutPlumes,
 	TArray<TWeakObjectPtr<UMaterialInstanceDynamic>>& OutPlumeMats,
-	TArray<FVector>& OutExhaustBaseOffsets
+	TArray<FVector>& OutExhaustBaseOffsets,
+	TWeakObjectPtr<USceneComponent>& OutLandingGearRoot
 )
 {
+	OutLandingGearRoot.Reset();
 	UWorld* World = GetWorld();
 	const USpaceArenaVisualAssets* Assets = GetDefault<USpaceArenaVisualAssets>();
 	if (!World || !Assets || SpawnLocation.ContainsNaN())
@@ -2468,6 +2704,7 @@ AActor* ASpaceArenaPawn::SpawnRemoteShipActor(
 	AttachThrusterPlumes(
 		ShipActor, ShipRoot, Exhausts, PlumeColor, OutPlumes, OutPlumeMats, OutExhaustBaseOffsets, bIsRemoteViper
 	);
+	OutLandingGearRoot = BuildLandingGearComponents(ShipActor, ShipRoot, Assets);
 	return ShipActor;
 }
 
@@ -2484,6 +2721,7 @@ void ASpaceArenaPawn::UpdatePlasmaBoltVisual(
 	}
 
 	constexpr int32 MaxPlasmaBoltPoolSize = 96;
+	const bool bNewBolt = !ActivePlasmaBoltSlots.Contains(Entity.Id);
 	int32 SlotIdx = INDEX_NONE;
 	if (const int32* Existing = ActivePlasmaBoltSlots.Find(Entity.Id))
 	{
@@ -2506,8 +2744,186 @@ void ASpaceArenaPawn::UpdatePlasmaBoltVisual(
 				return;
 			}
 			const USpaceArenaVisualAssets* Assets = GetDefault<USpaceArenaVisualAssets>();
-			UStaticMesh* BoltMesh = Assets ? Assets->SphereMesh.Get() : nullptr;
-			if (!BoltMesh)
+			UStaticMesh* CoreMesh = Assets ? Assets->CylinderMesh.Get() : nullptr;
+			UStaticMesh* HaloMesh = Assets ? Assets->SphereMesh.Get() : nullptr;
+			if (!CoreMesh || !HaloMesh)
+			{
+				return;
+			}
+			if (!PlasmaBoltPoolActor.IsValid())
+			{
+				FActorSpawnParameters Params;
+				Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+				AActor* PoolActor = World->SpawnActor<AActor>(AActor::StaticClass(), FVector::ZeroVector, FRotator::ZeroRotator, Params);
+				if (!PoolActor)
+				{
+					return;
+				}
+				USceneComponent* PoolRoot = NewObject<USceneComponent>(PoolActor);
+				PoolActor->SetRootComponent(PoolRoot);
+				PoolRoot->RegisterComponent();
+				PlasmaBoltPoolActor = PoolActor;
+			}
+
+			AActor* PoolActor = PlasmaBoltPoolActor.Get();
+			UStaticMeshComponent* CoreComp = NewObject<UStaticMeshComponent>(PoolActor);
+			CoreComp->SetStaticMesh(CoreMesh);
+			CoreComp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+			CoreComp->SetCastShadow(false);
+			CoreComp->AttachToComponent(PoolActor->GetRootComponent(), FAttachmentTransformRules::KeepWorldTransform);
+			CoreComp->RegisterComponent();
+
+			UStaticMeshComponent* HaloComp = NewObject<UStaticMeshComponent>(PoolActor);
+			HaloComp->SetStaticMesh(HaloMesh);
+			HaloComp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+			HaloComp->SetCastShadow(false);
+			HaloComp->AttachToComponent(PoolActor->GetRootComponent(), FAttachmentTransformRules::KeepWorldTransform);
+			HaloComp->RegisterComponent();
+
+			FPlasmaBoltPoolSlot NewSlot;
+			NewSlot.CoreComponent = CoreComp;
+			NewSlot.CoreMaterial = USpaceArenaVisualAssets::CreateAdditiveGlowMaterial(PoolActor, FLinearColor(0.68f, 0.96f, 1.0f), 6.2f);
+			if (NewSlot.CoreMaterial.IsValid())
+			{
+				CoreComp->SetMaterial(0, NewSlot.CoreMaterial.Get());
+			}
+			NewSlot.HaloComponent = HaloComp;
+			NewSlot.HaloMaterial = USpaceArenaVisualAssets::CreateAdditiveGlowMaterial(PoolActor, FLinearColor(0.28f, 0.88f, 1.0f), 2.1f);
+			if (NewSlot.HaloMaterial.IsValid())
+			{
+				HaloComp->SetMaterial(0, NewSlot.HaloMaterial.Get());
+			}
+			SlotIdx = PlasmaBoltPool.Add(NewSlot);
+		}
+
+		FPlasmaBoltPoolSlot& Assigned = PlasmaBoltPool[SlotIdx];
+		Assigned.EntityId = Entity.Id;
+		Assigned.LastSnapTick = 0;
+		Assigned.TimeSinceSnap = 0.0f;
+		Assigned.LastRenderPosCm = Entity.PositionCm;
+		Assigned.Team = 0;
+		ActivePlasmaBoltSlots.Add(Entity.Id, SlotIdx);
+	}
+
+	FPlasmaBoltPoolSlot& Slot = PlasmaBoltPool[SlotIdx];
+	Slot.bSeenThisFrame = true;
+
+	// Server encodes plasma bolt flight dir as yaw = atan2(sz, sx), pitch = asin(sy);
+	// server-to-UE direction mapping (sx, sy, sz) -> (-sz, sx, sy) yields (-sin(yaw)*cos(pitch), cos(yaw)*cos(pitch), sin(pitch)).
+	const double YawRad = FMath::DegreesToRadians(static_cast<double>(Entity.Rotation.Yaw));
+	const double PitchRad = FMath::DegreesToRadians(static_cast<double>(Entity.Rotation.Pitch));
+	const double CosP = FMath::Cos(PitchRad);
+	FVector DirUe(-FMath::Sin(YawRad) * CosP, FMath::Cos(YawRad) * CosP, FMath::Sin(PitchRad));
+	if (!DirUe.Normalize())
+	{
+		DirUe = FVector::ForwardVector;
+	}
+	if (bNewBolt && Entity.Owner > 0)
+	{
+		const float NowSec = World ? static_cast<float>(World->GetTimeSeconds()) : 0.0f;
+		for (TPair<int64, FRemoteShipState>& Entry : RemoteShips)
+		{
+			FRemoteShipState& Remote = Entry.Value;
+			if (Remote.EntityKind == SpaceArenaAssault::Turret
+				&& Remote.Objective.OwnerId == Entity.Owner)
+			{
+				SpaceArenaAssault::NotifyObjectiveShot(Remote.Objective, DirUe, NowSec);
+				break;
+			}
+		}
+	}
+	const float SpeedCmPerSec = FMath::Max(0.0f, Entity.Hp) * 100.0f;
+	const FVector VelCm = DirUe * SpeedCmPerSec;
+
+	if (Slot.LastSnapTick != CurrentSnapTick || Slot.LastSnapTick == 0)
+	{
+		Slot.SnapPosCm = Entity.PositionCm;
+		Slot.VelocityCm = VelCm;
+		Slot.LastSnapTick = CurrentSnapTick;
+		Slot.TimeSinceSnap = 0.0f;
+	}
+	else
+	{
+		Slot.TimeSinceSnap += SafeDt;
+	}
+
+	if (Slot.Team != Entity.Team)
+	{
+		Slot.Team = Entity.Team;
+		const FLinearColor TeamColor = (Entity.Team == 1)
+			? FLinearColor(0.28f, 0.88f, 1.0f)
+			: FLinearColor(1.0f, 0.40f, 0.12f);
+		const FLinearColor HotCoreColor = FMath::Lerp(TeamColor, FLinearColor::White, 0.55f);
+		if (UMaterialInstanceDynamic* CoreMat = Slot.CoreMaterial.Get())
+		{
+			CoreMat->SetVectorParameterValue(TEXT("Color"), HotCoreColor);
+			CoreMat->SetScalarParameterValue(TEXT("Intensity"), 6.2f);
+		}
+		if (UMaterialInstanceDynamic* HaloMat = Slot.HaloMaterial.Get())
+		{
+			HaloMat->SetVectorParameterValue(TEXT("Color"), TeamColor);
+			HaloMat->SetScalarParameterValue(TEXT("Intensity"), 2.1f);
+		}
+	}
+
+	const FVector RenderPos = Slot.SnapPosCm + Slot.VelocityCm * FMath::Min(Slot.TimeSinceSnap, 0.12f);
+	Slot.LastRenderPosCm = RenderPos;
+
+	// Slim bright streak: ~7 m elongated cylinder core (Z axis aligned to DirUe) + soft outer glow halo.
+	const FQuat StreakQuat = (FRotationMatrix::MakeFromX(DirUe).ToQuat() * FQuat(FRotator(-90.0f, 0.0f, 0.0f))).GetNormalized();
+	if (UStaticMeshComponent* CoreComp = Slot.CoreComponent.Get())
+	{
+		CoreComp->SetWorldLocationAndRotation(RenderPos, StreakQuat);
+		CoreComp->SetWorldScale3D(FVector(0.18f, 0.18f, 7.0f));
+		CoreComp->SetVisibility(true, false);
+	}
+	if (UStaticMeshComponent* HaloComp = Slot.HaloComponent.Get())
+	{
+		HaloComp->SetWorldLocationAndRotation(RenderPos, StreakQuat);
+		HaloComp->SetWorldScale3D(FVector(0.55f, 0.55f, 8.4f));
+		HaloComp->SetVisibility(true, false);
+	}
+}
+
+void ASpaceArenaPawn::SpawnPlasmaImpactFx(
+	UWorld* World,
+	const FVector& HitPosCm,
+	bool bShieldHit,
+	int64 FollowEntityId,
+	bool bFollowLocalPlayer,
+	const FVector& ShipCenterCm
+)
+{
+	if (!World || HitPosCm.ContainsNaN())
+	{
+		return;
+	}
+
+	constexpr int32 MaxPlasmaImpactPoolSize = 24;
+	int32 SlotIdx = INDEX_NONE;
+	float OldestAge = -1.0f;
+	int32 OldestIdx = INDEX_NONE;
+	for (int32 i = 0; i < PlasmaImpactPool.Num(); ++i)
+	{
+		if (!PlasmaImpactPool[i].bActive)
+		{
+			SlotIdx = i;
+			break;
+		}
+		if (PlasmaImpactPool[i].Age > OldestAge)
+		{
+			OldestAge = PlasmaImpactPool[i].Age;
+			OldestIdx = i;
+		}
+	}
+
+	if (SlotIdx == INDEX_NONE)
+	{
+		if (PlasmaImpactPool.Num() < MaxPlasmaImpactPoolSize)
+		{
+			const USpaceArenaVisualAssets* Assets = GetDefault<USpaceArenaVisualAssets>();
+			UStaticMesh* SphereMesh = Assets ? Assets->SphereMesh.Get() : nullptr;
+			if (!SphereMesh)
 			{
 				return;
 			}
@@ -2528,94 +2944,216 @@ void ASpaceArenaPawn::UpdatePlasmaBoltVisual(
 
 			AActor* PoolActor = PlasmaBoltPoolActor.Get();
 			UStaticMeshComponent* Comp = NewObject<UStaticMeshComponent>(PoolActor);
-			Comp->SetStaticMesh(BoltMesh);
+			Comp->SetStaticMesh(SphereMesh);
 			Comp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 			Comp->SetCastShadow(false);
 			Comp->AttachToComponent(PoolActor->GetRootComponent(), FAttachmentTransformRules::KeepWorldTransform);
 			Comp->RegisterComponent();
 
-			FPlasmaBoltPoolSlot NewSlot;
+			FPlasmaImpactPoolSlot NewSlot;
 			NewSlot.Component = Comp;
-			NewSlot.Material = USpaceArenaVisualAssets::CreateAdditiveGlowMaterial(PoolActor, FLinearColor(0.28f, 0.88f, 1.0f), 3.8f);
+			NewSlot.Material = USpaceArenaVisualAssets::CreateAdditiveGlowMaterial(PoolActor, FLinearColor(0.45f, 0.88f, 1.0f), 3.4f);
 			if (NewSlot.Material.IsValid())
 			{
 				Comp->SetMaterial(0, NewSlot.Material.Get());
 			}
-			SlotIdx = PlasmaBoltPool.Add(NewSlot);
+			SlotIdx = PlasmaImpactPool.Add(NewSlot);
 		}
-
-		FPlasmaBoltPoolSlot& Assigned = PlasmaBoltPool[SlotIdx];
-		Assigned.EntityId = Entity.Id;
-		Assigned.LastSnapTick = 0;
-		Assigned.TimeSinceSnap = 0.0f;
-		Assigned.Team = 0;
-		ActivePlasmaBoltSlots.Add(Entity.Id, SlotIdx);
+		else
+		{
+			SlotIdx = OldestIdx;
+		}
 	}
 
-	FPlasmaBoltPoolSlot& Slot = PlasmaBoltPool[SlotIdx];
-	Slot.bSeenThisFrame = true;
-
-	// Server encodes plasma bolt flight dir as yaw = atan2(sz, sx), pitch = asin(sy);
-	// server-to-UE direction mapping (sx, sy, sz) -> (-sz, sx, sy) yields (-sin(yaw)*cos(pitch), cos(yaw)*cos(pitch), sin(pitch)).
-	const double YawRad = FMath::DegreesToRadians(static_cast<double>(Entity.Rotation.Yaw));
-	const double PitchRad = FMath::DegreesToRadians(static_cast<double>(Entity.Rotation.Pitch));
-	const double CosP = FMath::Cos(PitchRad);
-	FVector DirUe(-FMath::Sin(YawRad) * CosP, FMath::Cos(YawRad) * CosP, FMath::Sin(PitchRad));
-	if (!DirUe.Normalize())
+	if (SlotIdx == INDEX_NONE)
 	{
-		DirUe = FVector::ForwardVector;
+		return;
 	}
-	const float SpeedCmPerSec = FMath::Max(0.0f, Entity.Hp) * 100.0f;
-	const FVector VelCm = DirUe * SpeedCmPerSec;
 
-	if (Slot.LastSnapTick != CurrentSnapTick || Slot.LastSnapTick == 0)
+	FPlasmaImpactPoolSlot& Slot = PlasmaImpactPool[SlotIdx];
+	Slot.bActive = true;
+	Slot.bShieldShimmer = bShieldHit;
+	Slot.Age = 0.0f;
+	Slot.WorldPosCm = HitPosCm;
+	Slot.AttachEntityId = bShieldHit ? FollowEntityId : -1;
+	Slot.bAttachLocalPlayer = bShieldHit && bFollowLocalPlayer;
+
+	if (bShieldHit)
 	{
-		Slot.SnapPosCm = Entity.PositionCm;
-		Slot.VelocityCm = VelCm;
-		Slot.LastSnapTick = CurrentSnapTick;
-		Slot.TimeSinceSnap = 0.0f;
+		// Keep shimmer centered on the ship's shield envelope, nudged slightly toward the impact side.
+		FVector Offset = HitPosCm - ShipCenterCm;
+		Offset = Offset.GetClampedToMaxSize(180.0);
+		Slot.LocalOffsetCm = Offset;
+		Slot.Lifetime = 0.42f;
+		Slot.StartScale = 5.2f;
+		Slot.EndScale = 10.5f;
+		Slot.BaseIntensity = 3.2f;
+		if (UMaterialInstanceDynamic* Mat = Slot.Material.Get())
+		{
+			Mat->SetVectorParameterValue(TEXT("Color"), FLinearColor(0.45f, 0.88f, 1.0f));
+			Mat->SetScalarParameterValue(TEXT("Intensity"), Slot.BaseIntensity);
+		}
 	}
 	else
 	{
-		Slot.TimeSinceSnap += SafeDt;
-	}
-
-	if (Slot.Team != Entity.Team)
-	{
-		Slot.Team = Entity.Team;
+		Slot.LocalOffsetCm = FVector::ZeroVector;
+		Slot.Lifetime = 0.34f;
+		Slot.StartScale = 1.6f;
+		Slot.EndScale = 4.4f;
+		Slot.BaseIntensity = 5.5f;
 		if (UMaterialInstanceDynamic* Mat = Slot.Material.Get())
 		{
-			const FLinearColor TeamColor = (Entity.Team == 1)
-				? FLinearColor(0.28f, 0.88f, 1.0f)
-				: FLinearColor(1.0f, 0.40f, 0.12f);
-			Mat->SetVectorParameterValue(TEXT("Color"), TeamColor);
-			Mat->SetScalarParameterValue(TEXT("Intensity"), 3.8f);
+			Mat->SetVectorParameterValue(TEXT("Color"), FLinearColor(1.0f, 0.52f, 0.14f));
+			Mat->SetScalarParameterValue(TEXT("Intensity"), Slot.BaseIntensity);
 		}
+		SpawnHitSparks(HitPosCm, FLinearColor(1.0f, 0.56f, 0.16f), 4);
 	}
 
 	if (UStaticMeshComponent* Comp = Slot.Component.Get())
 	{
-		const FVector RenderPos = Slot.SnapPosCm + Slot.VelocityCm * FMath::Min(Slot.TimeSinceSnap, 0.12f);
-		Comp->SetWorldLocationAndRotation(RenderPos, FRotationMatrix::MakeFromX(DirUe).ToQuat());
-		Comp->SetWorldScale3D(FVector(12.0f, 1.2f, 1.2f));
+		const FVector InitPos = bShieldHit ? (ShipCenterCm + Slot.LocalOffsetCm) : HitPosCm;
+		Comp->SetWorldLocation(InitPos);
+		Comp->SetWorldScale3D(FVector(Slot.StartScale));
 		Comp->SetVisibility(true, false);
 	}
 }
 
-void ASpaceArenaPawn::FinalizePlasmaBoltPool()
+void ASpaceArenaPawn::UpdatePlasmaImpactPool(float SafeDt)
 {
+	for (FPlasmaImpactPoolSlot& Slot : PlasmaImpactPool)
+	{
+		if (!Slot.bActive)
+		{
+			continue;
+		}
+		Slot.Age += SafeDt;
+		if (Slot.Age >= Slot.Lifetime || Slot.Lifetime <= KINDA_SMALL_NUMBER)
+		{
+			Slot.bActive = false;
+			if (UStaticMeshComponent* Comp = Slot.Component.Get())
+			{
+				Comp->SetVisibility(false, false);
+			}
+			continue;
+		}
+
+		const float Alpha = FMath::Clamp(Slot.Age / Slot.Lifetime, 0.0f, 1.0f);
+		const float EaseOut = 1.0f - FMath::Square(1.0f - Alpha);
+		const float Scale = FMath::Lerp(Slot.StartScale, Slot.EndScale, EaseOut);
+		const float ShimmerPulse = Slot.bShieldShimmer
+			? (0.85f + 0.15f * FMath::Sin(Slot.Age * 52.0f))
+			: 1.0f;
+		const float Intensity = Slot.BaseIntensity * FMath::Square(1.0f - Alpha) * ShimmerPulse;
+
+		FVector PosCm = Slot.WorldPosCm;
+		if (Slot.bAttachLocalPlayer && !bLocalDead)
+		{
+			PosCm = GetActorLocation() + Slot.LocalOffsetCm;
+		}
+		else if (Slot.AttachEntityId >= 0)
+		{
+			if (const FRemoteShipState* Target = RemoteShips.Find(Slot.AttachEntityId))
+			{
+				if (Target->Actor.IsValid())
+				{
+					PosCm = Target->Actor->GetActorLocation() + Slot.LocalOffsetCm;
+				}
+			}
+		}
+
+		if (UStaticMeshComponent* Comp = Slot.Component.Get())
+		{
+			if (!PosCm.ContainsNaN())
+			{
+				Comp->SetWorldLocation(PosCm);
+			}
+			Comp->SetWorldScale3D(FVector(Scale));
+		}
+		if (UMaterialInstanceDynamic* Mat = Slot.Material.Get())
+		{
+			Mat->SetScalarParameterValue(TEXT("Intensity"), Intensity);
+		}
+	}
+}
+
+void ASpaceArenaPawn::FinalizePlasmaBoltPool(UWorld* World)
+{
+	constexpr double ImpactMarginCm = 600.0; // +6 m beyond ship_radius
+	const FVector LocalPosCm = GetActorLocation();
+	const double LocalImpactRadiusCm = static_cast<double>(SpaceArenaAssault::HitRadiusCm(SpaceArenaAssault::Fighter)) + ImpactMarginCm;
+	const double LocalImpactRadiusSq = LocalImpactRadiusCm * LocalImpactRadiusCm;
+
 	for (int32 i = 0; i < PlasmaBoltPool.Num(); ++i)
 	{
 		FPlasmaBoltPoolSlot& Slot = PlasmaBoltPool[i];
 		if (Slot.EntityId >= 0 && !Slot.bSeenThisFrame)
 		{
+			if (World && !Slot.LastRenderPosCm.ContainsNaN())
+			{
+				bool bSpawnedImpact = false;
+
+				// Check local player first if hostile bolt despawned nearby.
+				const bool bHostileToLocal = (Slot.Team == 0 || LocalTeam == 0 || Slot.Team != LocalTeam);
+				if (bHasLocalPosition && !bLocalDead && bHostileToLocal
+					&& FVector::DistSquared(Slot.LastRenderPosCm, LocalPosCm) <= LocalImpactRadiusSq)
+				{
+					const bool bShieldHit = (ClientPlayerShield > 0.5f || LastLocalShield > 0.5f);
+					SpawnPlasmaImpactFx(World, Slot.LastRenderPosCm, bShieldHit, -1, true, LocalPosCm);
+					bSpawnedImpact = true;
+				}
+
+				if (!bSpawnedImpact)
+				{
+					int64 BestShipId = -1;
+					double BestDistSq = TNumericLimits<double>::Max();
+					bool bBestShieldHit = false;
+					FVector BestShipCenter = FVector::ZeroVector;
+					for (const TPair<int64, FRemoteShipState>& Entry : RemoteShips)
+					{
+						const FRemoteShipState& Remote = Entry.Value;
+						const bool bIsCraft = (Remote.EntityKind <= SpaceArenaAssault::Bomber
+							|| Remote.EntityKind == SpaceArenaAssault::Torpedo);
+						if (!bIsCraft || !Remote.Actor.IsValid())
+						{
+							continue;
+						}
+						if (!Remote.bClientAlive && Remote.DeadTimer < 3.2f)
+						{
+							continue;
+						}
+						if (Slot.Team > 0 && Remote.Team > 0 && Remote.Team == Slot.Team)
+						{
+							continue;
+						}
+						const FVector ShipPos = Remote.Actor->GetActorLocation();
+						const double MaxDistCm = static_cast<double>(SpaceArenaAssault::HitRadiusCm(Remote.EntityKind)) + ImpactMarginCm;
+						const double DistSq = FVector::DistSquared(Slot.LastRenderPosCm, ShipPos);
+						if (DistSq <= MaxDistCm * MaxDistCm && DistSq < BestDistSq)
+						{
+							BestDistSq = DistSq;
+							BestShipId = Entry.Key;
+							bBestShieldHit = (Remote.ClientShield > 0.5f || Remote.LastSrvShield > 0.5f);
+							BestShipCenter = ShipPos;
+						}
+					}
+					if (BestShipId >= 0)
+					{
+						SpawnPlasmaImpactFx(World, Slot.LastRenderPosCm, bBestShieldHit, BestShipId, false, BestShipCenter);
+					}
+				}
+			}
+
 			ActivePlasmaBoltSlots.Remove(Slot.EntityId);
 			Slot.EntityId = -1;
 			Slot.LastSnapTick = 0;
 			Slot.TimeSinceSnap = 0.0f;
-			if (UStaticMeshComponent* Comp = Slot.Component.Get())
+			if (UStaticMeshComponent* CoreComp = Slot.CoreComponent.Get())
 			{
-				Comp->SetVisibility(false, false);
+				CoreComp->SetVisibility(false, false);
+			}
+			if (UStaticMeshComponent* HaloComp = Slot.HaloComponent.Get())
+			{
+				HaloComp->SetVisibility(false, false);
 			}
 		}
 	}
@@ -2643,14 +3181,45 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 		Slot.bSeenThisFrame = false;
 	}
 
-	// First pass: locate local player team/id
+	// First pass: locate local player team/id and pre-mark surviving plasma bolts so despawns near
+	// the local player can be correlated with damage on the same reconciliation tick.
 	for (const FPopgunEntity& Entity : Entities)
 	{
 		if (Entity.bIsOwn && Entity.Character <= SpaceArenaAssault::Bomber)
 		{
 			LocalEntityId = Entity.Id;
 			LocalTeam = Entity.Team;
-			break;
+		}
+		else if (bCarriers && SpaceArenaAssault::IsProjectile(Entity.Character)
+			&& Entity.bAlive && !Entity.PositionCm.ContainsNaN())
+		{
+			if (const int32* ExistingSlotIdx = ActivePlasmaBoltSlots.Find(Entity.Id))
+			{
+				PlasmaBoltPool[*ExistingSlotIdx].bSeenThisFrame = true;
+			}
+		}
+	}
+
+	bool bHostilePlasmaDespawnedNearLocal = false;
+	FVector HostilePlasmaHitPosCm = FVector::ZeroVector;
+	if (bCarriers && !bLocalDead && bHasLocalPosition)
+	{
+		const FVector OwnPosCm = GetActorLocation();
+		const double LocalPlasmaRadiusCm = static_cast<double>(SpaceArenaAssault::HitRadiusCm(SpaceArenaAssault::Fighter)) + 600.0;
+		const double LocalPlasmaRadiusSq = LocalPlasmaRadiusCm * LocalPlasmaRadiusCm;
+		for (const FPlasmaBoltPoolSlot& Slot : PlasmaBoltPool)
+		{
+			if (Slot.EntityId < 0 || Slot.bSeenThisFrame || Slot.LastRenderPosCm.ContainsNaN())
+			{
+				continue;
+			}
+			const bool bHostileBolt = (Slot.Team == 0 || LocalTeam == 0 || Slot.Team != LocalTeam);
+			if (bHostileBolt && FVector::DistSquared(Slot.LastRenderPosCm, OwnPosCm) <= LocalPlasmaRadiusSq)
+			{
+				bHostilePlasmaDespawnedNearLocal = true;
+				HostilePlasmaHitPosCm = Slot.LastRenderPosCm;
+				break;
+			}
 		}
 	}
 
@@ -2670,6 +3239,11 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 			// Server death always overrides immediately
 			if (!Entity.bAlive && !bLocalDead)
 			{
+				OwnDockPhase = SpaceArenaDock::DockPhaseNone;
+				bOwnExteriorDockApproach = false;
+				bHasServerDockPose = false;
+				bHasLastOwnServerPos = false;
+				EstimatedOwnServerVelCm = FVector::ZeroVector;
 				TriggerLocalDeath(GetActorLocation());
 			}
 			else if (bLocalDead && RespawnTimer <= 0.0f && Entity.bAlive)
@@ -2682,6 +3256,11 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 					TorpedoCooldown = 0.0f;
 					// Respawn must not inherit pre-death motion or history; the next reconcile re-seeds it.
 					bHasLocalPosition = false;
+					OwnDockPhase = SpaceArenaDock::DockPhaseNone;
+					bOwnExteriorDockApproach = false;
+					bHasServerDockPose = false;
+					bHasLastOwnServerPos = false;
+					EstimatedOwnServerVelCm = FVector::ZeroVector;
 					LocalVelocityCm = FVector::ZeroVector;
 					VisualCorrectionOffsetCm = FVector::ZeroVector;
 					PredictionHistoryHead = 0;
@@ -2689,6 +3268,7 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 				}
 				bLocalDead = false;
 				RespawnTimer = 0.0f;
+				KeyHintElapsedSec = 0.0f;
 				ClientPlayerShield = 100.0f;
 				ClientPlayerHp = 100.0f;
 				PendingLocalDamage = 0.0f;
@@ -2716,26 +3296,40 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 				if (Unexplained > 0.25f)
 				{
 					const FVector LocalPosCm = GetActorLocation();
-					// Attribute server-reconciled damage to nearest live enemy ship so directional arc still fires
-					double BestDistSq = 120000.0 * 120000.0;
-					for (const TPair<int64, FRemoteShipState>& Entry : RemoteShips)
+					if (bHostilePlasmaDespawnedNearLocal)
 					{
-						const FRemoteShipState& S = Entry.Value;
-						if (!S.bClientAlive || S.bIsFriendly || SpaceArenaAssault::IsSubsystem(S.EntityKind) || !S.Actor.IsValid())
+						LastDamageSourceEntityId = -1;
+						LastDamageSourcePosCm = HostilePlasmaHitPosCm;
+						DamageIndicatorAlpha = 1.0f;
+					}
+					else
+					{
+						// Attribute server-reconciled damage to nearest live enemy ship so directional arc still fires
+						double BestDistSq = 120000.0 * 120000.0;
+						for (const TPair<int64, FRemoteShipState>& Entry : RemoteShips)
 						{
-							continue;
-						}
-						const FVector EnemyPos = S.Actor->GetActorLocation();
-						const double DistSq = FVector::DistSquared(EnemyPos, LocalPosCm);
-						if (DistSq < BestDistSq)
-						{
-							BestDistSq = DistSq;
-							LastDamageSourceEntityId = Entry.Key;
-							LastDamageSourcePosCm = EnemyPos;
-							DamageIndicatorAlpha = 1.0f;
+							const FRemoteShipState& S = Entry.Value;
+							if (!S.bClientAlive || S.bIsFriendly || SpaceArenaAssault::IsSubsystem(S.EntityKind) || !S.Actor.IsValid())
+							{
+								continue;
+							}
+							const FVector EnemyPos = S.Actor->GetActorLocation();
+							const double DistSq = FVector::DistSquared(EnemyPos, LocalPosCm);
+							if (DistSq < BestDistSq)
+							{
+								BestDistSq = DistSq;
+								LastDamageSourceEntityId = Entry.Key;
+								LastDamageSourcePosCm = EnemyPos;
+								DamageIndicatorAlpha = 1.0f;
+							}
 						}
 					}
-					DamageLocalPlayer(Unexplained, LocalPosCm, true, false);
+					DamageLocalPlayer(
+						Unexplained,
+						bHostilePlasmaDespawnedNearLocal ? HostilePlasmaHitPosCm : LocalPosCm,
+						true,
+						bHostilePlasmaDespawnedNearLocal
+					);
 				}
 
 				if (PendingLocalDamage <= 0.5f)
@@ -2757,6 +3351,113 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 			if (!bHasLocalPosition || CurrentSnapTick != LastLocalReconciledSnapTick)
 			{
 				LastLocalReconciledSnapTick = CurrentSnapTick;
+
+				if (bHasLastOwnServerPos && !Entity.PositionCm.ContainsNaN())
+				{
+					const double SnapDt = NowSec - LastOwnServerSnapTimeSec;
+					if (SnapDt > 0.005 && SnapDt < 0.5)
+					{
+						EstimatedOwnServerVelCm = (Entity.PositionCm - LastOwnServerPosCm) / static_cast<float>(SnapDt);
+					}
+				}
+				LastOwnServerPosCm = Entity.PositionCm;
+				LastOwnServerSnapTimeSec = NowSec;
+				bHasLastOwnServerPos = true;
+
+				const uint8 PrevDockPhase = OwnDockPhase;
+				const uint8 NewDockPhase = bCarriers
+					? SpaceArenaDock::DecodeDockPhase(Entity.Aux)
+					: SpaceArenaDock::DockPhaseNone;
+				bOwnExteriorDockApproach = bCarriers && ((Entity.Aux & 0x04u) != 0);
+
+				if (NewDockPhase != SpaceArenaDock::DockPhaseNone)
+				{
+					ServerDockPosCm = Entity.PositionCm;
+					if (NewDockPhase == SpaceArenaDock::DockPhaseApproach && EstimatedOwnServerVelCm.SizeSquared2D() > 2500.0)
+					{
+						const FVector HorizApproachDir = FVector(EstimatedOwnServerVelCm.X, EstimatedOwnServerVelCm.Y, 0.0).GetSafeNormal();
+						ServerDockQuat = !HorizApproachDir.IsNearlyZero()
+							? FRotationMatrix::MakeFromXZ(HorizApproachDir, FVector::UpVector).ToQuat()
+							: SpaceArenaAssault::LaunchRotation(LocalTeam).Quaternion();
+					}
+					else
+					{
+						ServerDockQuat = SpaceArenaAssault::LaunchRotation(LocalTeam).Quaternion();
+					}
+					bHasServerDockPose = true;
+
+					if (NewDockPhase == SpaceArenaDock::DockPhaseLanded && PrevDockPhase != SpaceArenaDock::DockPhaseLanded)
+					{
+						CruiseThrottle = 0.0f;
+						EffectiveThrottle = 0.0f;
+						bMatchTargetSpeed = false;
+						MissileAmmo = GetMaxMissiles();
+						TorpedoAmmo = SpaceArenaAssault::MaxTorpedoes;
+					}
+					else if (NewDockPhase == SpaceArenaDock::DockPhaseApproach && PrevDockPhase != SpaceArenaDock::DockPhaseApproach)
+					{
+						CruiseThrottle = 0.0f;
+						EffectiveThrottle = 0.0f;
+						bMatchTargetSpeed = false;
+						VirtualSteerStick = FVector2D::ZeroVector;
+					}
+
+					if (!bHasLocalPosition)
+					{
+						SimPositionCm = Entity.PositionCm;
+						VisualCorrectionOffsetCm = FVector::ZeroVector;
+						LocalVelocityCm = FVector::ZeroVector;
+						ShipQuat = ServerDockQuat;
+						ChaseCamQuat = ServerDockQuat;
+						OwnGearAlpha = bOwnExteriorDockApproach ? 0.0f : 1.0f;
+						CruiseThrottle = 0.0f;
+						ClearAndSeedPredictionHistory(NowSec, SimPositionCm);
+						bHasLocalPosition = true;
+						SetActorLocation(SimPositionCm);
+					}
+					OwnDockPhase = NewDockPhase;
+					continue;
+				}
+
+				if (PrevDockPhase != SpaceArenaDock::DockPhaseNone)
+				{
+					// Launch transition (Landed / Approach -> None): reseed prediction from server snapshot and launch velocity.
+					OwnDockPhase = SpaceArenaDock::DockPhaseNone;
+					bOwnExteriorDockApproach = false;
+					bHasServerDockPose = false;
+					SimPositionCm = Entity.PositionCm;
+					VisualCorrectionOffsetCm = FVector::ZeroVector;
+					bHasLocalPosition = true;
+
+					const float DefaultLaunchSpeedCm = CarriersCruiseMaxSpeedCm * 0.7f;
+					FVector LaunchVelCm = (EstimatedOwnServerVelCm.SizeSquared() > 1000.0f * 1000.0f)
+						? EstimatedOwnServerVelCm
+						: (SpaceArenaAssault::LaunchRotation(LocalTeam).Vector() * DefaultLaunchSpeedCm);
+					if (LaunchVelCm.ContainsNaN())
+					{
+						LaunchVelCm = SpaceArenaAssault::LaunchRotation(LocalTeam).Vector() * DefaultLaunchSpeedCm;
+					}
+					LocalVelocityCm = LaunchVelCm;
+
+					const FVector LaunchDir = LaunchVelCm.GetSafeNormal();
+					if (!LaunchDir.IsNearlyZero())
+					{
+						ShipQuat = FRotationMatrix::MakeFromXZ(LaunchDir, FVector::UpVector).ToQuat();
+					}
+					else
+					{
+						ApplyLaunchFacing();
+					}
+					CruiseThrottle = 0.7f;
+					EffectiveThrottle = 0.7f;
+					ClearAndSeedPredictionHistory(NowSec, SimPositionCm);
+					SetActorLocation(SimPositionCm);
+					continue;
+				}
+
+				OwnDockPhase = SpaceArenaDock::DockPhaseNone;
+				bOwnExteriorDockApproach = false;
+				bHasServerDockPose = false;
 				const float LagSec = FMath::Clamp(static_cast<float>(NetStats.RttMs) * 0.001f + 0.016f, 0.0f, 0.50f);
 				const FVector HistoricalPosCm = SamplePredictionHistory(NowSec - static_cast<double>(LagSec));
 				const FVector ErrorCm = Entity.PositionCm - HistoricalPosCm;
@@ -2806,10 +3507,14 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 			State.ThrusterPlumes.Reset();
 			State.ThrusterMats.Reset();
 			State.ExhaustBaseOffsets.Reset();
+			State.LandingGearRoot.Reset();
+			State.DockPhase = SpaceArenaDock::DockPhaseNone;
+			State.GearAlpha = 0.0f;
 			State.Objective = SpaceArenaAssault::FObjectiveVisual();
 		}
 		State.bIsBot = Entity.bIsBot;
 		State.bIsFriendly = bFriendly;
+		State.OwnerId = Entity.Owner;
 		State.EntityKind = Entity.Character;
 		State.Team = Entity.Team;
 		State.MaxHp = SpaceArenaAssault::MaxHp(Entity.Character);
@@ -2842,17 +3547,15 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 			const FVector SafeSpawnPos = Entity.PositionCm.ContainsNaN() ? FVector::ZeroVector : Entity.PositionCm;
 			if (bCarriers && Entity.Character > SpaceArenaAssault::Bomber)
 			{
-				State.Actor = SpaceArenaAssault::SpawnObjectiveActor(World, Entity.Character, bFriendly, SafeSpawnPos, State.Objective);
+				State.Actor = SpaceArenaAssault::SpawnObjectiveActor(
+					World, Entity.Character, bFriendly, Entity.Team, Entity.Id, SafeSpawnPos, State.Objective
+				);
+				State.Objective.OwnerId = Entity.Owner;
 				if (State.Actor.IsValid())
 				{
 					if (Entity.Character == SpaceArenaAssault::Engine)
 					{
 						State.Actor->SetActorRotation(ComputeEngineOutwardRotation(Entity.Rotation.Yaw, Entity.Team));
-					}
-					else if (Entity.Character == SpaceArenaAssault::Turret
-						&& SpaceArenaAssault::IsVentralTurret(Entity.Character, Entity.Team, SafeSpawnPos.Z))
-					{
-						State.Actor->SetActorRotation(FRotator(0.0, 0.0, 180.0));
 					}
 					else if (Entity.Character == SpaceArenaAssault::Core)
 					{
@@ -2864,12 +3567,19 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 			{
 				State.Actor = SpawnRemoteShipActor(
 					Entity.Id, Entity.bIsBot, bFriendly, SafeSpawnPos,
-					State.ThrusterPlumes, State.ThrusterMats, State.ExhaustBaseOffsets
+					State.ThrusterPlumes, State.ThrusterMats, State.ExhaustBaseOffsets, State.LandingGearRoot
 				);
 				if (State.Actor.IsValid() && bCarriers && Entity.Character == SpaceArenaAssault::Bomber)
 				{
 					State.Actor->SetActorScale3D(FVector(1.45f));
 				}
+				State.DockPhase = bCarriers ? SpaceArenaDock::DecodeDockPhase(Entity.Aux) : SpaceArenaDock::DockPhaseNone;
+				State.GearAlpha = (State.DockPhase != SpaceArenaDock::DockPhaseNone) ? 1.0f : 0.0f;
+				ApplyLandingGearVisual(
+					State.LandingGearRoot.Get(),
+					State.GearAlpha,
+					State.Actor.IsValid() && !State.Actor->IsHidden()
+				);
 			}
 			State.CurrSnapPosCm = SafeSpawnPos;
 			State.SnapVelocityCm = FVector::ZeroVector;
@@ -3120,13 +3830,25 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 			RemoteActor->SetActorHiddenInGame(bHiddenCore || (!State.bClientAlive && !bWreckStaysVisible));
 			if (bSubsystem)
 			{
+				State.Objective.OwnerId = Entity.Owner;
 				if (Entity.Character == SpaceArenaAssault::Engine)
 				{
 					RemoteActor->SetActorRotation(ComputeEngineOutwardRotation(Entity.Rotation.Yaw, Entity.Team));
 				}
+
+				const bool bTurretEngaged = (Entity.Character == SpaceArenaAssault::Turret)
+					&& State.bClientAlive
+					&& ((Entity.Aux & 0x80u) != 0);
+				FVector TurretAimDirUe = FVector::ZeroVector;
+				if (bTurretEngaged)
+				{
+					TurretAimDirUe = SpaceArenaAssault::TurretAimDirFromEntityRotation(Entity.Rotation);
+				}
+
 				SpaceArenaAssault::UpdateObjectiveVisual(
 					State.Objective, Entity.Character, State.MaxHp > 0.0f ? State.ClientHp / State.MaxHp : 1.0f,
-					State.bClientAlive, static_cast<float>(NowSec)
+					State.bClientAlive, static_cast<float>(NowSec), SafeDt,
+					bTurretEngaged ? &TurretAimDirUe : nullptr
 				);
 				if (!bHiddenCore && State.bClientAlive && State.ClientHp < State.MaxHp * 0.66f && NowSec >= State.NextDamageSparkTime)
 				{
@@ -3143,6 +3865,15 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 			if (!State.bClientAlive || Entity.PositionCm.ContainsNaN())
 			{
 				continue;
+			}
+
+			if (Entity.Character <= SpaceArenaAssault::Bomber)
+			{
+				State.DockPhase = bCarriers ? SpaceArenaDock::DecodeDockPhase(Entity.Aux) : SpaceArenaDock::DockPhaseNone;
+				const bool bRemoteExteriorApproach = bCarriers && ((Entity.Aux & 0x04u) != 0);
+				const uint8 RemoteGearPhase = bRemoteExteriorApproach ? SpaceArenaDock::DockPhaseNone : State.DockPhase;
+				State.GearAlpha = SpaceArenaDock::StepLandingGearAlpha(State.GearAlpha, RemoteGearPhase, SafeDt);
+				ApplyLandingGearVisual(State.LandingGearRoot.Get(), State.GearAlpha, !RemoteActor->IsHidden());
 			}
 
 			if (bCarriers && State.ClientHp < State.MaxHp * 0.6f && NowSec >= State.NextDamageSparkTime
@@ -3207,6 +3938,12 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 					State.SmoothedQuat = State.SnapVelocityCm.GetSafeNormal().Rotation().Quaternion();
 				}
 				State.VisualBankDeg = 0.0f;
+			}
+			else if (State.DockPhase == SpaceArenaDock::DockPhaseLanded)
+			{
+				const FQuat RemoteDockQuat = SpaceArenaAssault::LaunchRotation(Entity.Team).Quaternion();
+				State.SmoothedQuat = FQuat::Slerp(State.SmoothedQuat, RemoteDockQuat, 1.0f - FMath::Exp(-SafeDt * 10.0f)).GetNormalized();
+				State.VisualBankDeg = FMath::FInterpTo(State.VisualBankDeg, 0.0f, SafeDt, 10.0f);
 			}
 			else if (State.SnapVelocityCm.SizeSquared() > 62500.0f)
 			{
@@ -3334,7 +4071,7 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 		RemoteShips.Remove(StaleId);
 	}
 
-	FinalizePlasmaBoltPool();
+	FinalizePlasmaBoltPool(World);
 }
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -3351,22 +4088,25 @@ bool FSpaceArenaVirtualStickSteeringTest::RunTest(const FString& Parameters)
 	constexpr float MaxTurn = ASpaceArenaPawn::BaseMaxTurnDeg;
 	constexpr float Dt60 = 1.0f / 60.0f;
 
-	float Rates[2] = {};
-	double Yaws[2] = {};
-	const float Dts[2] = { Dt60, 1.0f / 120.0f };
-	for (int32 r = 0; r < 2; ++r)
+	// Mouse-aim: one mouse flick turns the ship by exactly the commanded angle, then the turn stops on its own
+	const float Dts[3] = { Dt60, 1.0f / 120.0f, 1.0f / 12.0f };
+	for (const float Dt : Dts)
 	{
 		FVector2D Stick = FVector2D::ZeroVector;
 		float YawRate = 0.0f, PitchRate = 0.0f;
-		StepSteering(Stick, YawRate, PitchRate, FVector2D(0.5, 0.0), Dts[r], MaxTurn);
-		const int32 Total = FMath::RoundToInt(3.0f / Dts[r]), MeasureStart = FMath::RoundToInt(1.0f / Dts[r]);
-		for (int32 i = 0; i < Total; ++i)
+		double TotalYaw = StepSteering(Stick, YawRate, PitchRate, FVector2D(0.5, 0.0), Dt, MaxTurn).X;
+		double PeakYaw = TotalYaw;
+		for (int32 i = 0, N = FMath::RoundToInt(3.0f / Dt); i < N; ++i)
 		{
-			const FVector2D Step = StepSteering(Stick, YawRate, PitchRate, FVector2D::ZeroVector, Dts[r], MaxTurn);
-			if (i >= MeasureStart) { Yaws[r] += Step.X; }
+			TotalYaw += StepSteering(Stick, YawRate, PitchRate, FVector2D::ZeroVector, Dt, MaxTurn).X;
+			PeakYaw = FMath::Max(PeakYaw, TotalYaw);
 		}
-		Rates[r] = YawRate;
+		const double Commanded = 0.5 * AimConeDeg;
+		TestTrue(FString::Printf(TEXT("Flick turns by the commanded angle at dt=%.4f"), Dt), FMath::IsNearlyEqual(TotalYaw, Commanded, 0.05));
+		TestTrue(FString::Printf(TEXT("Turn never overshoots the aim point at dt=%.4f"), Dt), PeakYaw <= Commanded + 1e-3);
+		TestTrue(FString::Printf(TEXT("Aim offset drains and the turn stops at dt=%.4f"), Dt), Stick.IsZero() && YawRate == 0.0f);
 	}
+
 	auto Run = [&](FVector2D& Stick, float& YawRate, float& PitchRate, const FVector2D& Delta, int32 Count)
 	{
 		for (int32 i = 0; i < Count; ++i) { StepSteering(Stick, YawRate, PitchRate, Delta, Dt60, MaxTurn); }
@@ -3375,31 +4115,13 @@ bool FSpaceArenaVirtualStickSteeringTest::RunTest(const FString& Parameters)
 	FVector2D Stick = FVector2D::ZeroVector;
 	float YawRate = 0.0f, PitchRate = 0.0f;
 	Run(Stick, YawRate, PitchRate, FVector2D(10.0, -10.0), 1);
-	TestTrue(TEXT("Stick clamps to unit disk"), FMath::IsNearlyEqual(Stick.Size(), 1.0, 0.01));
-	Run(Stick, YawRate, PitchRate, FVector2D(10.0, -10.0), 30);
-	TestTrue(TEXT("Full deflection gives full turn rate"), FMath::IsNearlyEqual(YawRate, MaxTurn * 0.7071f, 2.0f));
+	TestTrue(TEXT("Aim offset clamps to the cone"), Stick.Size() <= 1.0 + 1e-6);
+	Run(Stick, YawRate, PitchRate, FVector2D(0.1, -0.1), 30);
+	TestTrue(TEXT("Sustained mouse motion turns at the capped max rate"),
+		FMath::IsNearlyEqual(FVector2D(YawRate, PitchRate).Size(), MaxTurn, 2.0f) && YawRate > 0.0f && PitchRate < 0.0f);
 
-	float PrevMag = Stick.Size();
-	bool bMonotonic = true;
-	for (int32 i = 0; i < 60; ++i)
-	{
-		Run(Stick, YawRate, PitchRate, FVector2D::ZeroVector, 1);
-		bMonotonic &= Stick.Size() <= PrevMag;
-		PrevMag = Stick.Size();
-	}
-	TestTrue(TEXT("Deflection decays smoothly toward zero after 1 s idle"), bMonotonic && Stick.Size() < 0.01 && FMath::IsNearlyZero(YawRate, 0.25f));
-	Run(Stick, YawRate, PitchRate, FVector2D::ZeroVector, 60);
-	TestTrue(TEXT("Residual deflection snaps to zero"), Stick.IsZero());
-
-	Stick = FVector2D::ZeroVector;
-	YawRate = PitchRate = 0.0f;
-	Run(Stick, YawRate, PitchRate, FVector2D(0.04, 0.0), 1);
-	Run(Stick, YawRate, PitchRate, FVector2D::ZeroVector, 20);
-	TestTrue(TEXT("Sub-detent deflection gives zero turn rate"), YawRate == 0.0f);
-
-	Stick = FVector2D(0.5, 0.5);
-	Run(Stick, YawRate, PitchRate, FVector2D(0.1, 0.0), 1);
-	TestTrue(TEXT("Idle axis decays while active axis holds"), Stick.Y < 0.5 && Stick.X > 0.55);
+	Run(Stick, YawRate, PitchRate, -Stick, 1);
+	TestTrue(TEXT("Pulling the mouse back onto the nose stops the turn at once"), Stick.IsZero() && YawRate == 0.0f && PitchRate == 0.0f);
 
 	const FVector Local(1.0, 1.0, 1.0);
 	const FVector Shaped = ShapeCarriersThrust(Local, false);
@@ -3570,10 +4292,11 @@ bool FSpaceArenaCarrierHullPredictionTest::RunTest(const FString& Parameters)
 		return false;
 	}
 
-	// v5 Aurora twin lateral -Y bays: carrier origin UE (-1985, -80, -915) m,
+	// v6 Aurora twin lateral -Y bays derived from SpaceArenaAssault::CarrierOriginCm(1):
 	// Bay 01 x -590..-340, Bay 02 x -920..-670, solid 80 m divider x -670..-590,
 	// interior y -350..-170 (open exit at -Y, rear wall at y -170), z -50..12.
-	auto Hangar = [](double X, double Y, double Z) { return FVector(-1985.0 + X, -80.0 + Y, -915.0 + Z) * 100.0; };
+	const FVector AuroraOriginCm = SpaceArenaAssault::CarrierOriginCm(1);
+	auto Hangar = [AuroraOriginCm](double X, double Y, double Z) { return AuroraOriginCm + FVector(X, Y, Z) * 100.0; };
 	const FVector Inside = Hangar(-465.0, -220.0, -19.0);
 	const FVector InsideBay02 = Hangar(-795.0, -220.0, -19.0);
 	constexpr float Dt = 1.0f / 60.0f;
@@ -3649,6 +4372,38 @@ bool FSpaceArenaCarrierHullPredictionTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Legacy layout ignores the hull"),
 		Sim.Equals(Inside + LegacyStep, 0.01) && Vel.Y == 25000.0 && Offset.Equals(LegacyStep, 0.01)
 		&& ResolveSoftCorrection(false, Inside, Inside, Vel, LegacyStep).Equals(LegacyStep, 0.01));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FSpaceArenaLandingGearDockTest,
+	"SpaceArena.Carriers.LandingGearDock",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter
+)
+
+bool FSpaceArenaLandingGearDockTest::RunTest(const FString& Parameters)
+{
+	(void)Parameters;
+
+	// Aux low 2 bits decode dock phase; upper bits are ignored; 3 falls back to None.
+	TestEqual(TEXT("Aux 0 decodes to None"), SpaceArenaDock::DecodeDockPhase(0x00), SpaceArenaDock::DockPhaseNone);
+	TestEqual(TEXT("Aux 1 decodes to Approach"), SpaceArenaDock::DecodeDockPhase(0x01), SpaceArenaDock::DockPhaseApproach);
+	TestEqual(TEXT("Aux 2 decodes to Landed"), SpaceArenaDock::DecodeDockPhase(0x02), SpaceArenaDock::DockPhaseLanded);
+	TestEqual(TEXT("Aux upper bits ignored for Landed"), SpaceArenaDock::DecodeDockPhase(0xFE), SpaceArenaDock::DockPhaseLanded);
+	TestEqual(TEXT("Aux 3 falls back to None"), SpaceArenaDock::DecodeDockPhase(0x03), SpaceArenaDock::DockPhaseNone);
+
+	// Gear extends over 0.6 s on Approach/Landed and clamps at 1.0.
+	float Alpha = 0.0f;
+	Alpha = SpaceArenaDock::StepLandingGearAlpha(Alpha, SpaceArenaDock::DockPhaseApproach, 0.3f);
+	TestTrue(TEXT("Gear is halfway extended after 0.3 s"), FMath::IsNearlyEqual(Alpha, 0.5f, 0.001f));
+	Alpha = SpaceArenaDock::StepLandingGearAlpha(Alpha, SpaceArenaDock::DockPhaseLanded, 0.5f);
+	TestTrue(TEXT("Gear clamps at 1.0"), FMath::IsNearlyEqual(Alpha, 1.0f, 0.001f));
+
+	// Gear retracts over 0.4 s after launch (None) and clamps at 0.0.
+	Alpha = SpaceArenaDock::StepLandingGearAlpha(Alpha, SpaceArenaDock::DockPhaseNone, 0.2f);
+	TestTrue(TEXT("Gear is halfway retracted after 0.2 s"), FMath::IsNearlyEqual(Alpha, 0.5f, 0.001f));
+	Alpha = SpaceArenaDock::StepLandingGearAlpha(Alpha, SpaceArenaDock::DockPhaseNone, 0.5f);
+	TestTrue(TEXT("Gear clamps at 0.0"), FMath::IsNearlyEqual(Alpha, 0.0f, 0.001f));
 	return true;
 }
 

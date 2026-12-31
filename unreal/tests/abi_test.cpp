@@ -163,14 +163,14 @@ int main(int argc, char **argv) {
     require_cond(filled == obstacle_count, "space_obstacles filled == count");
     require_cond(obstacles[0].radius > 0.0f, "space_obstacles[0].radius > 0");
 
-    // Start inside Aurora Bay 01 (local [-465, -220, -19]) and cross the v5 rear wall (local y = -170), server metres.
-    // Aurora origin in UE metres: [-1985, -80, -915] -> server = (ueY, ueZ, -ueX): Bay 01 center [-300, -934, 2450].
+    // Start inside Aurora Bay 01 (local [-465, -220, -19]) and cross the v6 rear wall (local y = -170), server metres.
+    // Aurora origin in UE metres: [-3555, -200, -1620] -> server = (ueY, ueZ, -ueX): Bay 01 center [-420, -1639, 4020].
     float pos[3] = {-7.0f, -7.0f, -7.0f};
     float normal[3] = {-7.0f, -7.0f, -7.0f};
-    require_cond(fn_carrier_contact(-300.0f, -934.0f, 2450.0f, -200.0f, -934.0f, 2450.0f, pos, normal) == 1u,
+    require_cond(fn_carrier_contact(-420.0f, -1639.0f, 4020.0f, -320.0f, -1639.0f, 4020.0f, pos, normal) == 1u,
                  "carrier_contact hits hangar rear wall");
     require_cond(approx(normal[0], -1.0) && approx(normal[1], 0.0) && approx(normal[2], 0.0), "rear wall normal -X");
-    require_cond(std::fabs(pos[0] + 254.25f) < 1e-3f, "rear wall position at x=-254.25");
+    require_cond(std::fabs(pos[0] + 374.25f) < 1e-3f, "rear wall position at x=-374.25");
     float out_pos[3] = {};
     float out_normal[3] = {};
     require_cond(fn_carrier_contact(pos[0], pos[1], pos[2], pos[0], pos[1], pos[2], out_pos, out_normal) == 0u,
@@ -178,24 +178,24 @@ int main(int argc, char **argv) {
     require_cond(fn_carrier_contact(0.0f, 0.0f, 0.0f, 10.0f, 0.0f, 0.0f, out_pos, out_normal) == 0u,
                  "open space is a miss");
     // Open lateral hangar exit (-Y local = -X server, past local y = -350) is not blocked.
-    require_cond(fn_carrier_contact(-300.0f, -934.0f, 2450.0f, -680.0f, -934.0f, 2450.0f, out_pos, out_normal) == 0u,
+    require_cond(fn_carrier_contact(-420.0f, -1639.0f, 4020.0f, -800.0f, -1639.0f, 4020.0f, out_pos, out_normal) == 0u,
                  "lateral hangar exit is open");
     // Zero-length step already embedded in the 80 m bay divider (local [-630, -220, -19]) is ejected.
-    require_cond(fn_carrier_contact(-300.0f, -934.0f, 2615.0f, -300.0f, -934.0f, 2615.0f, pos, normal) == 1u,
+    require_cond(fn_carrier_contact(-420.0f, -1639.0f, 4185.0f, -420.0f, -1639.0f, 4185.0f, pos, normal) == 1u,
                  "embedded zero-length step resolves");
     require_cond(fn_carrier_contact(pos[0], pos[1], pos[2], pos[0], pos[1], pos[2], out_pos, out_normal) == 0u,
                  "ejected embedded position is free");
     const float nan = std::numeric_limits<float>::quiet_NaN();
     const float inf = std::numeric_limits<float>::infinity();
-    require_cond(fn_carrier_contact(-300.0f, -934.0f, 2450.0f, -200.0f, -934.0f, 2450.0f, nullptr, normal) == 0u,
+    require_cond(fn_carrier_contact(-420.0f, -1639.0f, 4020.0f, -320.0f, -1639.0f, 4020.0f, nullptr, normal) == 0u,
                  "null out_pos");
-    require_cond(fn_carrier_contact(-300.0f, -934.0f, 2450.0f, -200.0f, -934.0f, 2450.0f, pos, nullptr) == 0u,
+    require_cond(fn_carrier_contact(-420.0f, -1639.0f, 4020.0f, -320.0f, -1639.0f, 4020.0f, pos, nullptr) == 0u,
                  "null out_normal");
-    require_cond(fn_carrier_contact(nan, -934.0f, 2450.0f, -200.0f, -934.0f, 2450.0f, pos, normal) == 0u, "nan from");
-    require_cond(fn_carrier_contact(-300.0f, -934.0f, 2450.0f, -200.0f, inf, 2450.0f, pos, normal) == 0u, "inf to");
+    require_cond(fn_carrier_contact(nan, -1639.0f, 4020.0f, -320.0f, -1639.0f, 4020.0f, pos, normal) == 0u, "nan from");
+    require_cond(fn_carrier_contact(-420.0f, -1639.0f, 4020.0f, -320.0f, inf, 4020.0f, pos, normal) == 0u, "inf to");
 
-    const float ray_from[3] = {-300.0f, -934.0f, 2450.0f};
-    const float ray_to[3] = {-200.0f, -934.0f, 2450.0f};
+    const float ray_from[3] = {-420.0f, -1639.0f, 4020.0f};
+    const float ray_to[3] = {-320.0f, -1639.0f, 4020.0f};
     float ray_hit[3] = {};
     float ray_normal[3] = {};
     uint8_t ray_team = 0u;
@@ -213,8 +213,8 @@ int main(int argc, char **argv) {
     require_cond(fn_carrier_raycast(ray_from, ray_to, nullptr, ray_normal, &ray_team) == 0u, "raycast null hit");
     require_cond(fn_carrier_raycast(ray_from, ray_to, ray_hit, nullptr, &ray_team) == 0u, "raycast null normal");
     require_cond(fn_carrier_raycast(ray_from, ray_to, ray_hit, ray_normal, nullptr) == 0u, "raycast null team");
-    const float nan_from[3] = {nan, -934.0f, 2450.0f};
-    const float inf_to[3] = {-200.0f, inf, 2450.0f};
+    const float nan_from[3] = {nan, -1639.0f, 4020.0f};
+    const float inf_to[3] = {-320.0f, inf, 4020.0f};
     require_cond(fn_carrier_raycast(nan_from, ray_to, ray_hit, ray_normal, &ray_team) == 0u, "raycast nan from");
     require_cond(fn_carrier_raycast(ray_from, inf_to, ray_hit, ray_normal, &ray_team) == 0u, "raycast inf to");
 

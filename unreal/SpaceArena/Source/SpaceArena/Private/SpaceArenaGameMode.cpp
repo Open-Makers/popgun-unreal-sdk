@@ -38,10 +38,11 @@ namespace
 	// Orbital vista layout constants (UE cm, camera-anchored on BackdropActor at safe sky depth)
 	namespace OrbitalVista
 	{
-		// Max playable cross-arena distance is ~365,000 cm (South Outpost to North Relay).
-		// All non-playable backdrop geometry stays strictly beyond 410,000 cm so it never clips arena landmarks.
-		constexpr double SafeSkyMinDistCm = 410000.0;
-		constexpr double SkyDomeScale = 44000.0; // SphereMesh radius 50 cm -> 2,200,000 cm (22 km)
+		// Carriers sit ~8 km apart (~10.5 km max player-to-far-carrier span including hull lengths).
+		// All non-playable backdrop geometry stays strictly beyond 1,150,000 cm (11.5 km) so it never occludes either carrier.
+		constexpr double BackdropDepthScale = 2.8;
+		constexpr double SafeSkyMinDistCm = 1150000.0;
+		constexpr double SkyDomeScale = 44000.0 * BackdropDepthScale; // SphereMesh radius 50 cm -> 6,160,000 cm (61.6 km)
 		constexpr double SkyDomeRadiusCm = SkyDomeScale * 50.0;
 
 		// High upper-right sun: consistent across directional light, sky dome, planet terminator, and moon.
@@ -51,8 +52,8 @@ namespace
 		constexpr const TCHAR* OrbitalPlanetAssetPath = TEXT("/Game/Models/Arena/SM_orbital_planet.SM_orbital_planet");
 		const FVector PlanetDirUe = FVector(0.778, -0.185, -0.600).GetSafeNormal();
 		const FRotator PlanetTilt = FRotator(-18.0, 48.0, 14.0);
-		constexpr double PlanetDistCm = 1260000.0;
-		constexpr double PlanetScale = 14800.0; // R = 740,000 cm; closest surface = 520,000 cm (> 410,000 cm)
+		constexpr double PlanetDistCm = 1260000.0 * BackdropDepthScale;
+		constexpr double PlanetScale = 14800.0 * BackdropDepthScale; // Same angular size; closest surface = 1,456,000 cm (> 1,150,000 cm)
 		constexpr double PlanetRadiusCm = PlanetScale * 50.0;
 		constexpr double AtmoScale = PlanetScale * 1.0075;
 
@@ -93,13 +94,13 @@ namespace
 
 		// Distinctly smaller distant cratered moon in upper-left sky (angular radius ~1.75 deg vs planet ~35.9 deg)
 		const FVector MoonDirUe = FVector(0.760, -0.560, 0.330).GetSafeNormal();
-		constexpr double MoonDistCm = 980000.0;
-		constexpr double MoonScale = 600.0; // R = 30,000 cm; closest surface = 950,000 cm
+		constexpr double MoonDistCm = 980000.0 * BackdropDepthScale;
+		constexpr double MoonScale = 600.0 * BackdropDepthScale; // Same angular size; closest surface = 2,660,000 cm
 		constexpr double MoonRadiusCm = MoonScale * 50.0;
 
 		// Distant non-playable orbital asteroid belt & framing clusters (strictly in front of planet, behind arena)
-		constexpr double BeltMinDistCm = 415000.0;
-		constexpr double BeltMaxDistCm = 490000.0;
+		constexpr double BeltMinDistCm = 415000.0 * BackdropDepthScale;
+		constexpr double BeltMaxDistCm = 490000.0 * BackdropDepthScale;
 
 		// Central reticle clear-cone (degrees) kept free of distant backdrop rock clutter
 		constexpr double ReticleClearYawDeg = 13.0;
@@ -148,18 +149,19 @@ namespace
 				{
 					return;
 				}
-				const double ClampedDist = FMath::Clamp(DistCm, BeltMinDistCm, BeltMaxDistCm);
+				const double ClampedDist = FMath::Clamp(DistCm * BackdropDepthScale, BeltMinDistCm, BeltMaxDistCm);
 				const FVector Pos = DirUe.GetSafeNormal() * ClampedDist;
 				const FRotator Rot(
 					Rng.FRandRange(0.0f, 360.0f),
 					Rng.FRandRange(0.0f, 360.0f),
 					Rng.FRandRange(0.0f, 360.0f)
 				);
-				// Mild non-uniform organic rock scaling so instances never look like uniform clones
+				// Scale rock size with depth to preserve angular size while staying behind the far carrier
+				const float ScaledBase = BaseScale * static_cast<float>(BackdropDepthScale);
 				const FVector Scale3D(
-					BaseScale * Rng.FRandRange(0.76f, 1.32f),
-					BaseScale * Rng.FRandRange(0.72f, 1.28f),
-					BaseScale * Rng.FRandRange(0.68f, 1.22f)
+					ScaledBase * Rng.FRandRange(0.76f, 1.32f),
+					ScaledBase * Rng.FRandRange(0.72f, 1.28f),
+					ScaledBase * Rng.FRandRange(0.68f, 1.22f)
 				);
 				const int32 Bucket = (ForcedBucket >= 0) ? (ForcedBucket % BeltMeshCount) : Rng.RandRange(0, BeltMeshCount - 1);
 				Out.Add({ Bucket, FTransform(Rot, Pos, Scale3D) });
@@ -1290,12 +1292,13 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 
 bool FSpaceArenaOrbitalBackdropProjectionTest::RunTest(const FString& Parameters)
 {
-	// 1. Strict depth ordering: max playable arena span (~365,000 cm) < belt < planet surface < planet far < sky dome
+	// 1. Strict depth ordering: max carrier span (~1,050,000 cm) < SafeSkyMinDistCm (1,150,000 cm) < belt < planet surface < planet far < sky dome
 	const double PlanetNearCm = OrbitalVista::PlanetDistCm - OrbitalVista::PlanetRadiusCm;
 	const double PlanetFarCm = OrbitalVista::PlanetDistCm + OrbitalVista::PlanetRadiusCm;
 	const double AtmoRadiusCm = OrbitalVista::AtmoScale * 50.0;
 	const double AtmoNearCm = OrbitalVista::PlanetDistCm - AtmoRadiusCm;
 
+	TestTrue(TEXT("Safe sky min distance clears ~10.5 km carrier span"), OrbitalVista::SafeSkyMinDistCm >= 1150000.0);
 	TestTrue(TEXT("Belt min depth exceeds max playable arena span"), OrbitalVista::BeltMinDistCm > OrbitalVista::SafeSkyMinDistCm);
 	TestTrue(TEXT("Belt max depth stays in front of planet atmosphere"), OrbitalVista::BeltMaxDistCm < AtmoNearCm);
 	TestTrue(TEXT("Planet near surface exceeds safe sky depth"), PlanetNearCm > OrbitalVista::SafeSkyMinDistCm);

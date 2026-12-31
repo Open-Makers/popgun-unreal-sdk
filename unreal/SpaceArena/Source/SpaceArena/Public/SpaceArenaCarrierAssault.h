@@ -1,9 +1,12 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "UObject/StrongObjectPtr.h"
 
 class AActor;
 class UMaterialInstanceDynamic;
+class UMaterialInterface;
+class USceneComponent;
 class UStaticMeshComponent;
 class UWorld;
 
@@ -71,13 +74,59 @@ namespace SpaceArenaAssault
 		FVector PosCm = FVector::ZeroVector;
 	};
 
+	struct FTurretAnimState
+	{
+		float DoorOpen = 0.0f;
+		float ElevatorRise = 0.0f;
+		float YawDeg = 0.0f;
+		float PitchDeg = 0.0f;
+		float TimeSinceTargetSec = 100.0f;
+		float HeatFlash = 0.0f;
+	};
+
 	struct FObjectiveVisual
 	{
+		TWeakObjectPtr<AActor> OwnerActor;
 		TArray<TWeakObjectPtr<UStaticMeshComponent>> Body;
+		TArray<TStrongObjectPtr<UMaterialInterface>> OriginalBodyMaterials;
+		TStrongObjectPtr<UMaterialInstanceDynamic> WreckMat;
 		TWeakObjectPtr<UStaticMeshComponent> Shutter;
 		TWeakObjectPtr<UStaticMeshComponent> Reactor;
 		TWeakObjectPtr<UStaticMeshComponent> Fire;
 		TWeakObjectPtr<UMaterialInstanceDynamic> ReactorMat;
+
+		// Shield generator animated/damageable parts
+		TWeakObjectPtr<UStaticMeshComponent> ShieldMainHousing;
+		TWeakObjectPtr<UStaticMeshComponent> ShieldUpperPlate;
+		TWeakObjectPtr<UStaticMeshComponent> ShieldMasts[3];
+		float PhaseOffsetSec = 0.0f;
+		uint32 VisualSeed = 0;
+
+		// Retractable rail pod (PD-02) pivots, parts, MIDs and state
+		TWeakObjectPtr<USceneComponent> TurretElevatorPivot;
+		TWeakObjectPtr<USceneComponent> TurretYawPivot;
+		TWeakObjectPtr<USceneComponent> TurretPitchPivot;
+		TWeakObjectPtr<UStaticMeshComponent> TurretDoorPos;
+		TWeakObjectPtr<UStaticMeshComponent> TurretDoorNeg;
+		TWeakObjectPtr<UStaticMeshComponent> TurretSideArmourPos;
+		TWeakObjectPtr<UStaticMeshComponent> TurretSideArmourNeg;
+		TWeakObjectPtr<UStaticMeshComponent> TurretRoofFairing;
+		TWeakObjectPtr<UStaticMeshComponent> TurretSensorEye;
+		TWeakObjectPtr<UStaticMeshComponent> TurretAccelChannel;
+		TWeakObjectPtr<USceneComponent> TurretMuzzleFlash;
+		TWeakObjectPtr<UMaterialInstanceDynamic> TurretHatchMat;
+		TWeakObjectPtr<UMaterialInstanceDynamic> TurretSensorMat;
+		TWeakObjectPtr<UMaterialInstanceDynamic> TurretChannelMat;
+		TWeakObjectPtr<UMaterialInstanceDynamic> TurretMuzzleFlashMat;
+		FLinearColor TeamIndicatorColor = FLinearColor::White;
+		FTurretAnimState TurretState;
+		float LastTargetSec = -100.0f;
+		float LastShotSec = -100.0f;
+		FVector LastShotDirWorld = FVector::ZeroVector;
+		int64 OwnerId = 0;
+		int64 StickyTargetId = -1;
+		float NextTargetQuerySec = -100.0f;
+
 		bool bWreck = false;
 	};
 
@@ -121,10 +170,31 @@ namespace SpaceArenaAssault
 	// Matches rules-space/src/assault.rs plasma flak engagement range (960 m).
 	constexpr double FlakRangeCm = 96000.0;
 
-	// Carrier origin Z in UE cm (Aurora team 1 = -91500 cm, Bastion team 2 = +94500 cm).
+	// Carrier origin in UE cm (Aurora team 1, Bastion team 2).
+	inline FVector CarrierOriginCm(int32 Team)
+	{
+		return (Team == 1) ? FVector(-355500.0, -20000.0, -162000.0) : FVector(372500.0, 36000.0, 165000.0);
+	}
+
+	// Carrier origin Z in UE cm (Aurora team 1 = -162000 cm, Bastion team 2 = +165000 cm).
 	inline double CarrierOriginZCm(int32 Team)
 	{
-		return (Team == 1) ? -91500.0 : 94500.0;
+		return CarrierOriginCm(Team).Z;
+	}
+
+	// Carrier world yaw in degrees (Aurora team 1 = 0 deg, Bastion team 2 = -72 deg).
+	inline double CarrierYawDeg(int32 Team)
+	{
+		return (Team == 2) ? -72.0 : 0.0;
+	}
+
+	// Horizontal outward normal for a flank-mounted ShieldGen derived from which side of the
+	// carrier's long axis PosCm sits on.
+	inline FVector ShieldGenOutwardNormal(int32 Team, const FVector& PosCm)
+	{
+		const FVector CarrierRight = FRotator(0.0, CarrierYawDeg(Team), 0.0).RotateVector(FVector::RightVector);
+		const double Lateral = FVector::DotProduct(PosCm - CarrierOriginCm(Team), CarrierRight);
+		return (Lateral >= 0.0) ? CarrierRight : -CarrierRight;
 	}
 
 	inline bool IsVentralTurret(int32 Kind, int32 Team, double PosZCm)
@@ -139,6 +209,10 @@ namespace SpaceArenaAssault
 
 	// Mirrors rules_space::encode_aim_oct on the server-space direction; (0, 0) is never returned.
 	SPACEARENA_API FVector2D EncodeAimOctahedral(const FVector& DirUe);
+	// Converts FPopgunEntity.Rotation for server-slewed turrets and plasma bolts into a UE world unit direction.
+	SPACEARENA_API FVector TurretAimDirFromEntityRotation(const FRotator& EntityRotation);
+	// Computes world muzzle position matching server PD geometry (pivot = anchor + normal*7 m, muzzle = pivot + aim*20 m).
+	SPACEARENA_API FVector TurretMuzzleCm(const FVector& AnchorCm, const FVector& MountNormalUe, const FVector& AimDirUe);
 	SPACEARENA_API FRotator LaunchRotation(int32 Team);
 	SPACEARENA_API float HitRadiusCm(int32 Kind);
 	// Mirrors rules-space carriers::carrier_spawn(team, 0) and (Aurora only) is_in_hangar_zone.
@@ -149,19 +223,41 @@ namespace SpaceArenaAssault
 	// Kind is an entity kind, or HullSurface for a carrier hull.
 	SPACEARENA_API EHitFeedback ClassifyHit(int32 Kind, bool bHasShield);
 
+	// Pure turret deploy/retract/slew state machine (unit-testable without components).
+	SPACEARENA_API void StepTurretState(
+		FTurretAnimState& State,
+		float Dt,
+		bool bHasTarget,
+		float DesiredYawDeg,
+		float DesiredPitchDeg,
+		float HpFraction,
+		bool bAlive
+	);
+
 	SPACEARENA_API AActor* SpawnObjectiveActor(
 		UWorld* World,
 		int32 Kind,
 		bool bFriendly,
+		int32 Team,
+		int64 EntityId,
 		const FVector& PosCm,
 		FObjectiveVisual& OutVisual
 	);
-	// Damage stages: sparks below 66%, fire glow below 33%, dark wreck once dead.
+	// Updates procedural subsystem visuals; Dt is required so animations advance deterministically.
+	// EngagedAimDirUe: non-null unit UE world direction when the server reports an engaged turret.
 	SPACEARENA_API void UpdateObjectiveVisual(
 		FObjectiveVisual& Visual,
 		int32 Kind,
 		float HpFraction,
 		bool bAlive,
+		float TimeSec,
+		float Dt,
+		const FVector* EngagedAimDirUe = nullptr
+	);
+	// Notifies a turret visual that its server entity emitted a plasma bolt along BoltDirWorld.
+	SPACEARENA_API void NotifyObjectiveShot(
+		FObjectiveVisual& Visual,
+		const FVector& BoltDirWorld,
 		float TimeSec
 	);
 }

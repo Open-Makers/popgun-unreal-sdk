@@ -60,6 +60,37 @@ struct FSpaceArenaRadarContact
 	bool bIsLocked = false;
 };
 
+namespace SpaceArenaDock
+{
+	constexpr uint8 DockPhaseNone = 0;
+	constexpr uint8 DockPhaseApproach = 1;
+	constexpr uint8 DockPhaseLanded = 2;
+	constexpr uint8 DockToggleShieldCmd = 6;
+	constexpr float GearExtendDurationSec = 0.6f;
+	constexpr float GearRetractDurationSec = 0.4f;
+
+	inline uint8 DecodeDockPhase(uint8 Aux)
+	{
+		const uint8 Phase = Aux & 0x3u;
+		return (Phase <= DockPhaseLanded) ? Phase : DockPhaseNone;
+	}
+
+	inline float StepLandingGearAlpha(float CurrentAlpha, uint8 DockPhase, float DeltaSeconds)
+	{
+		const float Clamped = FMath::Clamp(CurrentAlpha, 0.0f, 1.0f);
+		if (DeltaSeconds <= 0.0f)
+		{
+			return Clamped;
+		}
+		const bool bShouldExtend = (DockPhase == DockPhaseApproach || DockPhase == DockPhaseLanded);
+		if (bShouldExtend)
+		{
+			return FMath::Clamp(Clamped + DeltaSeconds / GearExtendDurationSec, 0.0f, 1.0f);
+		}
+		return FMath::Clamp(Clamped - DeltaSeconds / GearRetractDurationSec, 0.0f, 1.0f);
+	}
+}
+
 UCLASS()
 class SPACEARENA_API ASpaceArenaPawn : public APawn
 {
@@ -74,6 +105,8 @@ public:
 	const FString& GetServerAddress() const { return ConfiguredServerAddress; }
 	const FString& GetPilotName() const { return PilotName; }
 	bool IsTelemetryVisible() const { return bShowTelemetry; }
+	bool IsControlsOverlayVisible() const { return bShowControlsOverlay; }
+	float GetKeyHintAlpha() const;
 	bool IsMouseCaptured() const { return bMouseCaptured; }
 	uint64 GetMacMouseEventCount() const;
 	FVector2D GetLastConsumedMouseDelta() const { return LastConsumedMouseDelta; }
@@ -93,7 +126,7 @@ public:
 	int32 GetShipClass() const { return ShipClassIndex; }
 
 	// Flight & aim state for HUD
-	static constexpr float BaseMaxTurnDeg = 135.0f;
+	static constexpr float BaseMaxTurnDeg = 100.0f;
 	static constexpr float GimbalConeDeg = 24.0f;
 	static constexpr float MinMouseSensitivity = 0.20f;
 	static constexpr float MaxMouseSensitivity = 3.00f;
@@ -125,6 +158,8 @@ public:
 	FVector GetLocalVelocityCm() const { return LocalVelocityCm; }
 	FVector2D GetCockpitSwayPx() const { return CockpitSwayPx; }
 	FVector2D GetVirtualSteerStick() const;
+	// World point 1 km out along the mouse-aim direction the ship is turning toward
+	FVector GetMouseAimPointWorld() const;
 	bool IsOutOfBounds() const { return bOutOfBounds; }
 
 	// Combat, weapons, damage & missile state for HUD
@@ -168,6 +203,12 @@ public:
 			: 1.0f;
 	}
 	bool IsNearResupply() const;
+	uint8 GetDockPhase() const { return OwnDockPhase; }
+	bool IsDocked() const { return OwnDockPhase != SpaceArenaDock::DockPhaseNone; }
+	bool IsLanded() const { return OwnDockPhase == SpaceArenaDock::DockPhaseLanded; }
+	bool IsInOwnHangar() const;
+	bool CanRequestDock() const;
+	bool IsExteriorDockApproach() const { return bOwnExteriorDockApproach; }
 	float GetResupplyFlashAlpha() const { return ResupplyFlashAlpha; }
 	float GetShieldsDownBannerTimer() const { return ShieldsDownBannerTimer; }
 	const FString& GetShieldsDownBannerText() const { return ShieldsDownBannerText; }
@@ -237,11 +278,15 @@ private:
 		bool bHitByPlayer = false;
 		bool bKillCountedThisLife = false;
 		uint8 ShipId = 0;
+		int64 OwnerId = 0;
 		int32 EntityKind = 0;
 		int32 Team = 0;
 		float MaxHp = 100.0f;
 		float MaxShield = 100.0f;
 		float NextDamageSparkTime = 0.0f;
+		uint8 DockPhase = SpaceArenaDock::DockPhaseNone;
+		float GearAlpha = 0.0f;
+		TWeakObjectPtr<USceneComponent> LandingGearRoot;
 		SpaceArenaAssault::FObjectiveVisual Objective;
 	};
 
@@ -359,7 +404,8 @@ private:
 		const FVector& SpawnLocation,
 		TArray<TWeakObjectPtr<UStaticMeshComponent>>& OutPlumes,
 		TArray<TWeakObjectPtr<UMaterialInstanceDynamic>>& OutPlumeMats,
-		TArray<FVector>& OutExhaustBaseOffsets
+		TArray<FVector>& OutExhaustBaseOffsets,
+		TWeakObjectPtr<USceneComponent>& OutLandingGearRoot
 	);
 
 	UPROPERTY(VisibleAnywhere)
@@ -423,21 +469,43 @@ private:
 
 	struct FPlasmaBoltPoolSlot
 	{
-		TWeakObjectPtr<UStaticMeshComponent> Component;
-		TWeakObjectPtr<UMaterialInstanceDynamic> Material;
+		TWeakObjectPtr<UStaticMeshComponent> CoreComponent;
+		TWeakObjectPtr<UMaterialInstanceDynamic> CoreMaterial;
+		TWeakObjectPtr<UStaticMeshComponent> HaloComponent;
+		TWeakObjectPtr<UMaterialInstanceDynamic> HaloMaterial;
 		int64 EntityId = -1;
 		FVector SnapPosCm = FVector::ZeroVector;
 		FVector VelocityCm = FVector::ZeroVector;
+		FVector LastRenderPosCm = FVector::ZeroVector;
 		uint32 LastSnapTick = 0;
 		float TimeSinceSnap = 0.0f;
 		int32 Team = 0;
 		bool bSeenThisFrame = false;
 	};
+	struct FPlasmaImpactPoolSlot
+	{
+		TWeakObjectPtr<UStaticMeshComponent> Component;
+		TWeakObjectPtr<UMaterialInstanceDynamic> Material;
+		int64 AttachEntityId = -1;
+		FVector WorldPosCm = FVector::ZeroVector;
+		FVector LocalOffsetCm = FVector::ZeroVector;
+		float Age = 0.0f;
+		float Lifetime = 0.0f;
+		float StartScale = 1.0f;
+		float EndScale = 1.0f;
+		float BaseIntensity = 4.0f;
+		bool bShieldShimmer = false;
+		bool bAttachLocalPlayer = false;
+		bool bActive = false;
+	};
 	TWeakObjectPtr<AActor> PlasmaBoltPoolActor;
 	TArray<FPlasmaBoltPoolSlot> PlasmaBoltPool;
 	TMap<int64, int32> ActivePlasmaBoltSlots;
+	TArray<FPlasmaImpactPoolSlot> PlasmaImpactPool;
 	void UpdatePlasmaBoltVisual(UWorld* World, const FPopgunEntity& Entity, uint32 CurrentSnapTick, float SafeDt);
-	void FinalizePlasmaBoltPool();
+	void FinalizePlasmaBoltPool(UWorld* World);
+	void SpawnPlasmaImpactFx(UWorld* World, const FVector& HitPosCm, bool bShieldHit, int64 FollowEntityId, bool bFollowLocalPlayer, const FVector& ShipCenterCm);
+	void UpdatePlasmaImpactPool(float SafeDt);
 
 	static constexpr int32 PredictionHistoryCapacity = 64;
 	static constexpr int32 MaxActiveBolts = 64;
@@ -492,6 +560,17 @@ private:
 	int64 LocalEntityId = 0;
 	int32 LocalTeam = 0;
 	FCarrierAssaultHud Assault;
+	uint8 OwnDockPhase = SpaceArenaDock::DockPhaseNone;
+	bool bOwnExteriorDockApproach = false;
+	bool bHasServerDockPose = false;
+	FVector ServerDockPosCm = FVector::ZeroVector;
+	FQuat ServerDockQuat = FQuat::Identity;
+	FVector LastOwnServerPosCm = FVector::ZeroVector;
+	bool bHasLastOwnServerPos = false;
+	double LastOwnServerSnapTimeSec = 0.0;
+	FVector EstimatedOwnServerVelCm = FVector::ZeroVector;
+	float OwnGearAlpha = 0.0f;
+	TWeakObjectPtr<USceneComponent> OwnLandingGearRoot;
 	bool bPendingLaunchFacing = false;
 	FVector LatchedTorpedoAimWorld = FVector::ZeroVector;
 	float LatchedTorpedoAimTimerSec = 0.0f;
@@ -556,9 +635,11 @@ private:
 	bool bWasAppForeground = true;
 	bool bCockpitView = false;
 	bool bShowTelemetry = false;
+	bool bShowControlsOverlay = false;
 	bool bMenuVisible = true;
 	bool bHasLocalPosition = false;
 	bool bWasConnected = false;
+	float KeyHintElapsedSec = 0.0f;
 
 	FVector2D LastConsumedMouseDelta = FVector2D::ZeroVector;
 #if PLATFORM_MAC

@@ -22,6 +22,7 @@ fn mk_ship(owner: u32, pos: [f32; 3], hp: f32, shield: f32) -> DecodedEntity {
         shot_seq: 0,
         weapon: 0,
         character: 0,
+        aux: 0,
     }
 }
 
@@ -1904,6 +1905,129 @@ fn carriers_aurora_bots_launch_out_of_the_hangar_unharmed() {
 }
 
 #[test]
+fn carriers_aurora_bots_relaunch_after_alive_respawn_teleport() {
+    use rules_space::carriers::{CARRIERS_MAP, CARRIERS_MAP_HASH, carrier_spawn};
+    use rules_space::{SpaceConfig, SpaceEvent, SpaceInput, SpaceRules, TEAM_AURORA};
+    use sim::{JoinData, MapData, PlayerId, Sim};
+    use std::collections::BTreeMap;
+
+    let mut sim = Sim::<SpaceRules>::new(&MapData::default(), SpaceConfig::carriers(), 3, 30);
+    let ids: Vec<PlayerId> = [0, 10, 1, 11, 2, 12, 3, 13]
+        .into_iter()
+        .map(PlayerId)
+        .collect();
+    for id in &ids {
+        sim.join(
+            *id,
+            &JoinData {
+                name: format!("BOT-{:02}-{}", id.0 + 1, id.0 + 1),
+            },
+        );
+    }
+    let aurora: Vec<PlayerId> = ids
+        .iter()
+        .copied()
+        .filter(|id| sim.state.ship_of(*id).expect("ship").team == TEAM_AURORA)
+        .collect();
+    let mut bots: Vec<SpaceBotAi> = aurora
+        .iter()
+        .map(|id| {
+            let mut ai = SpaceBotAi::new(id.0 + 1);
+            ai.sync_map(CARRIERS_MAP, CARRIERS_MAP_HASH);
+            ai
+        })
+        .collect();
+
+    let snapshot = |sim: &Sim<SpaceRules>| -> Vec<DecodedEntity> {
+        ids.iter()
+            .map(|id| {
+                let ship = sim.state.ship_of(*id).expect("ship");
+                let p = sim.world.get(ship.entity).expect("entity").position;
+                DecodedEntity {
+                    team: ship.team,
+                    character: ship.kind,
+                    ..mk_ship(id.0, p.to_array(), ship.hull, ship.shield)
+                }
+            })
+            .collect()
+    };
+    let dt = 1.0 / 30.0;
+
+    // First launch out of the hangar so every bot finishes launch_phase and enters open space.
+    for tick in 1..=240u32 {
+        let snap = snapshot(&sim);
+        let mut inputs = BTreeMap::new();
+        for (id, ai) in aurora.iter().zip(&mut bots) {
+            let (inp, vert) = ai.step(dt, id.0, None, BotDifficulty::Normal, tick, 30, tick, &snap);
+            inputs.insert(
+                *id,
+                SpaceInput {
+                    thrust_x: inp.move_x,
+                    thrust_y: vert,
+                    thrust_z: inp.move_y,
+                    aim_oct_x: inp.aim_oct_x,
+                    aim_oct_y: inp.aim_oct_y,
+                    ..SpaceInput::default()
+                },
+            );
+        }
+        sim.tick(inputs);
+    }
+
+    // Mirror assault::reset_round: teleport alive bots straight back to their Aurora hangar
+    // spawn with zero velocity and no dead frame.
+    for &id in &aurora {
+        let entity = sim.state.ship_of(id).expect("ship").entity;
+        let e = sim.world.get_mut(entity).expect("entity");
+        e.position = carrier_spawn(TEAM_AURORA, id.0 as usize).into();
+        e.velocity = Default::default();
+    }
+
+    let mut collisions = 0usize;
+    for tick in 241..=480u32 {
+        let snap = snapshot(&sim);
+        let mut inputs = BTreeMap::new();
+        for (id, ai) in aurora.iter().zip(&mut bots) {
+            let (inp, vert) = ai.step(dt, id.0, None, BotDifficulty::Normal, tick, 30, tick, &snap);
+            inputs.insert(
+                *id,
+                SpaceInput {
+                    thrust_x: inp.move_x,
+                    thrust_y: vert,
+                    thrust_z: inp.move_y,
+                    aim_oct_x: inp.aim_oct_x,
+                    aim_oct_y: inp.aim_oct_y,
+                    ..SpaceInput::default()
+                },
+            );
+        }
+        let events = sim.tick(inputs);
+        collisions += events
+            .iter()
+            .filter(|e| matches!(e, SpaceEvent::Collision { .. }))
+            .count();
+    }
+
+    assert_eq!(
+        collisions, 0,
+        "bots should re-enter hangar launch cleanly after an alive round-reset respawn"
+    );
+    let clear_x = rules_space::carriers::aurora_hangar_clear_x();
+    for id in &aurora {
+        let e = snapshot(&sim)
+            .into_iter()
+            .find(|e| e.owner == id.0)
+            .expect("entity");
+        assert!(
+            e.x <= clear_x,
+            "bot {} stuck in Aurora hangar after round-reset respawn at x={} (clear_x={clear_x})",
+            id.0,
+            e.x
+        );
+    }
+}
+
+#[test]
 fn carriers_bomber_prefers_subsystems_then_core_and_fires_torpedo_in_window() {
     let mut bomber = mk_unit(1, [0.0, 0.0, 0.0], 1, 1);
     let fighter = mk_unit(2, [100.0, 0.0, 0.0], 2, 0);
@@ -2330,6 +2454,40 @@ fn carriers_bots_avoid_bastion_bridge_and_flanks_without_penetrating() {
 }
 
 #[test]
+fn carriers_flank_shield_gen_outward_normal_and_los() {
+    use rules_space::carriers::{Hull, subsystem_anchors};
+    use rules_space::{KIND_SHIELD_GEN, TEAM_AURORA, TEAM_BASTION};
+
+    let ai = carriers_bot(1);
+    for (team, hull) in [(TEAM_AURORA, Hull::Aurora), (TEAM_BASTION, Hull::Bastion)] {
+        let anchors = subsystem_anchors(hull);
+        for (idx, &(pos, normal)) in anchors[0..2].iter().enumerate() {
+            let shield_gen = DecodedEntity {
+                yaw: normal.z.atan2(normal.x),
+                hp: 600.0,
+                shield: 0.0,
+                ..mk_unit(20 + idx as u32, pos.to_array(), team, KIND_SHIELD_GEN)
+            };
+            let outward = crate::bot_ai::subsystem_outward(shield_gen);
+            assert!(
+                outward[1].abs() < 1e-4 && v_dot(outward, normal.to_array()) > 0.999,
+                "{hull:?} shield gen {idx} outward {outward:?} != {normal:?}"
+            );
+            let open_side = v_add(pos.to_array(), v_scale(outward, 400.0));
+            let opposite_side = v_sub(pos.to_array(), v_scale(outward, 400.0));
+            assert!(
+                ai.has_subsystem_los(open_side, shield_gen),
+                "{hull:?} shield gen {idx} must have clear LOS from open flank"
+            );
+            assert!(
+                !ai.has_subsystem_los(opposite_side, shield_gen),
+                "{hull:?} shield gen {idx} must be occluded from opposite flank"
+            );
+        }
+    }
+}
+
+#[test]
 fn carriers_aurora_bomber_with_zero_torpedoes_rearms_without_hull_collision() {
     use rules_space::carriers::{
         CARRIERS_MAP, CARRIERS_MAP_HASH, aurora_rearm_point, carrier_spawn, hull_penetration,
@@ -2403,4 +2561,31 @@ fn carriers_aurora_bomber_with_zero_torpedoes_rearms_without_hull_collision() {
             "Aurora bomber collided with carrier hull while rearming at bay {slot}: overlap {max_overlap:.2} m"
         );
     }
+}
+
+#[test]
+fn bot_ai_ignores_docked_enemies() {
+    let me = mk_unit(1, [0.0, 0.0, 0.0], 1, 0);
+    let docked_near = DecodedEntity {
+        aux: rules_space::DOCK_LANDED,
+        ..mk_unit(2, [0.0, 0.0, -80.0], 2, 0)
+    };
+    let flying_far = mk_unit(3, [0.0, 0.0, -300.0], 2, 0);
+    let mut ai = carriers_bot(1);
+    ai.clear_launch_phase();
+    step_carriers_bot(&mut ai, 1, &[me, docked_near, flying_far]);
+    assert_eq!(
+        ai.tracked_target(),
+        Some(3),
+        "bot AI must ignore docked enemy (aux != 0) and target airborne enemy"
+    );
+
+    let mut ai_only_docked = carriers_bot(1);
+    ai_only_docked.clear_launch_phase();
+    step_carriers_bot(&mut ai_only_docked, 1, &[me, docked_near]);
+    assert_eq!(
+        ai_only_docked.tracked_target(),
+        None,
+        "bot AI must not target a lone docked enemy"
+    );
 }

@@ -264,6 +264,33 @@ pub unsafe extern "C" fn popgun_client_set_space_roll(client: *mut PopgunClient,
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn popgun_client_set_space_missile_target(
+    client: *mut PopgunClient,
+    owner_id: u32,
+) {
+    if client.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        unsafe { &mut *client }.set_space_missile_target(owner_id);
+    }));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn popgun_client_set_space_nose(
+    client: *mut PopgunClient,
+    oct_x: f32,
+    oct_y: f32,
+) {
+    if client.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        unsafe { &mut *client }.set_space_nose(oct_x, oct_y);
+    }));
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn popgun_client_set_fps_input(
     client: *mut PopgunClient,
     move_forward: i8,
@@ -451,7 +478,7 @@ pub unsafe extern "C" fn popgun_client_get_entities(
                 shot_seq: e.shot_seq,
                 weapon: e.weapon,
                 character: e.character,
-                _pad: 0,
+                aux: e.aux,
             };
             unsafe {
                 out_buf.add(i).write(entry);
@@ -563,6 +590,30 @@ pub unsafe extern "C" fn popgun_space_obstacles(
     #[cfg(not(feature = "genre-space"))]
     {
         let _ = (out_buf, max_count);
+        0
+    }
+}
+
+/// Returns 1 if a ship of `team` at `(x, y, z)` (server metres) can request carrier docking
+/// (inside own hangar footprint, or within the exterior bay mouth cone with clear hull and
+/// asteroid line of approach); returns 0 otherwise, on non-finite input, panic, or without
+/// `genre-space`.
+#[cfg(not(target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn popgun_space_can_request_dock(team: u8, x: f32, y: f32, z: f32) -> u8 {
+    #[cfg(feature = "genre-space")]
+    {
+        if ![x, y, z].iter().all(|c| c.is_finite()) {
+            return 0;
+        }
+        catch_unwind(AssertUnwindSafe(|| {
+            u8::from(rules_space::can_request_dock(team, [x, y, z].into()))
+        }))
+        .unwrap_or(0)
+    }
+    #[cfg(not(feature = "genre-space"))]
+    {
+        let _ = (team, x, y, z);
         0
     }
 }
@@ -837,6 +888,7 @@ mod pump_tests {
         for _ in 0..4 {
             fw.write_u8(255);
         }
+        fw.write_u8(0);
         EntityState {
             id,
             data: fw.as_bytes().to_vec(),

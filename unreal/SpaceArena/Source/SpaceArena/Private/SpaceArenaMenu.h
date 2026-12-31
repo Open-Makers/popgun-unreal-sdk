@@ -5,6 +5,17 @@
 
 class ASpaceArenaPawn;
 class SEditableTextBox;
+class SScrollBox;
+
+enum class ESpaceArenaMenuTab : uint8
+{
+	Session = 0,
+	Controls,
+	Display,
+	Audio,
+	Bots,
+	Keybinds,
+};
 
 class SSpaceArenaMenu : public SCompoundWidget
 {
@@ -20,7 +31,11 @@ public:
 
 	void SyncFromPawn();
 
+	ESpaceArenaMenuTab GetActiveTab() const { return ActiveTab; }
+	int32 GetBuiltKeybindRowCount() const { return BuiltKeybindRowCount; }
+
 private:
+	FReply SelectTab(ESpaceArenaMenuTab Tab);
 	FReply HandleConnectOrDisconnect();
 	FReply HandleResume();
 	FReply HandleQuit();
@@ -32,12 +47,29 @@ private:
 	FReply HandleNextTrack();
 	FReply HandleToggleMusicMute();
 
+	TSharedRef<SWidget> BuildHeader() const;
+	TSharedRef<SWidget> BuildTabBar();
+	TSharedRef<SWidget> BuildTabButton(ESpaceArenaMenuTab Tab, const FString& Label, const TCHAR* KeyHint = nullptr);
+	TSharedRef<SWidget> BuildFooter();
+
+	TSharedRef<SWidget> BuildSessionTab();
+	TSharedRef<SWidget> BuildControlsTab();
+	TSharedRef<SWidget> BuildDisplayTab();
+	TSharedRef<SWidget> BuildAudioTab();
+	TSharedRef<SWidget> BuildBotsTab();
+	TSharedRef<SWidget> BuildKeybindsTab();
+
 	TSharedRef<SWidget> MakeSectionHeader(const FString& Title, const FLinearColor& Color) const;
 	TSharedRef<SWidget> MakeChoiceButton(const FString& Label, TFunction<bool()> IsSelected, FOnClicked OnClicked) const;
+	TSharedRef<SWidget> MakeShipClassCard(int32 ClassIndex, const FString& Label);
+	TSharedRef<SWidget> MakeLabeledRow(const FString& Label, TSharedRef<SWidget> Content) const;
 
 	TWeakObjectPtr<ASpaceArenaPawn> OwnerPawn;
 	TSharedPtr<SEditableTextBox> PlayerNameBox;
 	TSharedPtr<SEditableTextBox> ServerAddressBox;
+	TSharedPtr<SScrollBox> TabScrollBox;
+	ESpaceArenaMenuTab ActiveTab = ESpaceArenaMenuTab::Session;
+	int32 BuiltKeybindRowCount = 0;
 	float PendingBotSliderValue = 4.0f;
 	float PendingSensitivityValue = 1.0f;
 };

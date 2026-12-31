@@ -66,6 +66,9 @@ struct POPGUNSDK_API FPopgunEntity
 
 	UPROPERTY(BlueprintReadWrite, Category = "PopGun")
 	int32 Character = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "PopGun")
+	uint8 Aux = 0;
 };
 
 USTRUCT(BlueprintType)

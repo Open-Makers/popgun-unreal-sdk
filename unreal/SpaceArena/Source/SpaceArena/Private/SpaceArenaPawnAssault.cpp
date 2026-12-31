@@ -243,7 +243,7 @@ void ASpaceArenaPawn::UpdateAssaultState(const TArray<FPopgunEntity>& Entities, 
 
 	for (int32 Team = 1; Team <= 2; ++Team)
 	{
-		// Fail closed: unseen outer subsystems stay alive until all 2 gens, 2 turrets and 4 engines are accounted for.
+		// Fail closed: unseen outer subsystems stay alive until all 2 gens, 6 turrets and 4 engines are accounted for.
 		const int32 EffectiveShieldGenAlive = ShieldGenAlive[Team] + FMath::Max(0, ExpectedShieldGensPerHull - ShieldGenSeen[Team]);
 		const int32 EffectiveTurretAlive = Next.TurretAlive[Team] + FMath::Max(0, ExpectedTurretsPerHull - Next.TurretTotal[Team]);
 		const int32 EffectiveEngineAlive = EngineAlive[Team] + FMath::Max(0, ExpectedEnginesPerHull - EngineSeen[Team]);

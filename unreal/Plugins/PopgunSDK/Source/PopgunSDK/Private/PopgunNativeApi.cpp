@@ -190,6 +190,12 @@ bool FPopgunNativeApi::Load(const FString& PluginBaseDir)
 	{
 		UE_LOG(LogPopgunSDK, Warning, TEXT("popgun_ffi has no popgun_space_carrier_contact export; carrier hull prediction disabled."));
 	}
+	space_can_request_dock = reinterpret_cast<popgun_space_can_request_dock_fn>(
+		FPlatformProcess::GetDllExport(DllHandle, TEXT("popgun_space_can_request_dock")));
+	if (space_can_request_dock == nullptr)
+	{
+		UE_LOG(LogPopgunSDK, Warning, TEXT("popgun_ffi has no popgun_space_can_request_dock export; exterior dock prompt disabled."));
+	}
 
 	space_carrier_raycast = reinterpret_cast<popgun_space_carrier_raycast_fn>(
 		FPlatformProcess::GetDllExport(DllHandle, TEXT("popgun_space_carrier_raycast")));
@@ -210,6 +216,18 @@ bool FPopgunNativeApi::Load(const FString& PluginBaseDir)
 	if (client_set_space_roll == nullptr)
 	{
 		UE_LOG(LogPopgunSDK, Warning, TEXT("popgun_ffi has no popgun_client_set_space_roll export; roll replication disabled."));
+	}
+	client_set_space_missile_target = reinterpret_cast<popgun_client_set_space_missile_target_fn>(
+		FPlatformProcess::GetDllExport(DllHandle, TEXT("popgun_client_set_space_missile_target")));
+	if (client_set_space_missile_target == nullptr)
+	{
+		UE_LOG(LogPopgunSDK, Warning, TEXT("popgun_ffi has no popgun_client_set_space_missile_target export; explicit missile target disabled."));
+	}
+	client_set_space_nose = reinterpret_cast<popgun_client_set_space_nose_fn>(
+		FPlatformProcess::GetDllExport(DllHandle, TEXT("popgun_client_set_space_nose")));
+	if (client_set_space_nose == nullptr)
+	{
+		UE_LOG(LogPopgunSDK, Warning, TEXT("popgun_ffi has no popgun_client_set_space_nose export; nose aim replication disabled."));
 	}
 
 	bLoaded = true;
@@ -319,9 +337,12 @@ void FPopgunNativeApi::ResetPointers()
 	client_get_net_stats = nullptr;
 	space_obstacles = nullptr;
 	space_carrier_contact = nullptr;
+	space_can_request_dock = nullptr;
 	space_carrier_raycast = nullptr;
 	client_send_moba_command = nullptr;
 	client_get_moba_hud = nullptr;
 	client_set_space_shield_cmd = nullptr;
 	client_set_space_roll = nullptr;
+	client_set_space_missile_target = nullptr;
+	client_set_space_nose = nullptr;
 }

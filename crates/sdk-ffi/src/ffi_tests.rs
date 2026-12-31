@@ -165,6 +165,7 @@ fn loopback_handshake_and_snapshot_decode() {
                     for _ in 0..4 {
                         fw.write_u8(255);
                     }
+                    fw.write_u8(rules_space::DOCK_LANDED);
                     let snap = FullSnapshot {
                         tick: 101,
                         map_epoch: 1,
@@ -209,6 +210,7 @@ fn loopback_handshake_and_snapshot_decode() {
         assert_eq!(entities[0].owner, 7);
         assert_eq!(entities[0].is_own, 1);
         assert_eq!((entities[0].team, entities[0].character), (2, 1));
+        assert_eq!(entities[0].aux, rules_space::DOCK_LANDED);
         assert!((entities[0].yaw - 1.25).abs() < 1e-6);
         let space = crate::genre::lookup_genre("space").unwrap();
         let mut carrier_turret = crate::genre::DecodedEntity {
@@ -226,6 +228,7 @@ fn loopback_handshake_and_snapshot_decode() {
             shot_seq: 0,
             weapon: 0,
             character: 3,
+            aux: 0,
         };
         assert!(!space.is_controllable_own(&carrier_turret));
         carrier_turret.character = 1;
@@ -499,4 +502,66 @@ fn carrier_aim_bridge_is_nonzero_only_on_carriers_and_clears() {
         "legacy maps"
     );
     assert_eq!(carrier_aim_oct(None, true), (0, 0), "cleared override");
+}
+
+#[cfg(feature = "genre-space")]
+#[test]
+fn space_can_request_dock_checks_footprint_mouth_behind_and_non_finite() {
+    let in_bay = rules_space::carriers::aurora_to_server([-465.0, -220.0, -19.0]);
+    let launch_dir: [f32; 3] = rules_space::carriers::launch_direction(rules_space::TEAM_AURORA);
+    let mouth = rules_space::carriers::aurora_to_server([-465.0, -350.0, -10.0]);
+    let near_mouth = [
+        mouth.x + launch_dir[0] * 250.0,
+        mouth.y + launch_dir[1] * 250.0,
+        mouth.z + launch_dir[2] * 250.0,
+    ];
+    let behind = rules_space::carriers::aurora_to_server([-465.0, 220.0, 0.0]);
+
+    unsafe {
+        assert_eq!(
+            popgun_space_can_request_dock(rules_space::TEAM_AURORA, in_bay.x, in_bay.y, in_bay.z),
+            1
+        );
+        assert_eq!(
+            popgun_space_can_request_dock(
+                rules_space::TEAM_AURORA,
+                near_mouth[0],
+                near_mouth[1],
+                near_mouth[2]
+            ),
+            1
+        );
+        assert_eq!(
+            popgun_space_can_request_dock(rules_space::TEAM_AURORA, behind.x, behind.y, behind.z),
+            0
+        );
+        assert_eq!(
+            popgun_space_can_request_dock(rules_space::TEAM_AURORA, f32::NAN, in_bay.y, in_bay.z),
+            0
+        );
+        assert_eq!(
+            popgun_space_can_request_dock(
+                rules_space::TEAM_AURORA,
+                in_bay.x,
+                f32::INFINITY,
+                in_bay.z
+            ),
+            0
+        );
+    }
+}
+
+#[test]
+fn space_missile_target_and_nose_exports_are_null_safe() {
+    unsafe {
+        popgun_client_set_space_missile_target(ptr::null_mut(), 7);
+        popgun_client_set_space_nose(ptr::null_mut(), 0.25, -0.5);
+        let client = popgun_client_create();
+        assert!(!client.is_null());
+        popgun_client_set_space_missile_target(client, 42);
+        popgun_client_set_space_nose(client, 0.5, -0.25);
+        popgun_client_set_space_nose(client, f32::NAN, 0.0);
+        popgun_client_disconnect(client);
+        popgun_client_destroy(client);
+    }
 }

@@ -26,7 +26,7 @@ namespace
 	constexpr float OverdriveLaserDmg = 22.5f;
 	constexpr float ShieldRegenDelaySec = 2.0f;
 
-	constexpr float TargetSensorRangeCm = 750000.0f;   // 7500 m full-arena target selection range
+	constexpr float TargetSensorRangeCm = 1200000.0f;  // 12000 m full-arena target selection range
 	constexpr float MissileSpeedCm = 42000.0f;         // 420 m/s (arena)
 	constexpr float CarriersMissileSpeedCm = 32000.0f; // 320 m/s (carriers server-aligned)
 	constexpr float MissileLifetimeSec = 6.0f;
@@ -158,7 +158,8 @@ namespace
 		int32 EntityKind,
 		const FVector& TargetPosCm,
 		const FVector& ActorForwardDir,
-		double CarrierOriginZCm = 0.0
+		double CarrierOriginZCm = 0.0,
+		int32 Team = 1
 	)
 	{
 		FVector OutwardDir = FVector::UpVector;
@@ -168,6 +169,10 @@ namespace
 				? ActorForwardDir.GetSafeNormal()
 				: FVector::ZeroVector;
 			OutwardDir = !SafeFwd.IsNearlyZero() ? SafeFwd : FVector::ForwardVector;
+		}
+		else if (EntityKind == SpaceArenaAssault::ShieldGen)
+		{
+			OutwardDir = SpaceArenaAssault::ShieldGenOutwardNormal(Team, TargetPosCm);
 		}
 		else if (EntityKind == SpaceArenaAssault::Turret && TargetPosCm.Z < CarrierOriginZCm)
 		{
@@ -1199,6 +1204,10 @@ void ASpaceArenaPawn::DamageLocalPlayer(float Damage, const FVector& HitPosCm, b
 	const FVector SafeHitPos = HitPosCm.ContainsNaN() ? GetActorLocation() : HitPosCm;
 
 	PlayerShieldRegenTimer = 2.0f;
+	if (bFlak)
+	{
+		FlakWarningAlpha = 1.0f;
+	}
 	if (!bIsServerReconcile)
 	{
 		PlayerHitIframeTimer = 0.25f;
@@ -1608,13 +1617,14 @@ bool ASpaceArenaPawn::IsSelectedTargetMissileLockEligible() const
 	}
 
 	// Match server pick_torpedo_target: aim outer subsystem LOS along outward normal * Radius * 0.6
-	// (+Z deck normal for ShieldGen/Turret, aft actor local +X for Engine).
+	// (horizontal flank normal for ShieldGen, +-Z deck normal for Turret, aft actor local +X for Engine).
 	const FVector LosEnd = (bCarriers && bSubsystem)
 		? ComputeOuterSubsystemLosEnd(
 			TargetState->EntityKind,
 			TargetPos,
 			TargetActor->GetActorForwardVector(),
-			SpaceArenaAssault::CarrierOriginZCm(TargetState->Team))
+			SpaceArenaAssault::CarrierOriginZCm(TargetState->Team),
+			TargetState->Team)
 		: TargetPos;
 
 	if (GameMode)
@@ -2051,9 +2061,9 @@ void ASpaceArenaPawn::TryFireHomingMissile()
 
 		const FVector Fwd = SafeUnitDir(ShipQuat.GetForwardVector());
 		const FVector Up = SafeUnitDir(ShipQuat.GetUpVector(), FVector::UpVector);
-		const FVector GimbalDir = SafeUnitDir(GetGimbalAimDirWorld(), Fwd);
 		const FVector SpawnPos = GetActorLocation() + Fwd * 160.0f - Up * 35.0f;
-		const FVector LaunchDir = SafeUnitDir(ChosenAimPoint - SpawnPos, GimbalDir);
+		// Launch along the ship nose and home onto the locked target, matching server guidance.
+		const FVector LaunchDir = Fwd;
 		const FQuat DirQuat = (FRotationMatrix::MakeFromX(LaunchDir).ToQuat() * FQuat(FRotator(-90.0f, 0.0f, 0.0f))).GetNormalized();
 		if (!IsFiniteVector(SpawnPos) || DirQuat.ContainsNaN())
 		{
@@ -2511,6 +2521,8 @@ void ASpaceArenaPawn::SpawnExplosionVfx(const FVector& LocationCm, const FLinear
 
 void ASpaceArenaPawn::UpdateTransientVfx(float DeltaSeconds)
 {
+	UpdatePlasmaImpactPool(DeltaSeconds);
+
 	for (int32 Index = ActiveSparks.Num() - 1; Index >= 0; --Index)
 	{
 		FSparkParticleState& Spark = ActiveSparks[Index];
@@ -2740,15 +2752,21 @@ bool FSpaceArenaMissileLockRulesTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("Core is targetable once unlocked"), IsProtectedCarrierCoreTarget(SpaceArenaAssault::Core, true));
 	TestFalse(TEXT("Outer Engine is never gated by Core lock"), IsProtectedCarrierCoreTarget(SpaceArenaAssault::Engine, false));
 
-	// Engine=6 outer subsystem LOS aims aft along actor local +X, while deck subsystems aim +Z
+	// Engine=6 outer subsystem LOS aims aft along actor local +X, ShieldGen aims laterally off the flank
 	const FVector EnginePos(40000.0, 5000.0, 0.0);
 	const FVector EngineAftFwd = FRotator(0.0, 108.0, 0.0).Vector().GetSafeNormal();
 	const FVector EngineLos = ComputeOuterSubsystemLosEnd(SpaceArenaAssault::Engine, EnginePos, EngineAftFwd);
 	const FVector ExpectedEngineLos = EnginePos + EngineAftFwd * (SpaceArenaAssault::HitRadiusCm(SpaceArenaAssault::Engine) * 0.6f);
 	TestTrue(TEXT("Engine LOS offsets aft along actor local +X"), EngineLos.Equals(ExpectedEngineLos, 1e-2));
-	const FVector GenLos = ComputeOuterSubsystemLosEnd(SpaceArenaAssault::ShieldGen, GenPos, EngineAftFwd);
-	const FVector ExpectedGenLos = GenPos + FVector::UpVector * (SpaceArenaAssault::HitRadiusCm(SpaceArenaAssault::ShieldGen) * 0.6f);
-	TestTrue(TEXT("ShieldGen LOS offsets along +Z deck normal"), GenLos.Equals(ExpectedGenLos, 1e-2));
+	const FVector AuroraOriginCm = SpaceArenaAssault::CarrierOriginCm(1);
+	const FVector GenStarboardPos = AuroraOriginCm + FVector(21500.0, 28000.0, -1800.0);
+	const FVector GenLos = ComputeOuterSubsystemLosEnd(SpaceArenaAssault::ShieldGen, GenStarboardPos, EngineAftFwd, SpaceArenaAssault::CarrierOriginZCm(1), 1);
+	const FVector ExpectedGenLos = GenStarboardPos + SpaceArenaAssault::ShieldGenOutwardNormal(1, GenStarboardPos) * (SpaceArenaAssault::HitRadiusCm(SpaceArenaAssault::ShieldGen) * 0.6f);
+	TestTrue(TEXT("ShieldGen LOS offsets along horizontal starboard flank normal"), GenLos.Equals(ExpectedGenLos, 1e-2));
+	const FVector GenPortPos = AuroraOriginCm + FVector(21500.0, -28000.0, -1800.0);
+	const FVector GenPortLos = ComputeOuterSubsystemLosEnd(SpaceArenaAssault::ShieldGen, GenPortPos, EngineAftFwd, SpaceArenaAssault::CarrierOriginZCm(1), 1);
+	const FVector ExpectedGenPortLos = GenPortPos + SpaceArenaAssault::ShieldGenOutwardNormal(1, GenPortPos) * (SpaceArenaAssault::HitRadiusCm(SpaceArenaAssault::ShieldGen) * 0.6f);
+	TestTrue(TEXT("ShieldGen LOS offsets along horizontal port flank normal"), GenPortLos.Equals(ExpectedGenPortLos, 1e-2));
 
 	// Unlocked Core hull contact: bow/stern beyond center range, hull aim point, LOS and hysteresis
 	const FVector DistantCorePos(90000.0, 0.0, 0.0); // 900 m > 700 m TorpedoLockRangeCm

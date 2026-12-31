@@ -1,0 +1,61 @@
+#pragma once
+
+#include "CoreMinimal.h"
+
+// Single source of the fixed control scheme shown by the menu KEYBINDS tab and the F1 HUD overlay.
+// Keep in sync with the input handling in ASpaceArenaPawn::Tick.
+namespace SpaceArenaKeybinds
+{
+	enum class ECategory : uint8
+	{
+		Flight,
+		WeaponsTargeting,
+		ShieldsOther,
+	};
+
+	struct FBinding
+	{
+		ECategory Category;
+		const TCHAR* Keys;
+		const TCHAR* Action;
+	};
+
+	inline constexpr FBinding Bindings[] = {
+		{ ECategory::Flight, TEXT("MOUSE"), TEXT("Aim - ship turns toward the aim ring") },
+		{ ECategory::Flight, TEXT("A / D"), TEXT("Roll") },
+		{ ECategory::Flight, TEXT("W / S"), TEXT("Throttle up / down") },
+		{ ECategory::Flight, TEXT("WHEEL"), TEXT("Throttle +/-10%") },
+		{ ECategory::Flight, TEXT("X"), TEXT("Stop + tight turn (hold)") },
+		{ ECategory::Flight, TEXT("L SHIFT"), TEXT("Afterburner") },
+		{ ECategory::Flight, TEXT("Q / E"), TEXT("Strafe left / right") },
+		{ ECategory::Flight, TEXT("SPACE / L CTRL"), TEXT("Strafe up / down") },
+		{ ECategory::Flight, TEXT("L ALT"), TEXT("Drift") },
+		{ ECategory::Flight, TEXT("M"), TEXT("Match target speed") },
+		{ ECategory::Flight, TEXT("L"), TEXT("Land / launch (in hangar)") },
+		{ ECategory::WeaponsTargeting, TEXT("LMB / F"), TEXT("Guns") },
+		{ ECategory::WeaponsTargeting, TEXT("RMB / G"), TEXT("Missile / torpedo") },
+		{ ECategory::WeaponsTargeting, TEXT("T / TAB"), TEXT("Next ship") },
+		{ ECategory::WeaponsTargeting, TEXT("R"), TEXT("Next subsystem") },
+		{ ECategory::WeaponsTargeting, TEXT("Y"), TEXT("Nearest target") },
+		{ ECategory::WeaponsTargeting, TEXT("H"), TEXT("Priority threat") },
+		{ ECategory::ShieldsOther, TEXT("ARROWS"), TEXT("Transfer shields to quadrant") },
+		{ ECategory::ShieldsOther, TEXT("BACKSPACE"), TEXT("Equalize shields") },
+		{ ECategory::ShieldsOther, TEXT("V"), TEXT("Camera") },
+		{ ECategory::ShieldsOther, TEXT("I"), TEXT("Invert mouse Y") },
+		{ ECategory::ShieldsOther, TEXT("B"), TEXT("Bot count") },
+		{ ECategory::ShieldsOther, TEXT("F1"), TEXT("Controls overlay") },
+		{ ECategory::ShieldsOther, TEXT("F3"), TEXT("Telemetry") },
+		{ ECategory::ShieldsOther, TEXT("ESC"), TEXT("Menu") },
+	};
+
+	inline const TCHAR* CategoryTitle(ECategory Category)
+	{
+		switch (Category)
+		{
+		case ECategory::Flight: return TEXT("FLIGHT");
+		case ECategory::WeaponsTargeting: return TEXT("WEAPONS & TARGETING");
+		case ECategory::ShieldsOther: return TEXT("SHIELDS & OTHER");
+		}
+		return TEXT("");
+	}
+}

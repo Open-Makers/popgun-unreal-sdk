@@ -40,7 +40,7 @@ typedef struct PopgunEntity {
     uint8_t shot_seq;
     uint8_t weapon;
     uint8_t character;
-    uint8_t pad;
+    uint8_t aux;
 } PopgunEntity;
 
 typedef struct PopgunNetStats {
@@ -95,7 +95,7 @@ static_assert(alignof(PopgunEntity) == 8, "PopgunEntity align mismatch");
 static_assert(offsetof(PopgunEntity, x) == 8, "PopgunEntity.x offset mismatch");
 static_assert(offsetof(PopgunEntity, owner) == 36, "PopgunEntity.owner offset mismatch");
 static_assert(offsetof(PopgunEntity, team) == 40, "PopgunEntity.team offset mismatch");
-static_assert(offsetof(PopgunEntity, pad) == 47, "PopgunEntity.pad offset mismatch");
+static_assert(offsetof(PopgunEntity, aux) == 47, "PopgunEntity.aux offset mismatch");
 
 static_assert(sizeof(PopgunNetStats) == 64, "PopgunNetStats size mismatch");
 static_assert(alignof(PopgunNetStats) == 8, "PopgunNetStats align mismatch");
@@ -123,7 +123,7 @@ _Static_assert(_Alignof(PopgunEntity) == 8, "PopgunEntity align mismatch");
 _Static_assert(offsetof(PopgunEntity, x) == 8, "PopgunEntity.x offset mismatch");
 _Static_assert(offsetof(PopgunEntity, owner) == 36, "PopgunEntity.owner offset mismatch");
 _Static_assert(offsetof(PopgunEntity, team) == 40, "PopgunEntity.team offset mismatch");
-_Static_assert(offsetof(PopgunEntity, pad) == 47, "PopgunEntity.pad offset mismatch");
+_Static_assert(offsetof(PopgunEntity, aux) == 47, "PopgunEntity.aux offset mismatch");
 
 _Static_assert(sizeof(PopgunNetStats) == 64, "PopgunNetStats size mismatch");
 _Static_assert(_Alignof(PopgunNetStats) == 8, "PopgunNetStats align mismatch");
@@ -168,6 +168,8 @@ typedef void (*popgun_client_set_drift_input_fn)(PopgunClient *client, uint8_t p
 typedef void (*popgun_client_set_missile_input_fn)(PopgunClient *client, uint8_t pressed);
 typedef void (*popgun_client_set_space_shield_cmd_fn)(PopgunClient *client, uint8_t cmd);
 typedef void (*popgun_client_set_space_roll_fn)(PopgunClient *client, float roll_rad);
+typedef void (*popgun_client_set_space_missile_target_fn)(PopgunClient *client, uint32_t owner_id);
+typedef void (*popgun_client_set_space_nose_fn)(PopgunClient *client, float oct_x, float oct_y);
 typedef void (*popgun_client_set_fps_input_fn)(
     PopgunClient *client,
     int8_t move_forward,
@@ -192,6 +194,12 @@ typedef uint16_t (*popgun_client_get_map_epoch_fn)(const PopgunClient *client);
 typedef uint32_t (*popgun_client_get_entities_fn)(const PopgunClient *client, PopgunEntity *out_buf, uint32_t max_count);
 typedef uint8_t (*popgun_client_get_net_stats_fn)(const PopgunClient *client, PopgunNetStats *out_stats);
 typedef uint32_t (*popgun_space_obstacles_fn)(PopgunObstacle *out_buf, uint32_t max_count);
+typedef uint8_t (*popgun_space_can_request_dock_fn)(
+    uint8_t team,
+    float x,
+    float y,
+    float z
+);
 typedef uint8_t (*popgun_space_carrier_contact_fn)(
     float from_x, float from_y, float from_z, float to_x, float to_y, float to_z,
     float *out_pos_xyz, float *out_normal_xyz);
@@ -235,6 +243,8 @@ void popgun_client_set_drift_input(PopgunClient *client, uint8_t pressed);
 void popgun_client_set_missile_input(PopgunClient *client, uint8_t pressed);
 void popgun_client_set_space_shield_cmd(PopgunClient *client, uint8_t cmd);
 void popgun_client_set_space_roll(PopgunClient *client, float roll_rad);
+void popgun_client_set_space_missile_target(PopgunClient *client, uint32_t owner_id);
+void popgun_client_set_space_nose(PopgunClient *client, float oct_x, float oct_y);
 void popgun_client_set_fps_input(
     PopgunClient *client,
     int8_t move_forward,
@@ -262,6 +272,12 @@ uint32_t popgun_space_obstacles(PopgunObstacle *out_buf, uint32_t max_count);
 /* Stateless carrier-hull contact for step from->to (server metres). Returns 1 on contact and fills
  * out_pos_xyz (pushed-out position) and out_normal_xyz (unit normal), 3 floats each; else 0.
  * Native targets only (absent on wasm32). */
+uint8_t popgun_space_can_request_dock(
+    uint8_t team,
+    float x,
+    float y,
+    float z
+);
 uint8_t popgun_space_carrier_contact(
     float from_x, float from_y, float from_z, float to_x, float to_y, float to_z,
     float *out_pos_xyz, float *out_normal_xyz);

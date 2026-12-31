@@ -81,8 +81,11 @@ pub struct PopgunClient {
     drift_input: bool,
     missile_input: bool,
     missile_latched: bool,
-    space_shield_cmd_latched: u8,
+    space_shield_cmd_burst: u8,
+    space_shield_cmd_ticks: u8,
     space_roll_rad: f32,
+    space_missile_target: u32,
+    space_nose_override: Option<(f32, f32)>,
     fps_input: Option<FpsControlInput>,
     #[cfg(all(
         any(feature = "genre-space", feature = "genre-moba"),
@@ -136,8 +139,11 @@ impl PopgunClient {
             drift_input: false,
             missile_input: false,
             missile_latched: false,
-            space_shield_cmd_latched: 0,
+            space_shield_cmd_burst: 0,
+            space_shield_cmd_ticks: 0,
             space_roll_rad: 0.0,
+            space_missile_target: 0,
+            space_nose_override: None,
             fps_input: None,
             #[cfg(all(
                 any(feature = "genre-space", feature = "genre-moba"),
@@ -310,8 +316,11 @@ impl PopgunClient {
         self.latest_moba_hud = None;
         self.missile_input = false;
         self.missile_latched = false;
-        self.space_shield_cmd_latched = 0;
+        self.space_shield_cmd_burst = 0;
+        self.space_shield_cmd_ticks = 0;
         self.space_roll_rad = 0.0;
+        self.space_missile_target = 0;
+        self.space_nose_override = None;
     }
 
     pub fn disconnect(&mut self) {
@@ -356,12 +365,25 @@ impl PopgunClient {
 
     pub fn set_space_shield_cmd(&mut self, cmd: u8) {
         if cmd != 0 {
-            self.space_shield_cmd_latched = cmd;
+            self.space_shield_cmd_burst = cmd;
+            self.space_shield_cmd_ticks = 5;
         }
     }
 
     pub fn set_space_roll(&mut self, roll_rad: f32) {
         self.space_roll_rad = if roll_rad.is_finite() { roll_rad } else { 0.0 };
+    }
+
+    pub fn set_space_missile_target(&mut self, owner_id: u32) {
+        self.space_missile_target = owner_id;
+    }
+
+    pub fn set_space_nose(&mut self, oct_x: f32, oct_y: f32) {
+        self.space_nose_override = if oct_x.is_finite() && oct_y.is_finite() {
+            Some((oct_x, oct_y))
+        } else {
+            None
+        };
     }
 
     pub(crate) fn encode_space_roll(roll_rad: f32) -> i8 {
@@ -593,15 +615,35 @@ impl PopgunClient {
                                 self.missile_input,
                                 &mut self.missile_latched,
                             );
-                            let (space_shield_cmd, space_roll) = if session.codec.name() == "space"
-                            {
+                            let (
+                                space_shield_cmd,
+                                space_roll,
+                                space_missile_target,
+                                space_nose_oct_x,
+                                space_nose_oct_y,
+                            ) = if session.codec.name() == "space" {
+                                let cmd = if self.space_shield_cmd_ticks > 0 {
+                                    self.space_shield_cmd_ticks -= 1;
+                                    let c = self.space_shield_cmd_burst;
+                                    if self.space_shield_cmd_ticks == 0 {
+                                        self.space_shield_cmd_burst = 0;
+                                    }
+                                    c
+                                } else {
+                                    0
+                                };
+                                let (nx, ny) = carrier_aim_oct(self.space_nose_override, true);
                                 (
-                                    std::mem::take(&mut self.space_shield_cmd_latched),
+                                    cmd,
                                     Self::encode_space_roll(self.space_roll_rad),
+                                    self.space_missile_target,
+                                    nx,
+                                    ny,
                                 )
                             } else {
-                                self.space_shield_cmd_latched = 0;
-                                (0, 0)
+                                self.space_shield_cmd_burst = 0;
+                                self.space_shield_cmd_ticks = 0;
+                                (0, 0, 0, 0, 0)
                             };
                             let input = BasicInput {
                                 move_x: axis_to_i8(mx),
@@ -613,6 +655,9 @@ impl PopgunClient {
                                 aim_oct_y,
                                 space_shield_cmd,
                                 space_roll,
+                                space_missile_target,
+                                space_nose_oct_x,
+                                space_nose_oct_y,
                             };
                             session.send_basic_input(input, axis_to_i8(my));
                         }

@@ -80,10 +80,25 @@ fn core_is_locked(team: u8, entities: &[DecodedEntity]) -> bool {
         .any(|e| e.alive && e.team == team && is_stage1_subsystem(*e))
 }
 
-fn subsystem_outward(target: DecodedEntity) -> [f32; 3] {
+pub(crate) fn subsystem_outward(target: DecodedEntity) -> [f32; 3] {
+    if is_stage1_subsystem(target) {
+        let pos = [target.x, target.y, target.z];
+        let anchors = rules_space::carriers::subsystem_anchors(hull_of_team(target.team));
+        let best = anchors[..12]
+            .iter()
+            .map(|&(anchor_pos, normal)| {
+                let d = v_sub(pos, anchor_pos.to_array());
+                (v_dot(d, d), normal.to_array())
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((dist_sq, normal)) = best
+            && dist_sq <= 25.0
+        {
+            return normal;
+        }
+    }
     match target.character {
-        KIND_CARRIER_ENGINE => [target.yaw.cos(), 0.0, target.yaw.sin()],
-        KIND_SHIELD_GEN => [0.0, 1.0, 0.0],
+        KIND_CARRIER_ENGINE | KIND_SHIELD_GEN => [target.yaw.cos(), 0.0, target.yaw.sin()],
         KIND_CARRIER_TURRET => {
             if target.y < carrier_origin(hull_of_team(target.team)).y {
                 [0.0, -1.0, 0.0]
@@ -426,7 +441,7 @@ impl SpaceBotAi {
         let quiet = plan.as_ref().is_some_and(|p| p.quiet);
 
         let sep = compute_separation(me, entities);
-        let outer_arena_radius = if self.carriers_map { 5400.0 } else { 2500.0 };
+        let outer_arena_radius = if self.carriers_map { 7400.0 } else { 2500.0 };
         let rearming = self.carriers_map
             && !self.launch_phase
             && me.character == KIND_BOMBER
@@ -521,6 +536,10 @@ impl SpaceBotAi {
         };
         let desired_vel = v_scale(self.heading, out_speed);
         let (tx, ty, tz) = velocity_to_thrust_at(desired_vel, max_speed);
+        let (nose_oct_x, nose_oct_y) = {
+            let (ox, oy) = rules_space::encode_aim_oct(self.heading);
+            if (ox, oy) == (0, 0) { (1, 0) } else { (ox, oy) }
+        };
         let mut input = BasicInput {
             move_x: tx,
             move_y: tz,
@@ -531,6 +550,9 @@ impl SpaceBotAi {
             aim_oct_y: 0,
             space_shield_cmd: 0,
             space_roll: 0,
+            space_missile_target: 0,
+            space_nose_oct_x: nose_oct_x,
+            space_nose_oct_y: nose_oct_y,
         };
         if boost_active {
             input.buttons |= BTN_BOOST;
@@ -786,6 +808,7 @@ impl SpaceBotAi {
             }
             if dist < 600.0 && cos >= 0.94 && self.torpedo_cd <= 0.0 {
                 input.buttons |= BTN_FIRE_MISSILE;
+                input.space_missile_target = target.owner;
                 self.torpedo_cd = 6.0;
             }
             return;
@@ -889,6 +912,35 @@ impl SpaceBotAi {
         self.launch_if_carriers();
     }
 
+    fn on_respawn(
+        &mut self,
+        me: DecodedEntity,
+        me_pos: [f32; 3],
+        snapshot_tick: u32,
+        profile: DifficultyProfile,
+    ) {
+        self.prev_alive = true;
+        self.team = me.team;
+        if rules_space::carriers::is_in_team_hangar_zone(me.team, me_pos.into()) {
+            self.launch_if_carriers();
+        } else {
+            self.launch_phase = false;
+        }
+        self.torpedoes_remaining = TORPEDO_MAX_AMMO;
+        self.torpedo_cd = 0.0;
+        self.extend_timer = 0.0;
+        self.turn_fight_timer = 0.0;
+        self.prev_pos = Some(me_pos);
+        self.vel = [0.0; 3];
+        self.ang_vel = [0.0; 3];
+        self.cmd_speed = profile.patrol_speed;
+        self.tail_timer = 0.0;
+        self.damage_accum = 0.0;
+        self.prev_hp = me.hp;
+        self.prev_shield = me.shield;
+        self.last_snap_tick = Some(snapshot_tick);
+    }
+
     fn update_self_kinematics(
         &mut self,
         me: DecodedEntity,
@@ -898,26 +950,7 @@ impl SpaceBotAi {
     ) -> f32 {
         let me_pos = [me.x, me.y, me.z];
         if !self.prev_alive && me.alive {
-            self.prev_alive = true;
-            self.team = me.team;
-            if rules_space::carriers::is_in_team_hangar_zone(me.team, me_pos.into()) {
-                self.launch_if_carriers();
-            } else {
-                self.launch_phase = false;
-            }
-            self.torpedoes_remaining = TORPEDO_MAX_AMMO;
-            self.torpedo_cd = 0.0;
-            self.extend_timer = 0.0;
-            self.turn_fight_timer = 0.0;
-            self.prev_pos = Some(me_pos);
-            self.vel = [0.0; 3];
-            self.ang_vel = [0.0; 3];
-            self.cmd_speed = profile.patrol_speed;
-            self.tail_timer = 0.0;
-            self.damage_accum = 0.0;
-            self.prev_hp = me.hp;
-            self.prev_shield = me.shield;
-            self.last_snap_tick = Some(snapshot_tick);
+            self.on_respawn(me, me_pos, snapshot_tick, profile);
             return 0.0;
         }
 
@@ -943,6 +976,13 @@ impl SpaceBotAi {
             let delta = v_sub(me_pos, prev);
             let max_jump = RULE_MAX_SPEED * TELEPORT_SPEED_FACTOR * snap_dt.max(0.05);
             if v_len(delta) > max_jump {
+                // Round resets (and missed dead snapshots) respawn alive ships straight back into
+                // their carrier hangar without a `!me.alive` frame; re-enter launch phase so the
+                // bot exits the bay instead of steering through the hangar walls.
+                if rules_space::carriers::is_in_team_hangar_zone(me.team, me_pos.into()) {
+                    self.on_respawn(me, me_pos, snapshot_tick, profile);
+                    return 0.0;
+                }
                 self.vel = [0.0; 3];
             } else {
                 let inst = v_clamp_len(v_scale(delta, 1.0 / snap_dt.max(0.01)), MAX_EST_SPEED);
@@ -1024,7 +1064,8 @@ impl SpaceBotAi {
 
         let mut best: Option<(f32, DecodedEntity)> = None;
         for &e in entities {
-            if !e.alive || e.owner == me.owner || e.character == KIND_PLASMA {
+            if !e.alive || e.owner == me.owner || e.character == KIND_PLASMA || (e.aux & 0b11) != 0
+            {
                 continue;
             }
             let dist = v_len(v_sub([e.x, e.y, e.z], me_pos));
@@ -1060,7 +1101,11 @@ impl SpaceBotAi {
         let dist_to = |e: &DecodedEntity| v_len(v_sub([e.x, e.y, e.z], me_pos));
         let enemies = || {
             entities.iter().copied().filter(|e| {
-                e.alive && e.team != 0 && e.team != me.team && e.character != KIND_PLASMA
+                e.alive
+                    && e.team != 0
+                    && e.team != me.team
+                    && e.character != KIND_PLASMA
+                    && (e.aux & 0b11) == 0
             })
         };
         let nearest = |it: &mut dyn Iterator<Item = DecodedEntity>| {
@@ -1435,7 +1480,7 @@ impl SpaceBotAi {
                 compute_arena_pull(v_sub(my_pos, target_pos), profile.arena_soft_radius + 70.0),
                 0.7,
             ),
-            compute_outer_arena_pull(my_pos, if self.carriers_map { 5400.0 } else { 2500.0 }),
+            compute_outer_arena_pull(my_pos, if self.carriers_map { 7400.0 } else { 2500.0 }),
         );
         let orbit = self.orbit_sign;
         let make_dir = |(fwd, lat, vert): (f32, f32, f32)| {

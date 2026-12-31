@@ -308,6 +308,7 @@ mod tests {
             shot_seq: 0,
             weapon: 0,
             character: 0,
+            aux: 0,
         }
     }
 

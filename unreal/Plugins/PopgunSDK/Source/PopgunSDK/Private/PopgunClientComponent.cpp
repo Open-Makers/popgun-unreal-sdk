@@ -413,6 +413,27 @@ void UPopgunClientComponent::SetSpaceRoll(float RollRad)
 	Api.client_set_space_roll(Client, RollRad);
 }
 
+void UPopgunClientComponent::SetSpaceMissileTarget(int32 OwnerId)
+{
+	const FPopgunNativeApi& Api = FPopgunNativeApi::Get();
+	if (Client == nullptr || !Api.IsLoaded() || Api.client_set_space_missile_target == nullptr)
+	{
+		return;
+	}
+	const uint32 SafeOwnerId = OwnerId > 0 ? static_cast<uint32>(OwnerId) : 0u;
+	Api.client_set_space_missile_target(Client, SafeOwnerId);
+}
+
+void UPopgunClientComponent::SetSpaceNose(FVector2D Oct)
+{
+	const FPopgunNativeApi& Api = FPopgunNativeApi::Get();
+	if (Client == nullptr || !Api.IsLoaded() || Api.client_set_space_nose == nullptr)
+	{
+		return;
+	}
+	Api.client_set_space_nose(Client, static_cast<float>(Oct.X), static_cast<float>(Oct.Y));
+}
+
 void UPopgunClientComponent::ConfigureBots(int32 Count, EPopgunBotDifficulty Difficulty)
 {
 	const FPopgunNativeApi& Api = FPopgunNativeApi::Get();
@@ -594,6 +615,7 @@ void UPopgunClientComponent::RefreshSnapshotCache()
 		Item.ShotSeq = static_cast<int32>(Raw.shot_seq);
 		Item.Weapon = static_cast<int32>(Raw.weapon);
 		Item.Character = static_cast<int32>(Raw.character);
+		Item.Aux = Raw.aux;
 		CachedEntities.Add(Item);
 	}
 }

@@ -56,11 +56,14 @@ struct POPGUNSDK_API FPopgunNativeApi
 	popgun_space_obstacles_fn space_obstacles = nullptr;
 	// Optional: absent in older native libraries.
 	popgun_space_carrier_contact_fn space_carrier_contact = nullptr;
+	popgun_space_can_request_dock_fn space_can_request_dock = nullptr;
 	popgun_space_carrier_raycast_fn space_carrier_raycast = nullptr;
 	popgun_client_send_moba_command_fn client_send_moba_command = nullptr;
 	popgun_client_get_moba_hud_fn client_get_moba_hud = nullptr;
 	popgun_client_set_space_shield_cmd_fn client_set_space_shield_cmd = nullptr;
 	popgun_client_set_space_roll_fn client_set_space_roll = nullptr;
+	popgun_client_set_space_missile_target_fn client_set_space_missile_target = nullptr;
+	popgun_client_set_space_nose_fn client_set_space_nose = nullptr;
 
 private:
 	FPopgunNativeApi() = default;
