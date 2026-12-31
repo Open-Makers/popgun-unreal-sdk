@@ -1,6 +1,6 @@
 cask "popgun-arena-unreal" do
-  version "0.27.12"
-  sha256 "a0ae1a9049d969e46de2ee0de68da23752d52170de5503d7f31eee602b6c71db"
+  version "0.27.13"
+  sha256 "68932d15a7a1729d77153a418baebad868de2a588616cfcd1129d159ed314463"
 
   url "https://github.com/Open-Makers/popgun-unreal-sdk/releases/download/v#{version}/popgun-arena-unreal-v#{version}-macos.zip"
   name "PopGun Arena Unreal"
