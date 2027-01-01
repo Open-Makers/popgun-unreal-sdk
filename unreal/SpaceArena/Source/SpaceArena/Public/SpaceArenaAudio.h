@@ -7,6 +7,7 @@
 class AActor;
 class UAudioComponent;
 class USoundAttenuation;
+class USoundConcurrency;
 class USoundWave;
 class UWorld;
 
@@ -59,11 +60,15 @@ public:
 	void PlayLockAcquired(UWorld* World);
 	void PlayLockDenied(UWorld* World);
 	void PlayMissileLaunch(UWorld* World);
-	void PlayEnemyShipHit(UWorld* World, bool bShieldHit, bool bBomber = false);
-	void PlayCapitalShipHit(UWorld* World, bool bSubsystemHit, bool bDeflected = false);
+	void PlayTorpedoLaunch(UWorld* World);
+	void PlayCapitalMainGunFire3D(UWorld* World, const FVector& Location);
+	void PlayFlakTurretFire3D(UWorld* World, const FVector& Location);
+	void PlayEnemyShipHit(UWorld* World, bool bShieldHit, bool bBomber = false, const FVector* Location = nullptr);
+	void PlayCapitalShipHit(UWorld* World, bool bShieldDeflect, const FVector* Location = nullptr, bool bArmorDeflect = false);
 	void PlayPlayerHit(UWorld* World, bool bShieldHit, bool bFlak = false);
 	void PlayCollision(UWorld* World, float ImpactSpeedMps);
 	void PlayExplosion3D(UWorld* World, const FVector& Location, bool bLocalDeath = false);
+	void PlayCapitalDestroyed(UWorld* World);
 	void PlayGateBoost(UWorld* World);
 	void PlayBeaconHeal(UWorld* World);
 
@@ -77,8 +82,17 @@ private:
 	USoundWave* LoadMusicWave(int32 TrackIndex);
 	USoundWave* LoadSfxWave(const TCHAR* AssetBaseName);
 	UAudioComponent* SpawnLoopComponent(AActor* HostActor, USoundWave* Wave, float InitialVolume, float InitialPitch);
+	bool PassRateLimit(UWorld* World, double& LastTime, double MinIntervalSec) const;
 	void Play2DSfx(UWorld* World, USoundWave* Wave, float BaseGain, float Pitch);
-	void Play3DSfx(UWorld* World, USoundWave* Wave, const FVector& Location, float BaseGain, float Pitch);
+	void Play3DSfx(
+		UWorld* World,
+		USoundWave* Wave,
+		const FVector& Location,
+		float BaseGain,
+		float Pitch,
+		USoundAttenuation* Attenuation = nullptr,
+		USoundConcurrency* Concurrency = nullptr
+	);
 
 	bool bMusicMuted = false;
 	int32 MusicTrackIndex = 0;
@@ -89,9 +103,13 @@ private:
 	float SmoothSpeed = 0.0f;
 	float SmoothBoost = 0.0f;
 	float EngineActiveGain = 0.0f;
+	int32 PlayerLaserIndex = 0;
 	double LastEnemyHitSfxTime = -1.0;
 	double LastCapitalHitSfxTime = -1.0;
 	double LastPlayerHitSfxTime = -1.0;
+	double LastCollisionSfxTime = -1.0;
+	double LastMainGunSfxTime = -1.0;
+	double LastFlakFireSfxTime = -1.0;
 
 	TWeakObjectPtr<UWorld> ActiveWorld;
 	TWeakObjectPtr<AActor> AudioHostActor;
@@ -107,4 +125,10 @@ private:
 
 	UPROPERTY()
 	TObjectPtr<USoundAttenuation> SpatialAttenuation;
+
+	UPROPERTY()
+	TObjectPtr<USoundAttenuation> LongRangeAttenuation;
+
+	UPROPERTY()
+	TObjectPtr<USoundConcurrency> SharedLongRangeConcurrency;
 };

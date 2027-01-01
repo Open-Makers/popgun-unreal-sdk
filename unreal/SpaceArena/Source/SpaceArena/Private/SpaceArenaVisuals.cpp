@@ -554,7 +554,46 @@ UMaterialInstanceDynamic* USpaceArenaVisualAssets::CreateShieldOverlayMaterial(
 	{
 		Dyn->SetVectorParameterValue(TEXT("ShieldColor"), Color);
 		Dyn->SetScalarParameterValue(TEXT("Intensity"), Intensity);
-		Dyn->SetScalarParameterValue(TEXT("Pulse"), 0.0f);
+		Dyn->SetVectorParameterValue(TEXT("HitPosLocal"), FLinearColor(0.0f, 0.0f, 0.0f, 0.0f));
+		Dyn->SetScalarParameterValue(TEXT("HitPulse"), 0.0f);
+	}
+	return Dyn;
+}
+
+UMaterialInstanceDynamic* USpaceArenaVisualAssets::CreateTurretPbrMaterial(
+	UObject* Outer,
+	const FLinearColor& BaseColor,
+	float Metallic,
+	float Roughness,
+	const FLinearColor& EmissiveColor,
+	float EmissiveStrength
+)
+{
+	if (!Outer)
+	{
+		return nullptr;
+	}
+	UMaterialInterface* Base = LoadMaterialLazy(
+		TEXT("/Game/Materials/M_TurretPbr"),
+		TEXT("/Game/Materials/M_TurretPbr.M_TurretPbr")
+	);
+	if (!Base)
+	{
+		Base = GetDefault<USpaceArenaVisualAssets>()->BasicMaterial.Get();
+	}
+	if (!Base)
+	{
+		return nullptr;
+	}
+	UMaterialInstanceDynamic* Dyn = UMaterialInstanceDynamic::Create(Base, Outer);
+	if (Dyn)
+	{
+		Dyn->SetVectorParameterValue(TEXT("BaseColor"), BaseColor);
+		Dyn->SetVectorParameterValue(TEXT("Color"), BaseColor);
+		Dyn->SetScalarParameterValue(TEXT("Metallic"), Metallic);
+		Dyn->SetScalarParameterValue(TEXT("Roughness"), Roughness);
+		Dyn->SetVectorParameterValue(TEXT("EmissiveColor"), EmissiveColor);
+		Dyn->SetScalarParameterValue(TEXT("EmissiveStrength"), EmissiveStrength);
 	}
 	return Dyn;
 }

@@ -4,8 +4,12 @@
 #include "GameFramework/GameUserSettings.h"
 #include "GenericPlatform/GenericPlatformMisc.h"
 #include "ImageUtils.h"
+#include "Misc/ConfigCacheIni.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#if PLATFORM_MAC && !WITH_EDITOR
+#include "Mac/MacSystemIncludes.h"
+#endif
 #include "PopgunClientComponent.h"
 #include "SpaceArenaAudio.h"
 #include "SpaceArenaKeybinds.h"
@@ -110,6 +114,60 @@ namespace
 			return MenuRed;
 		}
 		return MenuNeutralStatus;
+	}
+
+	FString MenuFormatBuildVersion(const FString& RawVersion)
+	{
+		const FString Trimmed = RawVersion.TrimStartAndEnd();
+		if (Trimmed.IsEmpty()
+			|| Trimmed == TEXT("1.0")
+			|| Trimmed == TEXT("1.0.0")
+			|| Trimmed == TEXT("1.0.0.0"))
+		{
+			return FString();
+		}
+		if (Trimmed.StartsWith(TEXT("v"), ESearchCase::IgnoreCase))
+		{
+			return TEXT("v") + Trimmed.Mid(1);
+		}
+		return TEXT("v") + Trimmed;
+	}
+
+	FString MenuGetBuildVersionLabel()
+	{
+#if PLATFORM_MAC && !WITH_EDITOR
+		// build-dmg.sh rewrites CFBundleShortVersionString on cached macOS bundles at tag time.
+		if (CFBundleRef Bundle = CFBundleGetMainBundle())
+		{
+			const CFTypeRef Val = CFBundleGetValueForInfoDictionaryKey(Bundle, CFSTR("CFBundleShortVersionString"));
+			if (Val != nullptr && CFGetTypeID(Val) == CFStringGetTypeID())
+			{
+				char Buf[128] = {};
+				if (CFStringGetCString(static_cast<CFStringRef>(Val), Buf, sizeof(Buf), kCFStringEncodingUTF8))
+				{
+					const FString Formatted = MenuFormatBuildVersion(UTF8_TO_TCHAR(Buf));
+					if (!Formatted.IsEmpty())
+					{
+						return Formatted;
+					}
+				}
+			}
+		}
+#endif
+		FString ProjectVersion;
+		if (GConfig && GConfig->GetString(
+			TEXT("/Script/EngineSettings.GeneralProjectSettings"),
+			TEXT("ProjectVersion"),
+			ProjectVersion,
+			GGameIni))
+		{
+			const FString Formatted = MenuFormatBuildVersion(ProjectVersion);
+			if (!Formatted.IsEmpty())
+			{
+				return Formatted;
+			}
+		}
+		return TEXT("dev");
 	}
 
 	TSharedRef<SWidget> MenuMakeDivider()
@@ -797,6 +855,16 @@ TSharedRef<SWidget> SSpaceArenaMenu::BuildFooter()
 				[
 					MenuWrapFocusableButton(QuitBtn, []() { return MenuFrameBorder; })
 				]
+			]
+			+ SHorizontalBox::Slot()
+			.AutoWidth()
+			.VAlign(VAlign_Center)
+			.Padding(14.0f, 0.0f, 0.0f, 0.0f)
+			[
+				SNew(STextBlock)
+				.Font(FCoreStyle::GetDefaultFontStyle("Regular", 9))
+				.ColorAndOpacity(MenuTextMuted)
+				.Text(FText::FromString(MenuGetBuildVersionLabel()))
 			]
 			+ SHorizontalBox::Slot()
 			.FillWidth(1.0f)
@@ -2205,6 +2273,23 @@ bool FSpaceArenaMenuKeybindsTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("F1 handled locally by menu"), Reply.IsEventHandled());
 		TestEqual(TEXT("F1 switches menu to Keybinds tab"), Menu->GetActiveTab(), ESpaceArenaMenuTab::Keybinds);
 	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FSpaceArenaMenuVersionLabelTest,
+	"SpaceArena.UI.MenuVersionLabelFormat",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FSpaceArenaMenuVersionLabelTest::RunTest(const FString& Parameters)
+{
+	TestEqual(TEXT("Bare semver gets v prefix"), MenuFormatBuildVersion(TEXT("0.28.1")), TEXT("v0.28.1"));
+	TestEqual(TEXT("Whitespace and uppercase V normalized"), MenuFormatBuildVersion(TEXT("  V0.28.1  ")), TEXT("v0.28.1"));
+	TestEqual(TEXT("Lowercase v preserved"), MenuFormatBuildVersion(TEXT("v0.28.1")), TEXT("v0.28.1"));
+	TestTrue(TEXT("Empty rejected"), MenuFormatBuildVersion(TEXT("  ")).IsEmpty());
+	TestTrue(TEXT("Default 1.0 rejected"), MenuFormatBuildVersion(TEXT("1.0")).IsEmpty());
+	TestTrue(TEXT("Default 1.0.0.0 rejected"), MenuFormatBuildVersion(TEXT("1.0.0.0")).IsEmpty());
+	TestEqual(TEXT("Editor dev fallback"), MenuGetBuildVersionLabel(), TEXT("dev"));
 	return true;
 }
 #endif

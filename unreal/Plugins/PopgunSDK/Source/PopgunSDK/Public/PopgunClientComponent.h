@@ -6,6 +6,7 @@
 #include "PopgunClientComponent.generated.h"
 
 struct PopgunClient;
+class IHttpRequest;
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE(FPopgunConnectionEvent);
 
@@ -162,6 +163,15 @@ public:
 	int32 GetMapEpoch() const;
 
 	UFUNCTION(BlueprintPure, Category = "PopGun")
+	bool IsMapReady() const;
+
+	UFUNCTION(BlueprintPure, Category = "PopGun")
+	FString GetMapStatusText() const;
+
+	bool HasMapFailed() const { return MapLoadState == EMapLoadState::Failed; }
+	PopgunClient* GetNativeClient() const { return Client; }
+
+	UFUNCTION(BlueprintPure, Category = "PopGun")
 	TArray<FPopgunEntity> GetEntities() const;
 
 	UFUNCTION(BlueprintPure, Category = "PopGun")
@@ -170,16 +180,41 @@ public:
 	UFUNCTION(BlueprintPure, Category = "PopGun")
 	FPopgunNetStats GetNetStats() const;
 
+	// Native FFI config & Space ammo accessors (0 = ok, 1 = not ready yet, 2 = missing key, 3 = wrong type, 4 = bad arg).
+	uint8 GetConfigF64(const ANSICHAR* DottedKey, double& OutValue) const;
+	uint8 GetSpaceAmmo(uint8& OutMissiles, uint8& OutTorpedoes) const;
+
 protected:
 	virtual void BeginPlay() override;
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
 private:
+	enum class EMapLoadState : uint8
+	{
+		Idle,
+		Downloading,
+		Ready,
+		Failed,
+	};
+
 	void RefreshSnapshotCache();
+	void PollMapFile();
+	void StartMapDownload(const FString& Url, const FString& Sha256, uint32 AnnouncedSize);
+	void ResetMapState();
 
 	PopgunClient* Client = nullptr;
 	bool bWasConnected = false;
 	TArray<FPopgunEntity> CachedEntities;
 	FPopgunNetStats CachedNetStats;
+
+	EMapLoadState MapLoadState = EMapLoadState::Idle;
+	FString MapStatusText;
+	FString ActiveMapUrl;
+	FString ActiveMapSha256;
+	uint32 ActiveMapSize = 0;
+	int64 LastMapHash = 0;
+	int32 LastMapEpoch = 0;
+	uint64 MapRequestGeneration = 0;
+	TSharedPtr<IHttpRequest, ESPMode::ThreadSafe> PendingMapRequest;
 };

@@ -133,6 +133,11 @@ bool FPopgunNativeApi::Load(const FString& PluginBaseDir)
 		ResolveSymbol(DllHandle, TEXT("popgun_client_get_map_name"), client_get_map_name) &&
 		ResolveSymbol(DllHandle, TEXT("popgun_client_get_map_hash"), client_get_map_hash) &&
 		ResolveSymbol(DllHandle, TEXT("popgun_client_get_map_epoch"), client_get_map_epoch) &&
+		ResolveSymbol(DllHandle, TEXT("popgun_client_get_map_file_url"), client_get_map_file_url) &&
+		ResolveSymbol(DllHandle, TEXT("popgun_client_get_map_file_sha256"), client_get_map_file_sha256) &&
+		ResolveSymbol(DllHandle, TEXT("popgun_client_get_map_file_size"), client_get_map_file_size) &&
+		ResolveSymbol(DllHandle, TEXT("popgun_client_verify_map_file"), client_verify_map_file) &&
+		ResolveSymbol(DllHandle, TEXT("popgun_client_set_map_bytes"), client_set_map_bytes) &&
 		ResolveSymbol(DllHandle, TEXT("popgun_client_get_entities"), client_get_entities) &&
 		ResolveSymbol(DllHandle, TEXT("popgun_client_get_net_stats"), client_get_net_stats) &&
 		ResolveSymbol(DllHandle, TEXT("popgun_space_obstacles"), space_obstacles);
@@ -211,6 +216,27 @@ bool FPopgunNativeApi::Load(const FString& PluginBaseDir)
 		UE_LOG(LogPopgunSDK, Warning, TEXT("popgun_ffi has no popgun_space_subsystem_mount_normal export; falling back to heuristic subsystem normals."));
 	}
 
+	space_carrier_pose = reinterpret_cast<popgun_space_carrier_pose_fn>(
+		FPlatformProcess::GetDllExport(DllHandle, TEXT("popgun_space_carrier_pose")));
+	if (space_carrier_pose == nullptr)
+	{
+		UE_LOG(LogPopgunSDK, Warning, TEXT("popgun_ffi has no popgun_space_carrier_pose export."));
+	}
+
+	space_is_in_resupply_zone = reinterpret_cast<popgun_space_is_in_resupply_zone_fn>(
+		FPlatformProcess::GetDllExport(DllHandle, TEXT("popgun_space_is_in_resupply_zone")));
+	if (space_is_in_resupply_zone == nullptr)
+	{
+		UE_LOG(LogPopgunSDK, Warning, TEXT("popgun_ffi has no popgun_space_is_in_resupply_zone export."));
+	}
+
+	space_arena_radius = reinterpret_cast<popgun_space_arena_radius_fn>(
+		FPlatformProcess::GetDllExport(DllHandle, TEXT("popgun_space_arena_radius")));
+	if (space_arena_radius == nullptr)
+	{
+		UE_LOG(LogPopgunSDK, Warning, TEXT("popgun_ffi has no popgun_space_arena_radius export."));
+	}
+
 	client_set_space_shield_cmd = reinterpret_cast<popgun_client_set_space_shield_cmd_fn>(
 		FPlatformProcess::GetDllExport(DllHandle, TEXT("popgun_client_set_space_shield_cmd")));
 	if (client_set_space_shield_cmd == nullptr)
@@ -235,6 +261,18 @@ bool FPopgunNativeApi::Load(const FString& PluginBaseDir)
 	if (client_set_space_nose == nullptr)
 	{
 		UE_LOG(LogPopgunSDK, Warning, TEXT("popgun_ffi has no popgun_client_set_space_nose export; nose aim replication disabled."));
+	}
+	client_get_config_f64 = reinterpret_cast<popgun_client_get_config_f64_fn>(
+		FPlatformProcess::GetDllExport(DllHandle, TEXT("popgun_client_get_config_f64")));
+	if (client_get_config_f64 == nullptr)
+	{
+		UE_LOG(LogPopgunSDK, Warning, TEXT("popgun_ffi has no popgun_client_get_config_f64 export; server game config lookup disabled."));
+	}
+	client_get_space_ammo = reinterpret_cast<popgun_client_get_space_ammo_fn>(
+		FPlatformProcess::GetDllExport(DllHandle, TEXT("popgun_client_get_space_ammo")));
+	if (client_get_space_ammo == nullptr)
+	{
+		UE_LOG(LogPopgunSDK, Warning, TEXT("popgun_ffi has no popgun_client_get_space_ammo export; server ammo lookup disabled."));
 	}
 
 	bLoaded = true;
@@ -340,6 +378,11 @@ void FPopgunNativeApi::ResetPointers()
 	client_get_map_name = nullptr;
 	client_get_map_hash = nullptr;
 	client_get_map_epoch = nullptr;
+	client_get_map_file_url = nullptr;
+	client_get_map_file_sha256 = nullptr;
+	client_get_map_file_size = nullptr;
+	client_verify_map_file = nullptr;
+	client_set_map_bytes = nullptr;
 	client_get_entities = nullptr;
 	client_get_net_stats = nullptr;
 	space_obstacles = nullptr;
@@ -347,10 +390,15 @@ void FPopgunNativeApi::ResetPointers()
 	space_can_request_dock = nullptr;
 	space_carrier_raycast = nullptr;
 	space_subsystem_mount_normal = nullptr;
+	space_carrier_pose = nullptr;
+	space_is_in_resupply_zone = nullptr;
+	space_arena_radius = nullptr;
 	client_send_moba_command = nullptr;
 	client_get_moba_hud = nullptr;
 	client_set_space_shield_cmd = nullptr;
 	client_set_space_roll = nullptr;
 	client_set_space_missile_target = nullptr;
 	client_set_space_nose = nullptr;
+	client_get_config_f64 = nullptr;
+	client_get_space_ammo = nullptr;
 }

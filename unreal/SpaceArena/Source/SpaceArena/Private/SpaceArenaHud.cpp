@@ -22,6 +22,7 @@
 #include "SpaceArenaGameMode.h"
 #include "SpaceArenaKeybinds.h"
 #include "SpaceArenaPawn.h"
+#include "SpaceArenaServerRules.h"
 #include "SpaceArenaVisuals.h"
 
 namespace
@@ -949,7 +950,8 @@ namespace
 
 	float ComputeRespawnElapsedSec(float RespawnTimer)
 	{
-		return FMath::Clamp(ASpaceArenaPawn::LocalRespawnDelaySec - RespawnTimer, 0.0f, ASpaceArenaPawn::LocalRespawnDelaySec);
+		const float DelaySec = ASpaceArenaPawn::GetLocalRespawnDelaySec();
+		return FMath::Clamp(DelaySec - RespawnTimer, 0.0f, DelaySec);
 	}
 
 	float ComputeDeathFadeAlpha(float RespawnTimer)
@@ -960,7 +962,8 @@ namespace
 	// Full once the local timer ran out, while the HUD still waits for the server to confirm the respawn.
 	float ComputeRespawnProgress(float RespawnTimer)
 	{
-		return ComputeRespawnElapsedSec(RespawnTimer) / ASpaceArenaPawn::LocalRespawnDelaySec;
+		const float DelaySec = ASpaceArenaPawn::GetLocalRespawnDelaySec();
+		return (DelaySec > 0.0f) ? (ComputeRespawnElapsedSec(RespawnTimer) / DelaySec) : 1.0f;
 	}
 
 	FString FormatRespawnLabel(float RespawnTimer)
@@ -1165,6 +1168,78 @@ void ASpaceArenaHud::DrawHUD()
 	if (Pawn->IsMenuVisible())
 	{
 		if (Pawn->IsTelemetryVisible())
+		{
+			DrawTelemetry(Pawn, Client, SmallFont, S);
+		}
+		return;
+	}
+
+	const bool bMapReady = Client && Client->IsMapReady();
+	const bool bMapError = Client && (Client->HasMapFailed() || (!bMapReady && Pawn->HasMapLoadTimedOut()));
+	const FSpaceServerRules& ServerRules = SpaceArenaServerRules::Get();
+	if (!bMapReady || !ServerRules.bReady)
+	{
+		const bool bShowError = !bMapReady ? bMapError : ServerRules.bHasError;
+		const float SizeX = Canvas->SizeX;
+		const float SizeY = Canvas->SizeY;
+		const float BoxW = 540.0f * S;
+		const float BoxH = bShowError ? (116.0f * S) : (72.0f * S);
+		const float BoxX = (SizeX - BoxW) * 0.5f;
+		const float BoxY = (SizeY - BoxH) * 0.5f;
+		const FLinearColor BorderCol = bShowError
+			? FLinearColor(1.0f, 0.28f, 0.24f, 0.95f)
+			: FLinearColor(0.32f, 0.88f, 0.96f, 0.78f);
+		DrawRect(FLinearColor(0.02f, 0.04f, 0.07f, 0.86f), BoxX, BoxY, BoxW, BoxH);
+		DrawLine(BoxX, BoxY, BoxX + BoxW, BoxY, BorderCol, 2.0f * S);
+		DrawLine(BoxX, BoxY + BoxH, BoxX + BoxW, BoxY + BoxH, BorderCol, 2.0f * S);
+
+		FString Title;
+		FString Detail;
+		if (!bMapReady)
+		{
+			Title = bMapError ? TEXT("MAP LOAD ERROR") : TEXT("LOADING MAP...");
+			if (bMapError)
+			{
+				const FString Status = Client ? Client->GetMapStatusText() : FString();
+				Detail = Status.IsEmpty()
+					? TEXT("map not received — server has no FastDL URL")
+					: Status;
+			}
+		}
+		else
+		{
+			Title = ServerRules.bHasError
+				? TEXT("SERVER RULES ERROR")
+				: TEXT("SYNCING SERVER RULES...");
+			if (ServerRules.bHasError)
+			{
+				Detail = ServerRules.ErrorText.IsEmpty()
+					? TEXT("Server rules not received")
+					: ServerRules.ErrorText;
+			}
+		}
+
+		float TitleW = 0.0f;
+		float TitleH = 0.0f;
+		GetTextSize(Title, TitleW, TitleH, SmallFont, 1.35f * S);
+		const float TitleY = bShowError
+			? (BoxY + 22.0f * S)
+			: (BoxY + (BoxH - TitleH) * 0.5f);
+		DrawText(Title, BorderCol, (SizeX - TitleW) * 0.5f, TitleY, SmallFont, 1.35f * S);
+
+		if (bShowError && !Detail.IsEmpty())
+		{
+			float DetailW = 0.0f;
+			float DetailH = 0.0f;
+			GetTextSize(Detail, DetailW, DetailH, SmallFont, 1.0f * S);
+			DrawText(Detail, FLinearColor(0.95f, 0.90f, 0.90f, 0.95f), (SizeX - DetailW) * 0.5f, BoxY + 66.0f * S, SmallFont, 1.0f * S);
+		}
+
+		if (Pawn->IsControlsOverlayVisible())
+		{
+			DrawControlsOverlay(Pawn, SmallFont);
+		}
+		else if (Pawn->IsTelemetryVisible())
 		{
 			DrawTelemetry(Pawn, Client, SmallFont, S);
 		}
@@ -2074,8 +2149,10 @@ void ASpaceArenaHud::DrawCockpitOverlay(
 			PushUnderstrokedLine(FVector2D(RightEdgeX, RightY + RightClusterH - Chamfer), FVector2D(RightEdgeX - Chamfer, RightY + RightClusterH), 0.70f * S, CyanDim, CyanDim);
 			PushUnderstrokedLine(FVector2D(RightEdgeX - Chamfer, RightY + RightClusterH), FVector2D(RightEdgeX - 42.0f * S, RightY + RightClusterH), 0.70f * S, CyanDim, FLinearColor(0.24f, 0.66f, 0.92f, 0.0f));
 
-			const float ShieldRatio = FMath::Clamp(Pawn->GetDisplayedPlayerShield() / 100.0f, 0.0f, 1.0f);
-			const float HullRatio = FMath::Clamp(Pawn->GetDisplayedPlayerHp() / 100.0f, 0.0f, 1.0f);
+			const float MaxShield = ASpaceArenaPawn::GetMaxShield();
+			const float MaxHull = ASpaceArenaPawn::GetMaxHull();
+			const float ShieldRatio = (MaxShield > 0.0f) ? FMath::Clamp(Pawn->GetDisplayedPlayerShield() / MaxShield, 0.0f, 1.0f) : 0.0f;
+			const float HullRatio = (MaxHull > 0.0f) ? FMath::Clamp(Pawn->GetDisplayedPlayerHp() / MaxHull, 0.0f, 1.0f) : 0.0f;
 			const FLinearColor ShieldCol = (ShieldRatio > 0.35f)
 				? CyanBright
 				: ((ShieldRatio > 0.15f) ? AmberBright : FLinearColor(1.0f, 0.28f, 0.24f, 0.96f));
@@ -2736,8 +2813,10 @@ void ASpaceArenaHud::DrawCockpitOverlay(
 	DrawRect(DashBg, 0.0f, DashTopY, W, H - DashTopY);
 	DrawLine(0.0f, DashTopY, W, DashTopY, StrutTrim, 2.2f * S);
 
-	const float ShieldRatio = FMath::Clamp(Pawn->GetDisplayedPlayerShield() / 100.0f, 0.0f, 1.0f);
-	const float HullRatio = FMath::Clamp(Pawn->GetDisplayedPlayerHp() / 100.0f, 0.0f, 1.0f);
+	const float MaxShield = ASpaceArenaPawn::GetMaxShield();
+	const float MaxHull = ASpaceArenaPawn::GetMaxHull();
+	const float ShieldRatio = (MaxShield > 0.0f) ? FMath::Clamp(Pawn->GetDisplayedPlayerShield() / MaxShield, 0.0f, 1.0f) : 0.0f;
+	const float HullRatio = (MaxHull > 0.0f) ? FMath::Clamp(Pawn->GetDisplayedPlayerHp() / MaxHull, 0.0f, 1.0f) : 0.0f;
 
 	auto DrawGaugeText = [&](const FString& Str, const FLinearColor& Col, float Tx, float Ty, float Scale)
 	{
@@ -3016,8 +3095,10 @@ void ASpaceArenaHud::DrawChaseGauges(
 	float S
 )
 {
-	const float ShieldRatio = FMath::Clamp(Pawn->GetDisplayedPlayerShield() / 100.0f, 0.0f, 1.0f);
-	const float HullRatio = FMath::Clamp(Pawn->GetDisplayedPlayerHp() / 100.0f, 0.0f, 1.0f);
+	const float MaxShield = ASpaceArenaPawn::GetMaxShield();
+	const float MaxHull = ASpaceArenaPawn::GetMaxHull();
+	const float ShieldRatio = (MaxShield > 0.0f) ? FMath::Clamp(Pawn->GetDisplayedPlayerShield() / MaxShield, 0.0f, 1.0f) : 0.0f;
+	const float HullRatio = (MaxHull > 0.0f) ? FMath::Clamp(Pawn->GetDisplayedPlayerHp() / MaxHull, 0.0f, 1.0f) : 0.0f;
 
 	auto DrawGaugeText = [&](const FString& Str, const FLinearColor& Col, float Tx, float Ty, float Scale)
 	{
@@ -4594,7 +4675,8 @@ void ASpaceArenaHud::DrawKeyHints(
 	// Right wing (weapons block): fire cue once locked, target pickers when nothing is selected.
 	if (Pawn->IsMissileLocked())
 	{
-		const TArray<FHudKeyHintItem> Items = { { { FString(TEXT("RMB")) }, FString(TEXT("FIRE MISSILE")) } };
+		const bool bTorpWing = bCarrierAssault && Pawn->GetSelectedSecondary() == ESecondary::Torpedo;
+		const TArray<FHudKeyHintItem> Items = { { { FString(TEXT("RMB")) }, FString(bTorpWing ? TEXT("FIRE TORPEDO") : TEXT("FIRE MISSILE")) } };
 		DrawStrip(Items, FMath::Min(W - MeasureStrip(Items) - 16.0f * S, Cx + 262.0f * S), WingHintY, 1.0f, true, CarrierHudDraw::WarnAmber);
 	}
 	else if (!bHasTarget)
@@ -4723,7 +4805,7 @@ void ASpaceArenaHud::DrawControlsOverlay(const ASpaceArenaPawn* Pawn, UFont* Fon
 			}
 
 			const float RowTop = ColRect.MinY + Layout.SectionHeaderH + static_cast<float>(RowIdx) * Layout.RowH;
-			const FString ActionStr(Binding.Action);
+			const FString ActionStr(SpaceArenaKeybinds::ActionForMode(Binding, Pawn->IsCarriersAssault()));
 			const FString KeysStr(Binding.Keys);
 
 			float ActionH = 0.0f;
@@ -5626,8 +5708,10 @@ void ASpaceArenaHud::DrawCarrierAssaultFlightHud(
 	// -------------------------------------------------------------------------
 	const float RingCy = Cy + 162.0f * S;
 	const float RingR = 44.0f * S;
-	const float ShieldPct = FMath::Clamp(Pawn->GetDisplayedPlayerShield(), 0.0f, 100.0f);
-	const float HullPct = FMath::Clamp(Pawn->GetDisplayedPlayerHp(), 0.0f, 100.0f);
+	const float MaxShield = ASpaceArenaPawn::GetMaxShield();
+	const float MaxHull = ASpaceArenaPawn::GetMaxHull();
+	const float ShieldPct = (MaxShield > 0.0f) ? FMath::Clamp((Pawn->GetDisplayedPlayerShield() / MaxShield) * 100.0f, 0.0f, 100.0f) : 0.0f;
+	const float HullPct = (MaxHull > 0.0f) ? FMath::Clamp((Pawn->GetDisplayedPlayerHp() / MaxHull) * 100.0f, 0.0f, 100.0f) : 0.0f;
 	const bool bHullCrit = (HullPct <= 35.0f);
 
 	float Quads[4] = { ShieldPct * 0.01f, ShieldPct * 0.01f, ShieldPct * 0.01f, ShieldPct * 0.01f };
@@ -5796,7 +5880,10 @@ void ASpaceArenaHud::DrawCarrierAssaultFlightHud(
 		const float FilledTopY = LadderTopY + LadderH * (1.0f - Throttle);
 		const float SweetBottomY = LadderTopY + LadderH * (1.0f - 0.50f);
 		const float SweetTopY = LadderTopY + LadderH * (1.0f - 0.70f);
-		const float SpeedFrac = (Pawn->GetLocalVelocityCm().Size() * 0.01f) / 130.0f;
+		const float CruiseMaxMps = SpaceArenaServerRules::Get().MaxSpeedMps;
+		const float SpeedFrac = (CruiseMaxMps > 0.0f)
+			? ((Pawn->GetLocalVelocityCm().Size() * 0.01f) / CruiseMaxMps)
+			: 0.0f;
 		const bool bInSweetSpot = !Pawn->IsBoosting() && SpeedFrac >= 0.50f && SpeedFrac <= 0.70f;
 		const FLinearColor SweetBandCol = bInSweetSpot
 			? FLinearColor(0.24f, 0.96f, 0.56f, 0.42f)
@@ -5876,23 +5963,40 @@ void ASpaceArenaHud::DrawCarrierAssaultFlightHud(
 		const float HeatFrac = FMath::Clamp(0.28f + Pawn->GetWeaponFlashAlpha() * 0.72f, 0.0f, 1.0f);
 		DrawSegmentedBar(*this, Wx + 38.0f * S, Wy + 21.0f * S, StackW - 38.0f * S, 4.0f * S, 12, HeatFrac, (HeatFrac > 0.80f) ? WarnAmber : Mint, FLinearColor(0.32f, 0.50f, 0.50f, 0.28f), 2.2f * S);
 
+		const bool bMslSelected = (Pawn->GetSelectedSecondary() == ESecondary::Missile);
+		const bool bTorpSelected = !bMslSelected;
+		const FLinearColor BankDim(0.42f, 0.62f, 0.62f, 0.45f);
+		const FLinearColor BankDimTrack(0.24f, 0.38f, 0.38f, 0.22f);
+
 		// Row 2: AF MISSILE n/MaxMissiles + NO LOCK / LOCK
 		const float MslY = Wy + 56.0f * S;
 		const int32 MslAmmo = Pawn->GetMissileAmmo();
 		const int32 MslMax = FMath::Max(1, Pawn->GetMaxMissiles());
-		const bool bMslLocked = Pawn->IsMissileLocked();
-		const float MslLockProg = Pawn->GetMissileLockProgress();
-		const FLinearColor MslRingCol = bMslLocked ? CritRed : ((MslLockProg > 0.02f) ? WarnAmber : Mint);
+		const bool bMslLocked = bMslSelected && Pawn->IsMissileLocked();
+		const float MslLockProg = bMslSelected ? Pawn->GetMissileLockProgress() : 0.0f;
+		const FLinearColor MslRingCol = !bMslSelected
+			? BankDim
+			: (bMslLocked ? CritRed : ((MslLockProg > 0.02f) ? WarnAmber : Mint));
+		const FLinearColor MslLabelCol = bMslSelected ? MintBright : BankDim;
+		const FLinearColor MslAmmoCol = (MslAmmo <= 0) ? CritRed : (bMslSelected ? MintBright : BankDim);
 
+		if (bMslSelected)
+		{
+			DrawLine(Wx - 4.0f * S, MslY + 1.0f * S, Wx - 4.0f * S, MslY + 31.0f * S, MintBright, 2.5f * S);
+		}
 		DrawEllipseOutline(Wx + 15.0f * S, MslY + 15.0f * S, 16.0f * S, 16.0f * S, 24, MslRingCol, 1.6f * S);
-		DrawMissileIcon(*this, Wx + 15.0f * S, MslY + 15.0f * S, 14.0f * S, MintBright);
-		DrawHudText(Canvas, HudFont, TEXT("AF MISSILE"), Wx + 42.0f * S, MslY - 1.0f * S, 15.5f * S, FName(TEXT("Bold")), MintBright);
-		DrawHudText(Canvas, HudFont, FString::Printf(TEXT("%d/%d"), MslAmmo, MslMax), Wx + StackW, MslY - 3.0f * S, 18.5f * S, FName(TEXT("Bold")), (MslAmmo > 0) ? MintBright : CritRed, EAlignH::Right);
+		DrawMissileIcon(*this, Wx + 15.0f * S, MslY + 15.0f * S, 14.0f * S, MslLabelCol);
+		DrawHudText(Canvas, HudFont, bMslSelected ? TEXT("> AF MISSILE") : TEXT("AF MISSILE"), Wx + 42.0f * S, MslY - 1.0f * S, 15.5f * S, FName(TEXT("Bold")), MslLabelCol);
+		DrawHudText(Canvas, HudFont, FString::Printf(TEXT("%d/%d"), MslAmmo, MslMax), Wx + StackW, MslY - 3.0f * S, 18.5f * S, FName(TEXT("Bold")), MslAmmoCol, EAlignH::Right);
 
-		const FString MslStateStr = bMslLocked
-			? TEXT("LOCK")
-			: ((MslLockProg > 0.02f) ? FString::Printf(TEXT("LOCKING %d%%"), FMath::RoundToInt(MslLockProg * 100.0f)) : TEXT("NO LOCK"));
-		const FLinearColor MslStateCol = bMslLocked ? CritRed : ((MslLockProg > 0.02f) ? WarnAmber : MintDim);
+		const FString MslStateStr = !bMslSelected
+			? TEXT("STANDBY")
+			: (bMslLocked
+				? TEXT("LOCK")
+				: ((MslLockProg > 0.02f) ? FString::Printf(TEXT("LOCKING %d%%"), FMath::RoundToInt(MslLockProg * 100.0f)) : TEXT("NO LOCK")));
+		const FLinearColor MslStateCol = !bMslSelected
+			? BankDim
+			: (bMslLocked ? CritRed : ((MslLockProg > 0.02f) ? WarnAmber : MintDim));
 		DrawHudText(Canvas, HudFont, MslStateStr, Wx + 42.0f * S, MslY + 19.0f * S, 12.0f * S, FName(TEXT("SemiBold")), MslStateCol);
 
 		// Row 3: TORPEDO n/MaxTorpedoes + cooldown seconds + segmented bar
@@ -5902,19 +6006,29 @@ void ASpaceArenaHud::DrawCarrierAssaultFlightHud(
 		const float TorpCdSec = FMath::Max(0.0f, Pawn->GetTorpedoReloadRemainingSec());
 		const float TorpCdProg = FMath::Clamp(Pawn->GetTorpedoCooldownProgress(), 0.0f, 1.0f);
 		const bool bTorpReady = (TorpAmmo > 0 && TorpCdSec <= 0.05f);
+		const FLinearColor TorpLabelCol = bTorpSelected ? MintBright : BankDim;
+		const FLinearColor TorpAmmoCol = (TorpAmmo <= 0) ? CritRed : (bTorpSelected ? MintBright : BankDim);
+		const FLinearColor TorpArcCol = !bTorpSelected ? BankDim : (bTorpReady ? Mint : WarnAmber);
 
-		DrawEllipseOutline(Wx + 15.0f * S, TorpY + 15.0f * S, 16.0f * S, 16.0f * S, 24, MintHair, 1.4f * S);
-		DrawArc(*this, Wx + 15.0f * S, TorpY + 15.0f * S, 16.0f * S, -90.0f, -90.0f + 360.0f * TorpCdProg, 22, bTorpReady ? Mint : WarnAmber, 2.0f * S);
-		DrawMissileIcon(*this, Wx + 15.0f * S, TorpY + 15.0f * S, 13.0f * S, bTorpReady ? MintBright : MintDim);
+		if (bTorpSelected)
+		{
+			DrawLine(Wx - 4.0f * S, TorpY + 1.0f * S, Wx - 4.0f * S, TorpY + 31.0f * S, MintBright, 2.5f * S);
+		}
+		DrawEllipseOutline(Wx + 15.0f * S, TorpY + 15.0f * S, 16.0f * S, 16.0f * S, 24, bTorpSelected ? MintHair : BankDimTrack, 1.4f * S);
+		DrawArc(*this, Wx + 15.0f * S, TorpY + 15.0f * S, 16.0f * S, -90.0f, -90.0f + 360.0f * TorpCdProg, 22, TorpArcCol, 2.0f * S);
+		DrawMissileIcon(*this, Wx + 15.0f * S, TorpY + 15.0f * S, 13.0f * S, (bTorpSelected && bTorpReady) ? MintBright : BankDim);
 
-		DrawHudText(Canvas, HudFont, TEXT("TORPEDO"), Wx + 42.0f * S, TorpY - 1.0f * S, 15.5f * S, FName(TEXT("Bold")), MintBright);
-		DrawHudText(Canvas, HudFont, FString::Printf(TEXT("%d/%d"), TorpAmmo, TorpMax), Wx + StackW, TorpY - 3.0f * S, 18.5f * S, FName(TEXT("Bold")), (TorpAmmo > 0) ? MintBright : CritRed, EAlignH::Right);
+		DrawHudText(Canvas, HudFont, bTorpSelected ? TEXT("> TORPEDO") : TEXT("TORPEDO"), Wx + 42.0f * S, TorpY - 1.0f * S, 15.5f * S, FName(TEXT("Bold")), TorpLabelCol);
+		DrawHudText(Canvas, HudFont, FString::Printf(TEXT("%d/%d"), TorpAmmo, TorpMax), Wx + StackW, TorpY - 3.0f * S, 18.5f * S, FName(TEXT("Bold")), TorpAmmoCol, EAlignH::Right);
 
 		const FString TorpCdStr = (TorpCdSec > 0.05f)
 			? FString::Printf(TEXT("%.1f S"), TorpCdSec)
-			: ((TorpAmmo > 0) ? TEXT("READY") : TEXT("EMPTY"));
-		DrawHudText(Canvas, HudFont, TorpCdStr, Wx + 42.0f * S, TorpY + 19.0f * S, 12.0f * S, FName(TEXT("SemiBold")), (TorpCdSec > 0.05f) ? Mint : MintDim);
-		DrawSegmentedBar(*this, Wx + 90.0f * S, TorpY + 28.0f * S, StackW - 90.0f * S, 5.0f * S, 8, TorpCdProg, bTorpReady ? Mint : WarnAmber, FLinearColor(0.32f, 0.50f, 0.50f, 0.28f), 2.5f * S);
+			: ((TorpAmmo > 0) ? (bTorpSelected ? TEXT("READY") : TEXT("STANDBY")) : TEXT("EMPTY"));
+		const FLinearColor TorpCdCol = !bTorpSelected ? BankDim : ((TorpCdSec > 0.05f) ? Mint : MintDim);
+		DrawHudText(Canvas, HudFont, TorpCdStr, Wx + 42.0f * S, TorpY + 19.0f * S, 12.0f * S, FName(TEXT("SemiBold")), TorpCdCol);
+		DrawSegmentedBar(*this, Wx + 90.0f * S, TorpY + 28.0f * S, StackW - 90.0f * S, 5.0f * S, 8, TorpCdProg, TorpArcCol, bTorpSelected ? FLinearColor(0.32f, 0.50f, 0.50f, 0.28f) : BankDimTrack, 2.5f * S);
+
+		DrawHudText(Canvas, HudFont, TEXT("WHEEL  SECONDARY"), Wx + 42.0f * S, TorpY + 46.0f * S, 11.5f * S, FName(TEXT("SemiBold")), MintDim);
 	}
 
 	// -------------------------------------------------------------------------
@@ -6233,10 +6347,11 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FSpaceArenaHudDeathAndAlertLayoutTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
-	const float Delay = ASpaceArenaPawn::LocalRespawnDelaySec;
+	const SpaceArenaServerRules::FScopedTestOverride RulesScope(SpaceArenaServerRules::MakeTestCarriersRules());
+	const float Delay = ASpaceArenaPawn::GetLocalRespawnDelaySec();
 
 	// Respawn countdown: normalized over the shared delay, never shows 0.0s, full bar while awaiting the server
-	TestEqual(TEXT("Fresh death label"), FormatRespawnLabel(Delay), FString(TEXT("RESPAWN IN 3.5s")));
+	TestEqual(TEXT("Fresh death label"), FormatRespawnLabel(Delay), FString(TEXT("RESPAWN IN 4.0s")));
 	TestEqual(TEXT("Sub-tenth remainder rounds up"), FormatRespawnLabel(0.04f), FString(TEXT("RESPAWN IN 0.1s")));
 	TestEqual(TEXT("Expired timer waits for server"), FormatRespawnLabel(0.0f), FString(TEXT("RESPAWNING")));
 	TestEqual(TEXT("Progress starts empty"), ComputeRespawnProgress(Delay), 0.0f);

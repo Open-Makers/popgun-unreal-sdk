@@ -1,5 +1,8 @@
 #include "PopgunClientComponent.h"
 
+#include "HttpModule.h"
+#include "Interfaces/IHttpRequest.h"
+#include "Interfaces/IHttpResponse.h"
 #include "PopgunNativeApi.h"
 
 THIRD_PARTY_INCLUDES_START
@@ -75,17 +78,26 @@ void UPopgunClientComponent::TickComponent(
 	if (!bWasConnected && bNowConnected)
 	{
 		bWasConnected = true;
+		ResetMapState();
 		OnConnected.Broadcast();
 	}
 	else if (bWasConnected && !bNowConnected)
 	{
 		bWasConnected = false;
+		ResetMapState();
 		OnDisconnected.Broadcast();
+	}
+
+	if (bNowConnected)
+	{
+		PollMapFile();
 	}
 }
 
 void UPopgunClientComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	ResetMapState();
+
 	if (Client != nullptr)
 	{
 		FPopgunNativeApi& Api = FPopgunNativeApi::Get();
@@ -122,6 +134,7 @@ bool UPopgunClientComponent::ConnectConfigured()
 
 void UPopgunClientComponent::Disconnect()
 {
+	ResetMapState();
 	const FPopgunNativeApi& Api = FPopgunNativeApi::Get();
 	if (Client == nullptr || !Api.IsLoaded())
 	{
@@ -495,6 +508,26 @@ int64 UPopgunClientComponent::GetSnapshotTick() const
 	return static_cast<int64>(Api.client_get_snapshot_tick(Client));
 }
 
+uint8 UPopgunClientComponent::GetConfigF64(const ANSICHAR* DottedKey, double& OutValue) const
+{
+	const FPopgunNativeApi& Api = FPopgunNativeApi::Get();
+	if (Client == nullptr || DottedKey == nullptr || !Api.IsLoaded() || Api.client_get_config_f64 == nullptr)
+	{
+		return 4u;
+	}
+	return Api.client_get_config_f64(Client, DottedKey, &OutValue);
+}
+
+uint8 UPopgunClientComponent::GetSpaceAmmo(uint8& OutMissiles, uint8& OutTorpedoes) const
+{
+	const FPopgunNativeApi& Api = FPopgunNativeApi::Get();
+	if (Client == nullptr || !Api.IsLoaded() || Api.client_get_space_ammo == nullptr)
+	{
+		return 4u;
+	}
+	return Api.client_get_space_ammo(Client, &OutMissiles, &OutTorpedoes);
+}
+
 FString UPopgunClientComponent::GetStatusText() const
 {
 	const FPopgunNativeApi& Api = FPopgunNativeApi::Get();
@@ -537,6 +570,259 @@ int32 UPopgunClientComponent::GetMapEpoch() const
 		return 0;
 	}
 	return static_cast<int32>(Api.client_get_map_epoch(Client));
+}
+
+bool UPopgunClientComponent::IsMapReady() const
+{
+	return MapLoadState == EMapLoadState::Ready;
+}
+
+FString UPopgunClientComponent::GetMapStatusText() const
+{
+	return MapStatusText;
+}
+
+void UPopgunClientComponent::ResetMapState()
+{
+	++MapRequestGeneration;
+	if (PendingMapRequest.IsValid())
+	{
+		PendingMapRequest->OnHeaderReceived().Unbind();
+		PendingMapRequest->OnRequestProgress64().Unbind();
+		PendingMapRequest->OnProcessRequestComplete().Unbind();
+		PendingMapRequest->CancelRequest();
+		PendingMapRequest.Reset();
+	}
+	MapLoadState = EMapLoadState::Idle;
+	MapStatusText.Reset();
+	ActiveMapUrl.Reset();
+	ActiveMapSha256.Reset();
+	ActiveMapSize = 0;
+	LastMapHash = 0;
+	LastMapEpoch = 0;
+}
+
+void UPopgunClientComponent::PollMapFile()
+{
+	const FPopgunNativeApi& Api = FPopgunNativeApi::Get();
+	if (Client == nullptr || !Api.IsLoaded()
+		|| Api.client_get_map_file_url == nullptr
+		|| Api.client_get_map_file_sha256 == nullptr
+		|| Api.client_get_map_file_size == nullptr)
+	{
+		return;
+	}
+
+	const int64 CurrentHash = GetMapHash();
+	const int32 CurrentEpoch = GetMapEpoch();
+	if ((LastMapHash != 0 && CurrentHash != LastMapHash)
+		|| (LastMapEpoch != 0 && CurrentEpoch != LastMapEpoch))
+	{
+		ResetMapState();
+	}
+	LastMapHash = CurrentHash;
+	LastMapEpoch = CurrentEpoch;
+
+	uint8 UrlBuf[1024] = {};
+	const uint32 UrlLen = Api.client_get_map_file_url(Client, UrlBuf, static_cast<uint32>(sizeof(UrlBuf)));
+	if (UrlLen == 0)
+	{
+		return;
+	}
+	const FString Url = ReadUtf8Buffer(UrlBuf, UrlLen);
+
+	uint8 ShaBuf[128] = {};
+	const uint32 ShaLen = Api.client_get_map_file_sha256(Client, ShaBuf, static_cast<uint32>(sizeof(ShaBuf)));
+	const FString Sha256 = ReadUtf8Buffer(ShaBuf, ShaLen);
+	const uint32 AnnouncedSize = Api.client_get_map_file_size(Client);
+
+	if (Url == ActiveMapUrl && Sha256 == ActiveMapSha256 && AnnouncedSize == ActiveMapSize
+		&& MapLoadState != EMapLoadState::Idle)
+	{
+		return;
+	}
+
+	StartMapDownload(Url, Sha256, AnnouncedSize);
+}
+
+void UPopgunClientComponent::StartMapDownload(const FString& Url, const FString& Sha256, uint32 AnnouncedSize)
+{
+	constexpr uint32 MaxMapDownloadBytes = 32u * 1024u * 1024u;
+
+	if (PendingMapRequest.IsValid())
+	{
+		PendingMapRequest->OnHeaderReceived().Unbind();
+		PendingMapRequest->OnRequestProgress64().Unbind();
+		PendingMapRequest->OnProcessRequestComplete().Unbind();
+		PendingMapRequest->CancelRequest();
+		PendingMapRequest.Reset();
+	}
+
+	ActiveMapUrl = Url;
+	ActiveMapSha256 = Sha256;
+	ActiveMapSize = AnnouncedSize;
+
+	if (AnnouncedSize == 0 || AnnouncedSize > MaxMapDownloadBytes)
+	{
+		MapLoadState = EMapLoadState::Failed;
+		MapStatusText = TEXT("map download failed: invalid announced size");
+		return;
+	}
+
+	FHttpModule& Http = FHttpModule::Get();
+	TSharedRef<IHttpRequest, ESPMode::ThreadSafe> Request = Http.CreateRequest();
+	Request->SetURL(Url);
+	Request->SetVerb(TEXT("GET"));
+
+	const uint64 MaxAllowedBytes = FMath::Min<uint64>(AnnouncedSize, MaxMapDownloadBytes);
+	const uint64 Gen = ++MapRequestGeneration;
+	TWeakObjectPtr<UPopgunClientComponent> WeakThis(this);
+	auto AbortOversized = [](UPopgunClientComponent* Self, FHttpRequestPtr Req)
+	{
+		++Self->MapRequestGeneration;
+		Self->MapLoadState = EMapLoadState::Failed;
+		Self->MapStatusText = TEXT("map download exceeded announced size");
+		if (Req.IsValid())
+		{
+			Req->OnHeaderReceived().Unbind();
+			Req->OnRequestProgress64().Unbind();
+			Req->OnProcessRequestComplete().Unbind();
+			Req->CancelRequest();
+		}
+		Self->PendingMapRequest.Reset();
+	};
+
+	Request->OnHeaderReceived().BindLambda(
+		[WeakThis, Gen, MaxAllowedBytes, AbortOversized](FHttpRequestPtr Req, const FString& HeaderName, const FString& HeaderValue)
+		{
+			UPopgunClientComponent* Self = WeakThis.Get();
+			if (Self == nullptr || Self->MapRequestGeneration != Gen || Self->Client == nullptr)
+			{
+				return;
+			}
+			if (!HeaderName.Equals(TEXT("Content-Length"), ESearchCase::IgnoreCase))
+			{
+				return;
+			}
+			const FString Trimmed = HeaderValue.TrimStartAndEnd();
+			if (Trimmed.IsEmpty() || !Trimmed.IsNumeric())
+			{
+				return;
+			}
+			const uint64 ContentLength = FCString::Strtoui64(*Trimmed, nullptr, 10);
+			if (ContentLength > MaxAllowedBytes)
+			{
+				AbortOversized(Self, Req);
+			}
+		});
+
+	Request->OnRequestProgress64().BindLambda(
+		[WeakThis, Gen, MaxAllowedBytes, AbortOversized](FHttpRequestPtr Req, uint64 /*BytesSent*/, uint64 BytesReceived)
+		{
+			UPopgunClientComponent* Self = WeakThis.Get();
+			if (Self == nullptr || Self->MapRequestGeneration != Gen || Self->Client == nullptr)
+			{
+				return;
+			}
+			if (BytesReceived > MaxAllowedBytes)
+			{
+				AbortOversized(Self, Req);
+			}
+		});
+
+	Request->OnProcessRequestComplete().BindLambda(
+		[WeakThis, Gen, MaxAllowedBytes](FHttpRequestPtr, FHttpResponsePtr Response, bool bSucceeded)
+		{
+			UPopgunClientComponent* Self = WeakThis.Get();
+			if (Self == nullptr || Self->MapRequestGeneration != Gen || Self->Client == nullptr)
+			{
+				return;
+			}
+			Self->PendingMapRequest.Reset();
+
+			if (!bSucceeded || !Response.IsValid())
+			{
+				Self->MapLoadState = EMapLoadState::Failed;
+				Self->MapStatusText = TEXT("map download failed: network error");
+				return;
+			}
+
+			const int32 StatusCode = Response->GetResponseCode();
+			if (StatusCode < 200 || StatusCode >= 300)
+			{
+				Self->MapLoadState = EMapLoadState::Failed;
+				Self->MapStatusText = FString::Printf(TEXT("map download failed: HTTP %d"), StatusCode);
+				return;
+			}
+
+			const TArray<uint8>& Payload = Response->GetContent();
+			if (Payload.Num() <= 0)
+			{
+				Self->MapLoadState = EMapLoadState::Failed;
+				Self->MapStatusText = TEXT("map verify failed: size mismatch");
+				return;
+			}
+			if (static_cast<uint64>(Payload.Num()) > MaxAllowedBytes)
+			{
+				Self->MapLoadState = EMapLoadState::Failed;
+				Self->MapStatusText = TEXT("map download exceeded announced size");
+				return;
+			}
+
+			const FPopgunNativeApi& Api = FPopgunNativeApi::Get();
+			if (!Api.IsLoaded() || Api.client_verify_map_file == nullptr || Api.client_set_map_bytes == nullptr)
+			{
+				Self->MapLoadState = EMapLoadState::Failed;
+				Self->MapStatusText = TEXT("map load failed: native API unavailable");
+				return;
+			}
+
+			const uint8 VerifyRc = Api.client_verify_map_file(
+				Self->Client,
+				Payload.GetData(),
+				static_cast<uint32>(Payload.Num()));
+			if (VerifyRc != 0)
+			{
+				Self->MapLoadState = EMapLoadState::Failed;
+				switch (VerifyRc)
+				{
+				case 1: Self->MapStatusText = TEXT("map verify failed: no map file announced"); break;
+				case 2: Self->MapStatusText = TEXT("map verify failed: size mismatch"); break;
+				case 3: Self->MapStatusText = TEXT("map verify failed: sha256 mismatch"); break;
+				default: Self->MapStatusText = TEXT("map verify failed: invalid argument"); break;
+				}
+				return;
+			}
+
+			const uint8 SetRc = Api.client_set_map_bytes(
+				Self->Client,
+				Payload.GetData(),
+				static_cast<uint32>(Payload.Num()));
+			if (SetRc != 0)
+			{
+				Self->MapLoadState = EMapLoadState::Failed;
+				switch (SetRc)
+				{
+				case 1: Self->MapStatusText = TEXT("map rejected: parse error"); break;
+				case 2: Self->MapStatusText = TEXT("map rejected: hash mismatch"); break;
+				default: Self->MapStatusText = TEXT("map rejected: invalid argument"); break;
+				}
+				return;
+			}
+
+			Self->MapLoadState = EMapLoadState::Ready;
+			Self->MapStatusText = TEXT("ready");
+		});
+
+	MapLoadState = EMapLoadState::Downloading;
+	MapStatusText = TEXT("downloading map");
+	PendingMapRequest = Request;
+	if (!Request->ProcessRequest())
+	{
+		PendingMapRequest.Reset();
+		MapLoadState = EMapLoadState::Failed;
+		MapStatusText = TEXT("map download failed: request start failed");
+	}
 }
 
 TArray<FPopgunEntity> UPopgunClientComponent::GetEntities() const

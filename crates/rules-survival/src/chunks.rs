@@ -4,19 +4,18 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 use bitcode::{Decode, Encode};
 use thiserror::Error;
+
+use crate::map::SurvivalMap;
 
 pub const CHUNK_SIZE: usize = 16;
 pub const CHUNK_HEIGHT: usize = 128;
 pub const CHUNK_VOLUME: usize = CHUNK_SIZE * CHUNK_SIZE * CHUNK_HEIGHT;
 pub const PLACED_BYTES: usize = CHUNK_VOLUME / 8;
 pub const SEA_LEVEL: u8 = 63;
-const LEGACY_SEA_LEVEL: u8 = 15;
-const LEGACY_DEPTH_SHIFT: u8 = SEA_LEVEL - LEGACY_SEA_LEVEL;
-pub const ISLAND_CENTER_X: i32 = -46;
-pub const ISLAND_CENTER_Z: i32 = -46;
 
 /// Non-placeable gear & food item IDs stored in the same `BTreeMap<u8, u32>` inventory.
 pub const ITEM_CUTLASS: u8 = 101;
@@ -122,6 +121,16 @@ pub enum ChunkError {
     InvalidPlacedBits(usize),
     #[error("unsupported save schema version {0} (expected {1})")]
     UnsupportedSchemaVersion(u32, u32),
+    #[error(
+        "world save map_hash mismatch: save has 0x{saved:016x}, active map has 0x{expected:016x}"
+    )]
+    MapHashMismatch { saved: u64, expected: u64 },
+    #[error(
+        "world save world_seed mismatch: save has {saved}, configured world_seed is {expected}"
+    )]
+    WorldSeedMismatch { saved: u64, expected: u64 },
+    #[error("cannot restore world save without an active survival map")]
+    MissingMap,
     #[error("storage io error: {0}")]
     Io(String),
     #[error("codec error: {0}")]
@@ -196,18 +205,18 @@ pub struct Chunk {
 }
 
 impl Chunk {
-    pub fn generate(coord: ChunkCoord, seed: u64) -> Self {
+    pub fn generate(coord: ChunkCoord, seed: u64, map: &SurvivalMap) -> Self {
         let mut blocks = vec![BlockId::AIR.0; CHUNK_VOLUME];
         for lz in 0..CHUNK_SIZE as u8 {
             for lx in 0..CHUNK_SIZE as u8 {
                 let wx = coord.cx * CHUNK_SIZE as i32 + lx as i32;
                 let wz = coord.cz * CHUNK_SIZE as i32 + lz as i32;
-                let (h, biome) = island_column_info(wx, wz, seed);
+                let (h, biome) = island_column_info(wx, wz, seed, map);
                 let min_neighbor_h = [
-                    island_column_info(wx - 1, wz, seed).0,
-                    island_column_info(wx + 1, wz, seed).0,
-                    island_column_info(wx, wz - 1, seed).0,
-                    island_column_info(wx, wz + 1, seed).0,
+                    island_column_info(wx - 1, wz, seed, map).0,
+                    island_column_info(wx + 1, wz, seed, map).0,
+                    island_column_info(wx, wz - 1, seed, map).0,
+                    island_column_info(wx, wz + 1, seed, map).0,
                 ]
                 .into_iter()
                 .min()
@@ -215,7 +224,7 @@ impl Chunk {
                 for ly in 0..=h {
                     let id = if ly == 0 {
                         BlockId::BEDROCK
-                    } else if is_cave_air(wx, ly, wz, h, min_neighbor_h, biome, seed) {
+                    } else if is_cave_air(wx, ly, wz, h, min_neighbor_h, biome, seed, map) {
                         BlockId::AIR
                     } else if biome == IslandBiome::CoralReef && ly == h {
                         if hash_coords(wx, 31, wz, seed) % 5 <= 2 {
@@ -275,10 +284,10 @@ impl Chunk {
                 let end_y = ((h as usize) + 12).min(CHUNK_HEIGHT - 1);
                 for ly_usize in start_y..=end_y {
                     let ly = ly_usize as u8;
-                    if let Some(wreck_blk) = shipwreck_block_at(wx, ly as i32, wz) {
+                    if let Some(wreck_blk) = shipwreck_block_at(wx, ly as i32, wz, map) {
                         blocks[local_index(lx, ly, lz)] = wreck_blk.0;
                     } else if blocks[local_index(lx, ly, lz)] == BlockId::AIR.0
-                        && let Some(tree_blk) = tree_block_at(wx, ly as i32, wz, seed)
+                        && let Some(tree_blk) = tree_block_at(wx, ly as i32, wz, seed, map)
                     {
                         blocks[local_index(lx, ly, lz)] = tree_blk.0;
                     }
@@ -287,7 +296,7 @@ impl Chunk {
                     && h >= SEA_LEVEL + 3
                     && (h as usize + 1) < CHUNK_HEIGHT
                     && blocks[local_index(lx, h + 1, lz)] == BlockId::AIR.0
-                    && stream_dist_sq(wx, wz) > 9
+                    && map.stream_dist_sq(wx, wz) > map.stream.clearance_radius_sq
                     && hash_coords(wx, 53, wz, seed).is_multiple_of(59)
                 {
                     let outcrop = if hash_coords(wx, 59, wz, seed).is_multiple_of(3) {
@@ -426,6 +435,7 @@ pub type ChestMap = BTreeMap<(i32, i32, i32), BTreeMap<u8, u32>>;
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct WorldSave {
     pub schema_version: u32,
+    pub map_hash: u64,
     pub world_seed: u64,
     pub dirty_chunks: Vec<SavedChunk>,
     pub saved_players: BTreeMap<String, SavedPlayer>,
@@ -433,25 +443,21 @@ pub struct WorldSave {
 }
 
 impl WorldSave {
-    pub const SCHEMA_VERSION: u32 = 5;
+    pub const SCHEMA_VERSION: u32 = 6;
 
     pub fn encode(&self) -> Vec<u8> {
         bitcode::encode(self)
     }
 
-    /// Decodes v5, or migrates a v4 save (`CHUNK_HEIGHT = 64`, `SEA_LEVEL = 15`) by shifting
-    /// saved blocks, placed flags, players, and chests upward by `LEGACY_DEPTH_SHIFT` (+48)
-    /// onto freshly generated 128-tall deep strata.
     pub fn decode(bytes: &[u8]) -> Result<Self, ChunkError> {
         let save: Self = bitcode::decode(bytes).map_err(|e| ChunkError::Codec(e.to_string()))?;
-        match save.schema_version {
-            Self::SCHEMA_VERSION => Ok(save),
-            4 => migrate_v4_to_v5(save),
-            other => Err(ChunkError::UnsupportedSchemaVersion(
-                other,
+        if save.schema_version != Self::SCHEMA_VERSION {
+            return Err(ChunkError::UnsupportedSchemaVersion(
+                save.schema_version,
                 Self::SCHEMA_VERSION,
-            )),
+            ));
         }
+        Ok(save)
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<(), ChunkError> {
@@ -473,11 +479,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ChunkError> {
         fs::create_dir_all(parent).map_err(|e| ChunkError::Io(e.to_string()))?;
     }
     let tmp = path.with_extension("tmp");
-    let mut file = fs::File::create(&tmp).map_err(|e| ChunkError::Io(e.to_string()))?;
-    file.write_all(bytes)
-        .map_err(|e| ChunkError::Io(e.to_string()))?;
-    file.sync_all().map_err(|e| ChunkError::Io(e.to_string()))?;
-    drop(file);
+    {
+        let mut file = fs::File::create(&tmp).map_err(|e| ChunkError::Io(e.to_string()))?;
+        file.write_all(bytes)
+            .map_err(|e| ChunkError::Io(e.to_string()))?;
+        file.sync_all().map_err(|e| ChunkError::Io(e.to_string()))?;
+    }
     fs::rename(&tmp, path).map_err(|e| ChunkError::Io(e.to_string()))?;
     #[cfg(unix)]
     if let Some(parent) = path.parent()
@@ -494,6 +501,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ChunkError> {
 pub struct ChunkWorld {
     pub world_seed: u64,
     pub radius_chunks: i32,
+    map: Option<Arc<SurvivalMap>>,
     chunks: BTreeMap<ChunkCoord, Chunk>,
 }
 
@@ -507,29 +515,45 @@ const NEIGHBORS_6: [(i32, i32, i32); 6] = [
 ];
 
 impl ChunkWorld {
-    /// Creates an empty chunk grid whose chunks are generated lazily via `ensure_chunk`.
+    /// Creates an empty client-side chunk mirror without a generator preset.
     pub fn empty(world_seed: u64) -> Self {
         Self {
             world_seed,
             radius_chunks: 0,
+            map: None,
             chunks: BTreeMap::new(),
         }
     }
 
-    pub fn new(world_seed: u64, radius_chunks: i32) -> Self {
+    /// Creates an empty chunk grid whose chunks are generated lazily via `ensure_chunk`.
+    pub fn empty_with_map(world_seed: u64, map: Arc<SurvivalMap>) -> Self {
+        Self {
+            world_seed,
+            radius_chunks: 0,
+            map: Some(map),
+            chunks: BTreeMap::new(),
+        }
+    }
+
+    pub fn new(world_seed: u64, radius_chunks: i32, map: Arc<SurvivalMap>) -> Self {
         let r = radius_chunks.clamp(0, 8);
         let mut chunks = BTreeMap::new();
         for cz in -r..=r {
             for cx in -r..=r {
                 let coord = ChunkCoord { cx, cz };
-                chunks.insert(coord, Chunk::generate(coord, world_seed));
+                chunks.insert(coord, Chunk::generate(coord, world_seed, &map));
             }
         }
         Self {
             world_seed,
             radius_chunks: r,
+            map: Some(map),
             chunks,
         }
+    }
+
+    pub fn map(&self) -> Option<&SurvivalMap> {
+        self.map.as_deref()
     }
 
     /// Updates the seed and evicts all non-dirty chunks so subsequent generation uses the new seed.
@@ -539,10 +563,14 @@ impl ChunkWorld {
     }
 
     /// Lazily generates and caches the chunk at `coord` if not already loaded.
+    /// No-op when no generator preset is attached.
     pub fn ensure_chunk(&mut self, coord: ChunkCoord) {
+        let Some(map) = &self.map else {
+            return;
+        };
         self.chunks
             .entry(coord)
-            .or_insert_with(|| Chunk::generate(coord, self.world_seed));
+            .or_insert_with(|| Chunk::generate(coord, self.world_seed, map));
     }
 
     /// Ensures all chunks within Chebyshev `radius` of `center` are loaded.
@@ -922,51 +950,36 @@ impl ChunkWorld {
     }
 }
 
-const STREAM_PATH: [(i32, i32); 6] = [
-    (-46, -42),
-    (-36, -28),
-    (-26, -14),
-    (-16, 2),
-    (-10, 16),
-    (-6, 28),
-];
-
-const fn is_spawn_beach_cove(wx: i32, wz: i32) -> bool {
-    wx >= -3 && wx <= 15 && wz >= -5 && wz <= 7
-}
-
-pub const fn is_wreck_footprint(wx: i32, wz: i32) -> bool {
-    wx >= 9 && wx <= 27 && wz >= 7 && wz <= 17
-}
-
 /// Deterministic surface height `(y)` at `(wx, wz)` without loading or allocating chunks.
-pub fn island_surface_y(wx: i32, wz: i32, seed: u64) -> f32 {
-    let (h, _) = island_column_info(wx, wz, seed);
+pub fn island_surface_y(wx: i32, wz: i32, seed: u64, map: &SurvivalMap) -> f32 {
+    let (h, _) = island_column_info(wx, wz, seed, map);
     (h.max(SEA_LEVEL) + 1) as f32
 }
 
 /// Deterministic solid seafloor/terrain height `(y)` at `(wx, wz)` without clamping to `SEA_LEVEL`.
-pub fn island_ground_y(wx: i32, wz: i32, seed: u64) -> f32 {
-    let (h, _) = island_column_info(wx, wz, seed);
+pub fn island_ground_y(wx: i32, wz: i32, seed: u64, map: &SurvivalMap) -> f32 {
+    let (h, _) = island_column_info(wx, wz, seed, map);
     (h + 1) as f32
 }
 
-/// Pure integer Caribbean island height + biome classifier centered at `(-46, -46)` so `(0, 0)`
-/// sits naturally on the flat southeast white-sand beach facing the grounded shipwreck and reef.
-pub fn island_column_info(wx: i32, wz: i32, seed: u64) -> (u8, IslandBiome) {
-    if is_spawn_beach_cove(wx, wz) {
+/// Pure integer island height + biome classifier driven by `map` preset thresholds.
+pub fn island_column_info(wx: i32, wz: i32, seed: u64, map: &SurvivalMap) -> (u8, IslandBiome) {
+    let c = &map.spawn_cove;
+    if map.is_spawn_beach_cove(wx, wz) {
         return (SEA_LEVEL + 1, IslandBiome::Beach);
     }
-    if (-3..=15).contains(&wx) && wz == 8 {
+    if wx >= c.x_min && wx <= c.x_max && wz == c.shore_z {
         return (SEA_LEVEL, IslandBiome::Beach);
     }
-    if (-3..=8).contains(&wx) && wz == 9 {
+    if wx >= c.lagoon_edge_x_min && wx <= c.lagoon_edge_x_max && wz == c.lagoon_edge_z {
         return (SEA_LEVEL - 1, IslandBiome::Lagoon);
     }
-    if is_wreck_footprint(wx, wz) {
-        let h = if wx <= 11 && wz <= 10 {
+    if let Some(w) = &map.wreck
+        && map.is_wreck_footprint(wx, wz)
+    {
+        let h = if wx <= w.step1_max[0] && wz <= w.step1_max[1] {
             SEA_LEVEL + 1
-        } else if wx <= 13 && wz <= 12 {
+        } else if wx <= w.step2_max[0] && wz <= w.step2_max[1] {
             SEA_LEVEL
         } else {
             SEA_LEVEL - 1
@@ -974,60 +987,70 @@ pub fn island_column_info(wx: i32, wz: i32, seed: u64) -> (u8, IslandBiome) {
         return (h, IslandBiome::Lagoon);
     }
 
-    let dx = (wx - ISLAND_CENTER_X) as i64;
-    let dz = (wz - ISLAND_CENTER_Z) as i64;
+    let isl = &map.island;
+    let dx = (wx - isl.center[0]) as i64;
+    let dz = (wz - isl.center[1]) as i64;
     let dist = ((dx * dx + dz * dz) as u64).isqrt() as i32;
 
-    let coast_warp = (bilinear_noise(wx, wz, 16, seed ^ 0xA5A5_5A5A, 12) as i32 - 6)
-        + (bilinear_noise(wx, wz, 8, seed ^ 0x5A5A_A5A5, 6) as i32 - 3);
+    let coast_warp = (bilinear_noise(wx, wz, 16, seed ^ 0xA5A5_5A5A, isl.coast_warp_coarse) as i32
+        - (isl.coast_warp_coarse / 2) as i32)
+        + (bilinear_noise(wx, wz, 8, seed ^ 0x5A5A_A5A5, isl.coast_warp_fine) as i32
+            - (isl.coast_warp_fine / 2) as i32);
     let eff_r = (dist + coast_warp).max(0);
 
     let hill_noise = bilinear_noise(wx, wz, 12, seed.wrapping_add(0x1357), 5) as i32;
     let detail = bilinear_noise(wx, wz, 4, seed.wrapping_add(0x9e37), 2) as i32;
 
-    let (base_h, base_biome) = if eff_r <= 23 {
-        // Central volcanic / limestone peak (`SEA_LEVEL + 10..=31`).
-        let peak_rise = ((23 - eff_r) * 18) / 23;
+    let (base_h, base_biome) = if eff_r <= isl.mountain_radius {
+        // Central volcanic / limestone peak.
+        let peak_rise =
+            ((isl.mountain_radius - eff_r) * isl.mountain_peak_rise) / isl.mountain_radius;
         let ridge = bilinear_noise(wx, wz, 6, seed ^ 0xCAFE, 4) as i32;
         (
-            (SEA_LEVEL as i32 + 10 + peak_rise + ridge)
-                .clamp(SEA_LEVEL as i32 + 10, SEA_LEVEL as i32 + 31) as u8,
+            (SEA_LEVEL as i32 + isl.mountain_base_offset + peak_rise + ridge).clamp(
+                SEA_LEVEL as i32 + isl.mountain_base_offset,
+                SEA_LEVEL as i32 + isl.mountain_max_offset,
+            ) as u8,
             IslandBiome::Mountain,
         )
-    } else if eff_r <= 48 {
-        // Lush interior tropical jungle (`SEA_LEVEL + 3..=11`).
-        let rise = ((48 - eff_r) * 6) / 25;
+    } else if eff_r <= isl.jungle_radius {
+        // Lush interior tropical jungle.
+        let span = (isl.jungle_radius - isl.mountain_radius).max(1);
+        let rise = ((isl.jungle_radius - eff_r) * isl.jungle_rise) / span;
         (
-            (SEA_LEVEL as i32 + 3 + rise + hill_noise / 2 + detail)
-                .clamp(SEA_LEVEL as i32 + 3, SEA_LEVEL as i32 + 11) as u8,
+            (SEA_LEVEL as i32 + isl.jungle_base_offset + rise + hill_noise / 2 + detail).clamp(
+                SEA_LEVEL as i32 + isl.jungle_base_offset,
+                SEA_LEVEL as i32 + isl.jungle_max_offset,
+            ) as u8,
             IslandBiome::Jungle,
         )
-    } else if eff_r <= 61 {
+    } else if eff_r <= isl.palm_grove_radius {
         // Coastal coconut palm belt (`SEA_LEVEL + 2..=5`).
-        let rise = (61 - eff_r) / 6;
+        let rise = (isl.palm_grove_radius - eff_r) / 6;
         (
             (SEA_LEVEL as i32 + 2 + rise + detail / 2)
                 .clamp(SEA_LEVEL as i32 + 2, SEA_LEVEL as i32 + 5) as u8,
             IslandBiome::PalmGrove,
         )
-    } else if eff_r <= 71 {
+    } else if eff_r <= isl.beach_radius {
         // Wide white-sand Caribbean beach (`SEA_LEVEL..=SEA_LEVEL + 2`).
-        let h = if eff_r <= 68 {
+        let h = if eff_r <= isl.beach_inner_radius {
             SEA_LEVEL + 1 + (detail as u8 / 2)
         } else {
             SEA_LEVEL
         };
         (h, IslandBiome::Beach)
-    } else if eff_r <= 84 {
+    } else if eff_r <= isl.lagoon_radius {
         // Gently shelving turquoise lagoon (`SEA_LEVEL - 5..=SEA_LEVEL - 1`).
-        let floor = match eff_r {
-            72..=74 => SEA_LEVEL - 1,
-            75..=77 => SEA_LEVEL - 2,
-            78..=80 => SEA_LEVEL - 3,
+        let into_lagoon = eff_r - isl.beach_radius;
+        let floor = match into_lagoon {
+            1..=3 => SEA_LEVEL - 1,
+            4..=6 => SEA_LEVEL - 2,
+            7..=9 => SEA_LEVEL - 3,
             _ => SEA_LEVEL - 5,
         };
         (floor, IslandBiome::Lagoon)
-    } else if eff_r <= 96 {
+    } else if eff_r <= isl.reef_radius {
         // Submerged barrier coral reef ring (`SEA_LEVEL - 4..=SEA_LEVEL - 2`).
         let reef_h = (SEA_LEVEL - 4) + (bilinear_noise(wx, wz, 4, seed ^ 0xBEEF, 2) as u8);
         (
@@ -1044,12 +1067,12 @@ pub fn island_column_info(wx: i32, wz: i32, seed: u64) -> (u8, IslandBiome) {
     };
 
     if base_h >= SEA_LEVEL {
-        let s_dist2 = stream_dist_sq(wx, wz);
-        if s_dist2 <= 2 {
+        let s_dist2 = map.stream_dist_sq(wx, wz);
+        if s_dist2 <= map.stream.bed_radius_sq {
             let bed = base_h.saturating_sub(2).max(SEA_LEVEL - 1);
             return (bed, IslandBiome::Stream);
         }
-        if s_dist2 <= 5 && base_h > SEA_LEVEL + 1 {
+        if s_dist2 <= map.stream.bank_radius_sq && base_h > SEA_LEVEL + 1 {
             return (base_h - 1, base_biome);
         }
     }
@@ -1057,146 +1080,99 @@ pub fn island_column_info(wx: i32, wz: i32, seed: u64) -> (u8, IslandBiome) {
     (base_h, base_biome)
 }
 
-fn stream_dist_sq(wx: i32, wz: i32) -> i64 {
-    let mut best = i64::MAX;
-    for seg in STREAM_PATH.windows(2) {
-        let (ax, az) = (seg[0].0 as i64, seg[0].1 as i64);
-        let (bx, bz) = (seg[1].0 as i64, seg[1].1 as i64);
-        let (px, pz) = (wx as i64, wz as i64);
-        let vx = bx - ax;
-        let vz = bz - az;
-        let len2 = vx * vx + vz * vz;
-        let (cx, cz) = if len2 == 0 {
-            (ax, az)
-        } else {
-            let num = ((px - ax) * vx + (pz - az) * vz).clamp(0, len2);
-            (ax + (vx * num) / len2, az + (vz * num) / len2)
-        };
-        let d2 = (px - cx) * (px - cx) + (pz - cz) * (pz - cz);
-        if d2 < best {
-            best = d2;
-        }
-    }
-    best
-}
+/// Grounded 18th-century brigantine shipwreck positioned from `map.wreck` with walkable
+/// gangplank, broken masts, tattered sail, deck cannons, and salvage chests.
+pub fn shipwreck_block_at(wx: i32, wy: i32, wz: i32, map: &SurvivalMap) -> Option<BlockId> {
+    let w = map.wreck.as_ref()?;
+    let rx = wx - w.origin[0];
+    let ry = wy - w.origin[1];
+    let rz = wz - w.origin[2];
 
-/// Unit horizontal downstream flow vector `(dx, dz)` when `(wx, wz)` lies inside the mountain stream.
-pub fn stream_flow_dir(wx: i32, wz: i32) -> Option<(f32, f32)> {
-    let mut best = i64::MAX;
-    let mut best_dir: Option<(f32, f32)> = None;
-    for seg in STREAM_PATH.windows(2) {
-        let (ax, az) = (seg[0].0 as i64, seg[0].1 as i64);
-        let (bx, bz) = (seg[1].0 as i64, seg[1].1 as i64);
-        let (px, pz) = (wx as i64, wz as i64);
-        let vx = bx - ax;
-        let vz = bz - az;
-        let len2 = vx * vx + vz * vz;
-        if len2 == 0 {
-            continue;
-        }
-        let num = ((px - ax) * vx + (pz - az) * vz).clamp(0, len2);
-        let cx = ax + (vx * num) / len2;
-        let cz = az + (vz * num) / len2;
-        let d2 = (px - cx) * (px - cx) + (pz - cz) * (pz - cz);
-        if d2 < best {
-            best = d2;
-            let len = (len2 as f32).sqrt();
-            best_dir = Some((vx as f32 / len, vz as f32 / len));
-        }
-    }
-    if best <= 3 { best_dir } else { None }
-}
-
-/// Grounded 18th-century brigantine shipwreck in the southeast surf (`wx = 10..=26, wz = 9..=15`)
-/// with walkable gangplank, broken masts, tattered sail, deck cannons, and 3 salvage chests.
-pub fn shipwreck_block_at(wx: i32, wy: i32, wz: i32) -> Option<BlockId> {
-    let wy = wy - LEGACY_DEPTH_SHIFT as i32;
-    // Gangplank from beach `(10..=11, 16, 8..=9)` onto stern deck.
-    if (10..=11).contains(&wx) && (8..=9).contains(&wz) && wy == 16 {
+    // Gangplank from beach onto stern deck.
+    if (0..=1).contains(&rx) && (-1..=0).contains(&rz) && ry == 2 {
         return Some(BlockId::PLANKS);
     }
-    if !(10..=26).contains(&wx) || !(9..=15).contains(&wz) || !(14..=25).contains(&wy) {
+    if !(0..=16).contains(&rx) || !(0..=6).contains(&rz) || !(0..=11).contains(&ry) {
         return None;
     }
 
-    //Salvage chests (Captain's quarterdeck, Bosun's mast locker, Forward supply crate).
-    if matches!((wx, wy, wz), (12, 18, 12) | (16, 17, 12) | (21, 17, 12)) {
+    // Salvage chests, stern lantern & deck cannons from preset coordinates.
+    if w.chests.contains(&[wx, wy, wz]) {
         return Some(BlockId::CHEST);
     }
-    // Stern lantern & deck cannons.
-    if (wx, wy, wz) == (10, 19, 12) {
+    if w.lantern == Some([wx, wy, wz]) {
         return Some(BlockId::TORCH);
     }
-    if matches!((wx, wy, wz), (15, 17, 10) | (20, 17, 14)) {
+    if w.cannons.contains(&[wx, wy, wz]) {
         return Some(BlockId::CANNON);
     }
     // Broken mainmast + yardarm + tattered canvas sail + foremast stump + bowsprit.
-    if (wx, wz) == (18, 12) && (17..=24).contains(&wy) {
+    if (rx, rz) == (8, 3) && (3..=10).contains(&ry) {
         return Some(BlockId::WOOD);
     }
-    if wx == 18 && (10..=14).contains(&wz) && wy == 22 {
+    if rx == 8 && (1..=5).contains(&rz) && ry == 8 {
         return Some(BlockId::WOOD);
     }
-    if wx == 19 && (10..=14).contains(&wz) && (19..=21).contains(&wy) && !(wz == 13 && wy == 19) {
+    if rx == 9 && (1..=5).contains(&rz) && (5..=7).contains(&ry) && !(rz == 4 && ry == 5) {
         return Some(BlockId::SAIL);
     }
-    if (wx, wz) == (23, 12) && (17..=21).contains(&wy) {
+    if (rx, rz) == (13, 3) && (3..=7).contains(&ry) {
         return Some(BlockId::WOOD);
     }
-    if (25..=26).contains(&wx) && wz == 12 && wy == 17 {
+    if (15..=16).contains(&rx) && rz == 3 && ry == 3 {
         return Some(BlockId::WOOD);
     }
 
-    let half_beam = match wx {
-        10..=12 => 2,
-        13..=21 => 3,
-        22..=24 => 2,
-        25 => 1,
+    let half_beam = match rx {
+        0..=2 => 2,
+        3..=11 => 3,
+        12..=14 => 2,
+        15 => 1,
         _ => 0,
     };
-    let dz = (wz - 12).abs();
+    let dz = (rz - 3).abs();
     if dz > half_beam {
         return None;
     }
 
     // Jagged reef hull breach on starboard midships for authentic shipwreck silhouette.
-    if (19..=20).contains(&wx) && wz == 15 && wy >= 16 {
+    if (9..=10).contains(&rx) && rz == 6 && ry >= 2 {
         return None;
     }
 
-    match wy {
-        14 => {
+    match ry {
+        0 => {
             if dz <= half_beam.saturating_sub(1) {
                 Some(BlockId::WOOD)
             } else {
                 None
             }
         }
-        15 => {
-            if dz == half_beam || wx == 10 || wx == 25 {
+        1 => {
+            if dz == half_beam || rx == 0 || rx == 15 {
                 Some(BlockId::WOOD)
             } else {
                 Some(BlockId::PLANKS)
             }
         }
-        16 => Some(BlockId::PLANKS),
-        17 => {
-            if wx <= 13 {
+        2 => Some(BlockId::PLANKS),
+        3 => {
+            if rx <= 3 {
                 Some(BlockId::PLANKS)
-            } else if dz == half_beam && !(wx == 11 && wz <= 10) {
+            } else if dz == half_beam && !(rx == 1 && rz <= 1) {
                 Some(BlockId::WOOD)
             } else {
                 None
             }
         }
-        18 if wx <= 12 && (dz == half_beam || wx == 10) => Some(BlockId::WOOD),
+        4 if rx <= 2 && (dz == half_beam || rx == 0) => Some(BlockId::WOOD),
         _ => None,
     }
 }
 
 /// Seamless world-coordinate coconut palms (`COCONUT` clusters under drooping fronds) and
 /// interior jungle canopy trees evaluated across the `3x3` neighborhood of `8x8` tree cells.
-fn tree_block_at(wx: i32, wy: i32, wz: i32, seed: u64) -> Option<BlockId> {
+fn tree_block_at(wx: i32, wy: i32, wz: i32, seed: u64, map: &SurvivalMap) -> Option<BlockId> {
     let cell_x = wx.div_euclid(8);
     let cell_z = wz.div_euclid(8);
     for gz in (cell_z - 1)..=(cell_z + 1) {
@@ -1207,14 +1183,14 @@ fn tree_block_at(wx: i32, wy: i32, wz: i32, seed: u64) -> Option<BlockId> {
             }
             let tx = gx * 8 + 2 + ((h_cell >> 8) % 4) as i32;
             let tz = gz * 8 + 2 + ((h_cell >> 16) % 4) as i32;
-            if is_spawn_beach_cove(tx, tz)
-                || is_wreck_footprint(tx, tz)
-                || ((-5..=17).contains(&tx) && (-7..=9).contains(&tz))
-                || stream_dist_sq(tx, tz) <= 9
+            if map.is_spawn_beach_cove(tx, tz)
+                || map.is_wreck_footprint(tx, tz)
+                || map.is_spawn_tree_clear(tx, tz)
+                || map.stream_dist_sq(tx, tz) <= map.stream.clearance_radius_sq
             {
                 continue;
             }
-            let (th_u8, biome) = island_column_info(tx, tz, seed);
+            let (th_u8, biome) = island_column_info(tx, tz, seed, map);
             let th = th_u8 as i32;
             if th <= SEA_LEVEL as i32 {
                 continue;
@@ -1278,6 +1254,7 @@ fn tree_block_at(wx: i32, wy: i32, wz: i32, seed: u64) -> Option<BlockId> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn is_cave_air(
     wx: i32,
     ly: u8,
@@ -1286,6 +1263,7 @@ fn is_cave_air(
     min_neighbor_h: u8,
     biome: IslandBiome,
     seed: u64,
+    map: &SurvivalMap,
 ) -> bool {
     // Keep bedrock (`y=0`) and stone floor (`y=1`) intact, and never carve the top surface block
     // (`ly == h`) so `ground_surface_y` always matches unloaded `island_ground_y`.
@@ -1315,7 +1293,7 @@ fn is_cave_air(
     }
     // Keep spawn beach cove and shipwreck footprint solid near the surface.
     if ly >= SEA_LEVEL.saturating_sub(4)
-        && (is_spawn_beach_cove(wx, wz) || is_wreck_footprint(wx, wz))
+        && (map.is_spawn_beach_cove(wx, wz) || map.is_wreck_footprint(wx, wz))
     {
         return false;
     }
@@ -1327,75 +1305,6 @@ fn is_cave_air(
     let cavern = ly <= SEA_LEVEL.saturating_sub(10)
         && trilinear_noise(wx, wy * 2, wz, 14, seed ^ 0xC4FE_3333, 1000) > 745;
     tunnel || cavern
-}
-
-fn migrate_v4_to_v5(save: WorldSave) -> Result<WorldSave, ChunkError> {
-    const OLD_HEIGHT: usize = 64;
-    const OLD_VOLUME: usize = CHUNK_SIZE * CHUNK_SIZE * OLD_HEIGHT;
-    const OLD_PLACED_BYTES: usize = OLD_VOLUME / 8;
-    let shift = LEGACY_DEPTH_SHIFT as usize;
-    let mut dirty_chunks = Vec::with_capacity(save.dirty_chunks.len());
-    for sc in save.dirty_chunks {
-        let mut old_blocks = Vec::with_capacity(OLD_VOLUME);
-        if !sc.rle_blocks.len().is_multiple_of(2) {
-            return Err(ChunkError::InvalidRle("odd v4 RLE byte length"));
-        }
-        for &[run_len, block_id] in sc.rle_blocks.as_chunks::<2>().0 {
-            let count = run_len as usize;
-            if count == 0 || old_blocks.len() + count > OLD_VOLUME {
-                return Err(ChunkError::InvalidRle("invalid v4 RLE run length"));
-            }
-            old_blocks.resize(old_blocks.len() + count, block_id);
-        }
-        if old_blocks.len() != OLD_VOLUME || sc.placed_bits.len() != OLD_PLACED_BYTES {
-            return Err(ChunkError::InvalidRle("unexpected v4 chunk volume"));
-        }
-        let mut chunk = Chunk::generate(sc.coord, save.world_seed);
-        let slice_stride = CHUNK_SIZE * CHUNK_SIZE;
-        for old_ly in 0..OLD_HEIGHT {
-            let new_ly = old_ly + shift;
-            if new_ly >= CHUNK_HEIGHT {
-                break;
-            }
-            let src_start = old_ly * slice_stride;
-            let dst_start = new_ly * slice_stride;
-            chunk.blocks[dst_start..dst_start + slice_stride]
-                .copy_from_slice(&old_blocks[src_start..src_start + slice_stride]);
-            for i in 0..slice_stride {
-                let old_idx = src_start + i;
-                if (sc.placed_bits[old_idx / 8] & (1u8 << (old_idx % 8))) != 0 {
-                    let new_idx = dst_start + i;
-                    chunk.placed[new_idx / 8] |= 1u8 << (new_idx % 8);
-                }
-            }
-        }
-        dirty_chunks.push(SavedChunk {
-            coord: sc.coord,
-            revision: sc.revision,
-            rle_blocks: encode_rle(&chunk.blocks),
-            placed_bits: chunk.placed,
-        });
-    }
-    let saved_players = save
-        .saved_players
-        .into_iter()
-        .map(|(name, mut p)| {
-            p.position[1] += LEGACY_DEPTH_SHIFT as f32;
-            (name, p)
-        })
-        .collect();
-    let chests = save
-        .chests
-        .into_iter()
-        .map(|((wx, wy, wz), items)| ((wx, wy + LEGACY_DEPTH_SHIFT as i32, wz), items))
-        .collect();
-    Ok(WorldSave {
-        schema_version: WorldSave::SCHEMA_VERSION,
-        world_seed: save.world_seed,
-        dirty_chunks,
-        saved_players,
-        chests,
-    })
 }
 
 fn trilinear_noise(wx: i32, wy: i32, wz: i32, step: i32, seed: u64, amplitude: u64) -> u64 {

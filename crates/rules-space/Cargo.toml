@@ -8,14 +8,23 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-support = ["dep:config"]
+
+[[example]]
+name = "bench_space"
+required-features = ["test-support"]
+
 [dependencies]
+config = { path = "../config", optional = true }
 sim = { path = "../sim" }
 spatial = { path = "../spatial" }
 glam.workspace = true
 bitcode.workspace = true
 serde.workspace = true
 rand_core.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
+config = { path = "../config" }
 hdrhistogram.workspace = true
-toml.workspace = true

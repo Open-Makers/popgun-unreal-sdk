@@ -1,0 +1,196 @@
+# Match
+
+[[setting]]
+path = "mode"
+default = "TeamDeathmatch"
+options = ["Deathmatch", "TeamDeathmatch"]
+label = "Game mode"
+description = "Match ruleset: free-for-all Deathmatch or 2-team TeamDeathmatch"
+group = "Match"
+level = "basic"
+
+[[setting]]
+path = "score_limit"
+default = 50
+min = 1
+max = 1000
+label = "Score limit"
+description = "Kills (Deathmatch) or team kills (TeamDeathmatch) required to win the match"
+group = "Match"
+level = "basic"
+
+[[setting]]
+path = "friendly_fire"
+default = false
+label = "Friendly fire"
+description = "Allow teammates to damage each other in TeamDeathmatch"
+group = "Match"
+level = "basic"
+
+[[setting]]
+path = "respawn_delay_secs"
+default = 3.0
+min = 0.0
+max = 60.0
+label = "Respawn delay"
+description = "Seconds a dead player waits before respawning"
+group = "Match"
+level = "basic"
+
+# Combat
+
+[[setting]]
+path = "max_health"
+default = 100.0
+min = 1.0
+max = 255.0
+label = "Max health"
+description = "Starting and maximum player health points"
+group = "Combat"
+level = "basic"
+
+[[setting]]
+path = "start_armor"
+default = 50.0
+min = 0.0
+max = 255.0
+label = "Starting armor"
+description = "Armor points granted to a player on spawn"
+group = "Combat"
+level = "advanced"
+
+[[setting]]
+path = "armor_absorption"
+default = 0.5
+min = 0.0
+max = 1.0
+label = "Armor absorption"
+description = "Fraction of incoming damage absorbed by armor (0 = none, 1 = full)"
+group = "Combat"
+level = "advanced"
+
+# Movement
+
+[[setting]]
+path = "walk_speed"
+default = 4.4
+min = 0.5
+max = 30.0
+label = "Walk speed"
+description = "Base horizontal movement speed in meters per second"
+group = "Movement"
+level = "advanced"
+
+[[setting]]
+path = "sprint_speed"
+default = 6.2
+min = 0.5
+max = 40.0
+label = "Sprint speed"
+description = "Horizontal movement speed while sprinting in meters per second"
+group = "Movement"
+level = "advanced"
+
+[[setting]]
+path = "crouch_speed"
+default = 1.55
+min = 0.2
+max = 20.0
+label = "Crouch speed"
+description = "Horizontal movement speed while crouched in meters per second"
+group = "Movement"
+level = "advanced"
+
+[[setting]]
+path = "jump_velocity"
+default = 6.5
+min = 0.5
+max = 30.0
+label = "Jump velocity"
+description = "Initial upward velocity on jump in meters per second"
+group = "Movement"
+level = "advanced"
+
+[[setting]]
+path = "air_control"
+default = 0.35
+min = 0.0
+max = 1.0
+label = "Air control"
+description = "Horizontal steering authority while airborne (0 = none, 1 = full)"
+group = "Movement"
+level = "expert"
+
+[[setting]]
+path = "gravity"
+default = 20.0
+min = 1.0
+max = 100.0
+label = "Gravity"
+description = "Downward gravitational acceleration in meters per second squared"
+group = "Movement"
+level = "advanced"
+
+# Physics
+
+[[setting]]
+path = "capsule_radius"
+default = 0.4
+min = 0.1
+max = 2.0
+label = "Capsule radius"
+description = "Horizontal player collision capsule radius in meters"
+group = "Physics"
+level = "expert"
+
+[[setting]]
+path = "capsule_height"
+default = 1.8
+min = 1.6
+max = 3.0
+label = "Standing height"
+description = "Standing player collision capsule height in meters"
+group = "Physics"
+level = "expert"
+
+[[setting]]
+path = "crouch_capsule_height"
+default = 1.25
+min = 1.05
+max = 1.8
+label = "Crouch height"
+description = "Crouched player collision capsule height in meters"
+group = "Physics"
+level = "expert"
+
+[[setting]]
+path = "eye_height"
+default = 1.6
+min = 0.5
+max = 1.8
+label = "Eye height"
+description = "Standing camera and shot origin height above feet in meters"
+group = "Physics"
+level = "expert"
+
+[[setting]]
+path = "crouch_eye_height"
+default = 1.05
+min = 0.4
+max = 1.25
+label = "Crouch eye height"
+description = "Crouched camera and shot origin height above feet in meters"
+group = "Physics"
+level = "expert"
+
+# Netcode
+
+[[setting]]
+path = "max_rewind_ms"
+default = 200
+min = 0
+max = 1000
+label = "Max lag rewind"
+description = "Maximum lag-compensation hitscan rewind window in milliseconds"
+group = "Netcode"
+level = "expert"

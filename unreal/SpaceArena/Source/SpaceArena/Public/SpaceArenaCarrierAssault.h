@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "SpaceArenaServerRules.h"
 #include "UObject/StrongObjectPtr.h"
 
 class AActor;
@@ -9,6 +10,7 @@ class UMaterialInterface;
 class USceneComponent;
 class UStaticMeshComponent;
 class UWorld;
+struct PopgunClient;
 
 // Client-side rules for the carriers Assault mode (entity kinds mirror rules-space KIND_*).
 namespace SpaceArenaAssault
@@ -35,13 +37,13 @@ namespace SpaceArenaAssault
 	};
 
 	constexpr int32 HullSurface = -1;
-	constexpr float MatchSecs = 540.0f;
-	constexpr int32 MaxTorpedoes = 6;
-	constexpr float TorpedoCooldownSec = 4.0f;
-	constexpr float TorpedoLockRangeCm = 90000.0f;
-	constexpr float TorpedoLockCos = 0.80f;
-	constexpr float CarriersMissileLockRangeCm = 70000.0f;
-	constexpr float ResupplyRangeCm = 18000.0f;
+	inline float MatchSecs() { return SpaceArenaServerRules::Get().MatchSecs; }
+	inline int32 MaxTorpedoes() { return SpaceArenaServerRules::Get().MaxTorpedoes; }
+	inline float TorpedoCooldownSec() { return SpaceArenaServerRules::Get().TorpedoCooldownSec; }
+	inline float TorpedoLockRangeCm() { return SpaceArenaServerRules::Get().TorpedoLockRangeCm; }
+	inline float TorpedoLockCos() { return SpaceArenaServerRules::Get().TorpedoLockCos; }
+	inline float CarriersMissileLockRangeCm() { return SpaceArenaServerRules::Get().MissileLockRangeCm; }
+	inline float ResupplyRangeCm() { return SpaceArenaServerRules::Get().ResupplyRangeCm; }
 	constexpr float TorpedoAimLatchSec = 0.12f;
 	// 6.0 m laser hit radius vs fighters/bombers in carriers mode (matches server assault::laser_hit_radius).
 	constexpr float CarriersShipLaserHitRadiusCm = 600.0f;
@@ -169,26 +171,32 @@ namespace SpaceArenaAssault
 		}
 	}
 
-	// Matches rules-space/src/assault.rs plasma flak engagement range (960 m).
-	constexpr double FlakRangeCm = 96000.0;
+	// Plasma flak engagement range from server rules (assault.flak.range).
+	inline double FlakRangeCm() { return static_cast<double>(SpaceArenaServerRules::Get().FlakRangeCm); }
 
-	// Carrier origin in UE cm (Aurora team 1, Bastion team 2).
-	inline FVector CarrierOriginCm(int32 Team)
-	{
-		return (Team == 1) ? FVector(-355500.0, -20000.0, -162000.0) : FVector(372500.0, 36000.0, 165000.0);
-	}
+	// Active native client used by map-backed FFI geometry helpers.
+	SPACEARENA_API void SetActiveNativeClient(const PopgunClient* Client);
+	SPACEARENA_API const PopgunClient* GetActiveNativeClient();
 
-	// Carrier origin Z in UE cm (Aurora team 1 = -162000 cm, Bastion team 2 = +165000 cm).
-	inline double CarrierOriginZCm(int32 Team)
-	{
-		return CarrierOriginCm(Team).Z;
-	}
+	// Queries carrier pose (origin in UE cm, world yaw in degrees) from the loaded Space map via FFI.
+	SPACEARENA_API bool TryGetCarrierPose(int32 Team, FVector& OutOriginCm, double& OutYawDeg);
+	SPACEARENA_API FVector CarrierOriginCm(int32 Team);
+	SPACEARENA_API double CarrierOriginZCm(int32 Team);
+	SPACEARENA_API double CarrierYawDeg(int32 Team);
+	// Queries arena radius (UE cm) from the loaded Space map via FFI; returns 0 when no map is loaded.
+	SPACEARENA_API float ArenaRadiusCm();
 
-	// Carrier world yaw in degrees (Aurora team 1 = 0 deg, Bastion team 2 = -72 deg).
-	inline double CarrierYawDeg(int32 Team)
+#if WITH_DEV_AUTOMATION_TESTS
+	// Creates a temporary PopgunClient loaded with <repo>/maps/carriers.toml and binds it as active.
+	struct SPACEARENA_API FScopedTestMapClient
 	{
-		return (Team == 2) ? -72.0 : 0.0;
-	}
+		PopgunClient* Client = nullptr;
+		const PopgunClient* Previous = nullptr;
+		bool bMapLoaded = false;
+		FScopedTestMapClient();
+		~FScopedTestMapClient();
+	};
+#endif
 
 	// Horizontal outward normal for a flank-mounted ShieldGen derived from which side of the
 	// carrier's long axis PosCm sits on.

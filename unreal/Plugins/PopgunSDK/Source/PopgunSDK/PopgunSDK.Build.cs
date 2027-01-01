@@ -16,6 +16,7 @@ public class PopgunSDK : ModuleRules
 			"Core",
 			"CoreUObject",
 			"Engine",
+			"HTTP",
 			"Projects"
 		});
 

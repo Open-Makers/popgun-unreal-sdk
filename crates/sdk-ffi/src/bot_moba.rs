@@ -88,6 +88,7 @@ impl MobaBotAi {
         session: &mut Session,
         entities: &[DecodedEntity],
         difficulty: u8,
+        map: &rules_moba::MobaMap,
     ) {
         self.decision_accum += dt_secs;
         if self.decision_accum < DECISION_INTERVAL_SECS {
@@ -142,13 +143,11 @@ impl MobaBotAi {
                 hero.team
             }
         });
-        let (fountain, enemy_core) = if my_team == 2 {
-            ((50.0_f32, 50.0_f32), (-46.0_f32, -46.0_f32))
-        } else {
-            ((-50.0_f32, -50.0_f32), (46.0_f32, 46.0_f32))
-        };
+        let enemy_team = if my_team == 2 { 1 } else { 2 };
+        let fountain = map.base_pos(my_team);
+        let enemy_core = map.core_pos(enemy_team);
 
-        let dist_to_fountain = hypot2(hero.x - fountain.0, hero.z - fountain.1);
+        let dist_to_fountain = hypot2(hero.x - fountain.x, hero.z - fountain.y);
         // Fallback if a surviving hero was teleported back to base before the new match_epoch HUD arrived.
         if moved.is_finite() && moved > 25.0 && dist_to_fountain <= FOUNTAIN_ARRIVE_M {
             self.reached_lane_corner = false;
@@ -187,8 +186,8 @@ impl MobaBotAi {
                     self.retreat_cooldown_secs = RETREAT_COOLDOWN_SECS;
                 }
             } else {
-                let fx = meters_to_dm(fountain.0);
-                let fz = meters_to_dm(fountain.1);
+                let fx = meters_to_dm(fountain.x);
+                let fz = meters_to_dm(fountain.y);
                 if difficulty >= 1
                     && dist_to_fountain > FOUNTAIN_ARRIVE_M
                     && hero.shield >= MANA_COST_E
@@ -261,12 +260,8 @@ impl MobaBotAi {
             return;
         }
 
-        let lane_corner = match self.lane {
-            0 => (-50.0_f32, 50.0_f32),
-            1 => (0.0_f32, 0.0_f32),
-            _ => (50.0_f32, -50.0_f32),
-        };
-        if hypot2(hero.x - lane_corner.0, hero.z - lane_corner.1) < WAYPOINT_REACH_M {
+        let lane_corner = map.lane_corner(self.lane);
+        if hypot2(hero.x - lane_corner.x, hero.z - lane_corner.y) < WAYPOINT_REACH_M {
             self.reached_lane_corner = true;
         }
         let dest = if self.reached_lane_corner {
@@ -274,7 +269,7 @@ impl MobaBotAi {
         } else {
             lane_corner
         };
-        self.issue_move(session, meters_to_dm(dest.0), meters_to_dm(dest.1));
+        self.issue_move(session, meters_to_dm(dest.x), meters_to_dm(dest.y));
     }
 }
 
@@ -291,6 +286,16 @@ mod tests {
     use super::*;
     use crate::genre::BasicInput;
     use std::collections::BTreeMap;
+
+    const THREE_LANE_TOML: &str = include_str!("../../../maps/three-lane.toml");
+
+    fn test_moba_map() -> rules_moba::MobaMap {
+        rules_moba::MobaMap::from_toml(THREE_LANE_TOML).expect("parse three-lane.toml")
+    }
+
+    fn test_moba_config() -> rules_moba::MobaConfig {
+        rules_moba::MobaConfig::test_fixture()
+    }
 
     fn make_hero_entity(owner: u32, team: u8, x: f32, z: f32, hp: f32, mana: f32) -> DecodedEntity {
         DecodedEntity {
@@ -336,9 +341,10 @@ mod tests {
 
     #[test]
     fn mid_lane_bot_progresses_past_center_and_dedups_active_move() {
+        let map = test_moba_map();
         let mut sim = sim::Sim::<rules_moba::MobaRules>::new(
             &sim::MapData::default(),
-            rules_moba::MobaConfig::default(),
+            test_moba_config(),
             1,
             30,
         );
@@ -362,7 +368,7 @@ mod tests {
             let pos = sim.world.get(h1).unwrap().position;
             let u = &sim.state.units[&h1];
             let entities = [make_hero_entity(p1.0, u.team, pos.x, pos.z, u.hp, u.mana)];
-            bot.step(dt, &mut session, &entities, 1);
+            bot.step(dt, &mut session, &entities, 1, &map);
 
             let mut inputs = BTreeMap::new();
             if let Some(inp) = drain_last_moba_cmd(&mut session) {
@@ -393,6 +399,7 @@ mod tests {
 
     #[test]
     fn low_hp_retreat_recovers_after_fountain_wait_even_without_regen() {
+        let map = test_moba_map();
         let mut session = Session::connect_pump("moba", "BOT-TOP").expect("pump session");
         session.player_id = Some(1);
         session.welcomed = true;
@@ -400,7 +407,7 @@ mod tests {
         let mut bot = MobaBotAi::new(0); // lane 0 = Top (-50, 50)
         // Step 1: low HP (120 / 600 = 20% < 28%) out in lane triggers retreat toward (-50, -50).
         let out_in_lane = [make_hero_entity(1, 1, -50.0, -10.0, 120.0, 0.0)];
-        bot.step(0.25, &mut session, &out_in_lane, 1);
+        bot.step(0.25, &mut session, &out_in_lane, 1, &map);
         assert!(bot.retreating);
         let cmd = drain_last_moba_cmd(&mut session).expect("retreat MoveTo");
         assert_eq!(
@@ -414,7 +421,7 @@ mod tests {
         // Step 2: arrive at fountain (-50, -50) with HP still stuck at 120 (zero-regen fallback).
         let at_fountain = [make_hero_entity(1, 1, -50.0, -50.0, 120.0, 0.0)];
         for _ in 0..20 {
-            bot.step(0.25, &mut session, &at_fountain, 1);
+            bot.step(0.25, &mut session, &at_fountain, 1, &map);
             let _ = drain_last_moba_cmd(&mut session);
         }
         assert!(
@@ -423,7 +430,7 @@ mod tests {
         );
 
         // Next decision tick must resume pushing Top lane (-50, 50).
-        bot.step(0.25, &mut session, &at_fountain, 1);
+        bot.step(0.25, &mut session, &at_fountain, 1, &map);
         let resume = drain_last_moba_cmd(&mut session).expect("lane MoveTo after retreat timeout");
         assert_eq!(
             resume.command,
@@ -436,6 +443,7 @@ mod tests {
 
     #[test]
     fn rematch_epoch_reset_restores_side_lane_routing_for_surviving_bot() {
+        let map = test_moba_map();
         let mut session = Session::connect_pump("moba", "BOT-TOP").expect("pump session");
         session.player_id = Some(1);
         session.welcomed = true;
@@ -449,7 +457,7 @@ mod tests {
         let mut bot = MobaBotAi::new(0); // lane 0 = Top (-50, 50) -> (46, 46)
         // Reach top-lane corner (-50, 50) during match 1 -> pushes enemy Core (46, 46).
         let at_corner = [make_hero_entity(1, 1, -50.0, 50.0, 600.0, 300.0)];
-        bot.step(0.25, &mut session, &at_corner, 1);
+        bot.step(0.25, &mut session, &at_corner, 1, &map);
         assert!(bot.reached_lane_corner);
         let cmd1 = drain_last_moba_cmd(&mut session).expect("push core MoveTo");
         assert_eq!(
@@ -463,7 +471,7 @@ mod tests {
         // Automatic rematch resets match_epoch = 2 and teleports surviving hero to (-50, -50).
         session.latest_moba_hud.as_mut().unwrap().match_epoch = 2;
         let at_fountain = [make_hero_entity(1, 1, -50.0, -50.0, 600.0, 300.0)];
-        bot.step(0.25, &mut session, &at_fountain, 1);
+        bot.step(0.25, &mut session, &at_fountain, 1, &map);
         assert!(
             !bot.reached_lane_corner,
             "match_epoch increment must clear reached_lane_corner"
@@ -480,9 +488,10 @@ mod tests {
 
     #[test]
     fn entering_attack_range_cancels_active_server_route_once() {
+        let map = test_moba_map();
         let mut sim = sim::Sim::<rules_moba::MobaRules>::new(
             &sim::MapData::default(),
-            rules_moba::MobaConfig::default(),
+            test_moba_config(),
             1,
             30,
         );
@@ -513,7 +522,7 @@ mod tests {
 
         // 1. No enemy nearby -> bot orders a lane march toward (0, 0).
         let march_entities = [make_hero_entity(p1.0, 1, -20.0, -20.0, 600.0, 0.0)];
-        bot.step(0.25, &mut session, &march_entities, 1);
+        bot.step(0.25, &mut session, &march_entities, 1, &map);
         let march_cmd = drain_last_moba_cmd(&mut session).expect("lane MoveTo");
         assert_eq!(
             march_cmd.command,
@@ -537,7 +546,7 @@ mod tests {
                 ..make_hero_entity(p2.0, 2, -17.2, -17.2, 600.0, 0.0)
             },
         ];
-        bot.step(0.25, &mut session, &in_range_entities, 1);
+        bot.step(0.25, &mut session, &in_range_entities, 1, &map);
         let stop_cmd = drain_last_moba_cmd(&mut session).expect("stop MoveTo");
         assert_eq!(
             stop_cmd.command,
@@ -561,7 +570,7 @@ mod tests {
         );
 
         // 3. Subsequent ticks while still in attack range do not spam redundant MoveTo commands.
-        bot.step(0.25, &mut session, &in_range_entities, 1);
+        bot.step(0.25, &mut session, &in_range_entities, 1, &map);
         assert_eq!(bot.active_move_dm, None);
     }
 }

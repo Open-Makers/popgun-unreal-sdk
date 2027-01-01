@@ -5,6 +5,8 @@
 #include "PopgunTypes.h"
 #include "PopgunBlueprintLibrary.generated.h"
 
+class UPopgunClientComponent;
+
 UCLASS()
 class POPGUNSDK_API UPopgunBlueprintLibrary : public UBlueprintFunctionLibrary
 {
@@ -33,5 +35,5 @@ public:
 	static FRotator ServerAnglesToUnrealRotator(float YawRad, float PitchRad);
 
 	UFUNCTION(BlueprintCallable, Category = "PopGun|Space")
-	static TArray<FPopgunObstacle> GetSpaceObstacles();
+	static TArray<FPopgunObstacle> GetSpaceObstacles(const UPopgunClientComponent* Client);
 };

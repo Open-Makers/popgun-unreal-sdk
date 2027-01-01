@@ -10,7 +10,14 @@
 //!   enemies outside allied vision are never emitted to opposing team clients.
 //! - Deterministic minion/tower AI and command-log replay; zero server-only dependencies.
 
+pub mod map;
+pub use map::{MobaMap, TeamPair, TowerSpawn};
+
+/// Panel metadata and default values for `[game]` in `server.toml`.
+pub const SETTINGS_TOML: &str = include_str!("../settings.toml");
+
 use std::collections::{BTreeMap, BinaryHeap};
+use std::sync::Arc;
 
 use glam::{Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
@@ -105,22 +112,15 @@ impl std::fmt::Display for MobaEvent {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AbilityStatus {
-    #[default]
     None,
-    Stun {
-        duration: f32,
-    },
-    Slow {
-        duration: f32,
-        factor: f32,
-    },
+    Stun { duration: f32 },
+    Slow { duration: f32, factor: f32 },
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AbilityEffect {
-    #[default]
     Damage,
     Blink,
 }
@@ -134,9 +134,7 @@ pub struct AbilitySpec {
     pub aoe_radius: f32,
     pub damage: f32,
     pub mana_cost: f32,
-    #[serde(default)]
     pub status: AbilityStatus,
-    #[serde(default)]
     pub effect: AbilityEffect,
 }
 
@@ -148,9 +146,7 @@ pub struct ItemSpec {
     pub bonus_hp: f32,
     pub bonus_damage: f32,
     pub bonus_speed: f32,
-    #[serde(default)]
     pub bonus_mana: f32,
-    #[serde(default)]
     pub cdr_pct: f32,
 }
 
@@ -162,30 +158,6 @@ pub struct NavGraph {
 }
 
 impl NavGraph {
-    pub fn default_three_lane() -> Self {
-        // 0: Team 1 base (-50,-50), 1: Top corner (-50,50), 2: Mid (0,0),
-        // 3: Bot corner (50,-50), 4: Team 2 base (50,50)
-        Self {
-            nodes: vec![
-                [-50.0, -50.0],
-                [-50.0, 50.0],
-                [0.0, 0.0],
-                [50.0, -50.0],
-                [50.0, 50.0],
-            ],
-            edges: vec![
-                (0, 1),
-                (1, 4),
-                (0, 2),
-                (2, 4),
-                (0, 3),
-                (3, 4),
-                (1, 2),
-                (2, 3),
-            ],
-        }
-    }
-
     fn nearest_node(&self, p: Vec2) -> Option<usize> {
         self.nodes
             .iter()
@@ -287,32 +259,13 @@ impl NavGraph {
     }
 }
 
-fn default_hero_damage() -> f32 {
-    55.0
-}
-
-fn default_starting_gold() -> u32 {
-    500
-}
-
-fn default_core_hp() -> f32 {
-    3000.0
-}
-
-fn default_rematch_secs() -> f32 {
-    8.0
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MobaConfig {
-    pub map_half_extent: f32,
     pub hero_base_hp: f32,
     pub hero_base_mana: f32,
     pub hero_mana_regen: f32,
     pub hero_base_speed: f32,
-    #[serde(default = "default_hero_damage", alias = "hero_attack_damage")]
     pub hero_base_damage: f32,
-    #[serde(default = "default_starting_gold")]
     pub starting_gold: u32,
     pub hero_attack_range: f32,
     pub hero_attack_cooldown: f32,
@@ -332,14 +285,15 @@ pub struct MobaConfig {
     pub tower_range: f32,
     pub tower_cooldown: f32,
     pub tower_vision_radius: f32,
-    #[serde(default = "default_core_hp")]
     pub core_hp: f32,
-    #[serde(default = "default_rematch_secs")]
     pub rematch_delay_secs: f32,
     pub avoidance_radius: f32,
+    #[serde(skip, default = "builtin_abilities")]
     pub abilities: Vec<AbilitySpec>,
+    #[serde(skip, default = "builtin_items")]
     pub items: Vec<ItemSpec>,
-    pub nav: NavGraph,
+    #[serde(skip)]
+    pub map: Option<Arc<MobaMap>>,
 }
 
 impl Schema for MobaConfig {}
@@ -349,8 +303,28 @@ pub const MAX_BOUNTY: u32 = 100_000;
 pub const MAX_NAV_EDGES: usize = 16_384;
 
 impl MobaConfig {
+    /// Returns the MOBA config built from `SETTINGS_TOML` with the `maps/three-lane.toml` fixture loaded.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn test_fixture() -> Self {
+        let settings =
+            config::settings::parse(SETTINGS_TOML).expect("valid rules-moba settings.toml");
+        let table = config::settings::defaults_table(&settings);
+        let mut cfg: Self = toml::Value::Table(table)
+            .try_into()
+            .expect("rules-moba settings.toml defaults deserialize into MobaConfig");
+        cfg.map = Some(Arc::new(MobaMap::test_fixture()));
+        cfg.validate()
+            .expect("rules-moba test_fixture must pass validate()");
+        cfg
+    }
+
     pub fn validate(&self) -> Result<(), String> {
-        check_positive("map_half_extent", self.map_half_extent)?;
+        let map = self
+            .map
+            .as_deref()
+            .ok_or_else(|| "map: missing".to_owned())?;
+        map.validate()?;
         check_positive("hero_base_hp", self.hero_base_hp)?;
         check_non_negative("hero_base_mana", self.hero_base_mana)?;
         check_non_negative("hero_mana_regen", self.hero_mana_regen)?;
@@ -438,32 +412,6 @@ impl MobaConfig {
                 ));
             }
         }
-
-        if self.nav.nodes.len() > 2048 {
-            return Err(format!(
-                "nav.nodes: at most 2048 entries (got {})",
-                self.nav.nodes.len()
-            ));
-        }
-        if self.nav.edges.len() > MAX_NAV_EDGES {
-            return Err(format!(
-                "nav.edges: at most {MAX_NAV_EDGES} entries (got {})",
-                self.nav.edges.len()
-            ));
-        }
-        for (i, n) in self.nav.nodes.iter().enumerate() {
-            if !n[0].is_finite() || !n[1].is_finite() {
-                return Err(format!("nav.nodes[{i}] must have finite coordinates"));
-            }
-        }
-        let node_count = self.nav.nodes.len();
-        for (i, &(a, b)) in self.nav.edges.iter().enumerate() {
-            if a >= node_count || b >= node_count {
-                return Err(format!(
-                    "nav.edges[{i}] references out-of-range node ({a}, {b}) for {node_count} nodes"
-                ));
-            }
-        }
         Ok(())
     }
 }
@@ -492,131 +440,101 @@ fn check_non_negative(name: &str, v: f32) -> Result<(), String> {
     }
 }
 
-impl Default for MobaConfig {
-    fn default() -> Self {
-        Self {
-            map_half_extent: 60.0,
-            hero_base_hp: 600.0,
-            hero_base_mana: 300.0,
-            hero_mana_regen: 6.0,
-            hero_base_speed: 6.5,
-            hero_base_damage: default_hero_damage(),
-            starting_gold: default_starting_gold(),
-            hero_attack_range: 6.0,
-            hero_attack_cooldown: 0.9,
-            hero_vision_radius: 18.0,
-            minion_hp: 180.0,
-            minion_damage: 14.0,
-            minion_speed: 4.5,
-            minion_vision_radius: 10.0,
-            minion_gold_bounty: 25,
-            minion_xp_bounty: 40,
-            hero_gold_bounty: 300,
-            hero_xp_bounty: 200,
-            wave_interval_secs: 30.0,
-            minions_per_lane: 4,
-            tower_hp: 1500.0,
-            tower_damage: 90.0,
-            tower_range: 12.0,
-            tower_cooldown: 1.0,
-            tower_vision_radius: 16.0,
-            core_hp: default_core_hp(),
-            rematch_delay_secs: default_rematch_secs(),
-            avoidance_radius: 1.2,
-            abilities: vec![
-                AbilitySpec {
-                    name: "Arcane Bolt".into(),
-                    cooldown_secs: 4.0,
-                    cast_time_secs: 0.15,
-                    range: 14.0,
-                    aoe_radius: 3.5,
-                    damage: 110.0,
-                    mana_cost: 45.0,
-                    status: AbilityStatus::Slow {
-                        duration: 2.0,
-                        factor: 0.6,
-                    },
-                    effect: AbilityEffect::Damage,
-                },
-                AbilitySpec {
-                    name: "Shockwave".into(),
-                    cooldown_secs: 10.0,
-                    cast_time_secs: 0.25,
-                    range: 10.0,
-                    aoe_radius: 5.0,
-                    damage: 140.0,
-                    mana_cost: 80.0,
-                    status: AbilityStatus::Stun { duration: 1.2 },
-                    effect: AbilityEffect::Damage,
-                },
-                AbilitySpec {
-                    name: "Phase Step".into(),
-                    cooldown_secs: 12.0,
-                    cast_time_secs: 0.05,
-                    range: 9.0,
-                    aoe_radius: 0.0,
-                    damage: 0.0,
-                    mana_cost: 60.0,
-                    status: AbilityStatus::None,
-                    effect: AbilityEffect::Blink,
-                },
-                AbilitySpec {
-                    name: "Astral Meteor".into(),
-                    cooldown_secs: 35.0,
-                    cast_time_secs: 0.45,
-                    range: 16.0,
-                    aoe_radius: 6.5,
-                    damage: 280.0,
-                    mana_cost: 120.0,
-                    status: AbilityStatus::Stun { duration: 1.5 },
-                    effect: AbilityEffect::Damage,
-                },
-            ],
-            items: vec![
-                ItemSpec {
-                    id: 1,
-                    name: "Iron Blade".into(),
-                    cost: 350,
-                    bonus_hp: 0.0,
-                    bonus_damage: 20.0,
-                    bonus_speed: 0.0,
-                    bonus_mana: 0.0,
-                    cdr_pct: 0.0,
-                },
-                ItemSpec {
-                    id: 2,
-                    name: "Swift Boots".into(),
-                    cost: 300,
-                    bonus_hp: 50.0,
-                    bonus_damage: 0.0,
-                    bonus_speed: 1.2,
-                    bonus_mana: 0.0,
-                    cdr_pct: 0.0,
-                },
-                ItemSpec {
-                    id: 3,
-                    name: "Sapphire Tome".into(),
-                    cost: 400,
-                    bonus_hp: 0.0,
-                    bonus_damage: 0.0,
-                    bonus_speed: 0.0,
-                    bonus_mana: 150.0,
-                    cdr_pct: 0.15,
-                },
-                ItemSpec {
-                    id: 4,
-                    name: "Aegis Bulwark".into(),
-                    cost: 450,
-                    bonus_hp: 220.0,
-                    bonus_damage: 10.0,
-                    bonus_speed: 0.0,
-                    bonus_mana: 0.0,
-                    cdr_pct: 0.0,
-                },
-            ],
-            nav: NavGraph::default_three_lane(),
-        }
-    }
+fn builtin_abilities() -> Vec<AbilitySpec> {
+    vec![
+        AbilitySpec {
+            name: "Arcane Bolt".into(),
+            cooldown_secs: 4.0,
+            cast_time_secs: 0.15,
+            range: 14.0,
+            aoe_radius: 3.5,
+            damage: 110.0,
+            mana_cost: 45.0,
+            status: AbilityStatus::Slow {
+                duration: 2.0,
+                factor: 0.6,
+            },
+            effect: AbilityEffect::Damage,
+        },
+        AbilitySpec {
+            name: "Shockwave".into(),
+            cooldown_secs: 10.0,
+            cast_time_secs: 0.25,
+            range: 10.0,
+            aoe_radius: 5.0,
+            damage: 140.0,
+            mana_cost: 80.0,
+            status: AbilityStatus::Stun { duration: 1.2 },
+            effect: AbilityEffect::Damage,
+        },
+        AbilitySpec {
+            name: "Phase Step".into(),
+            cooldown_secs: 12.0,
+            cast_time_secs: 0.05,
+            range: 9.0,
+            aoe_radius: 0.0,
+            damage: 0.0,
+            mana_cost: 60.0,
+            status: AbilityStatus::None,
+            effect: AbilityEffect::Blink,
+        },
+        AbilitySpec {
+            name: "Astral Meteor".into(),
+            cooldown_secs: 35.0,
+            cast_time_secs: 0.45,
+            range: 16.0,
+            aoe_radius: 6.5,
+            damage: 280.0,
+            mana_cost: 120.0,
+            status: AbilityStatus::Stun { duration: 1.5 },
+            effect: AbilityEffect::Damage,
+        },
+    ]
+}
+
+fn builtin_items() -> Vec<ItemSpec> {
+    vec![
+        ItemSpec {
+            id: 1,
+            name: "Iron Blade".into(),
+            cost: 350,
+            bonus_hp: 0.0,
+            bonus_damage: 20.0,
+            bonus_speed: 0.0,
+            bonus_mana: 0.0,
+            cdr_pct: 0.0,
+        },
+        ItemSpec {
+            id: 2,
+            name: "Swift Boots".into(),
+            cost: 300,
+            bonus_hp: 50.0,
+            bonus_damage: 0.0,
+            bonus_speed: 1.2,
+            bonus_mana: 0.0,
+            cdr_pct: 0.0,
+        },
+        ItemSpec {
+            id: 3,
+            name: "Sapphire Tome".into(),
+            cost: 400,
+            bonus_hp: 0.0,
+            bonus_damage: 0.0,
+            bonus_speed: 0.0,
+            bonus_mana: 150.0,
+            cdr_pct: 0.15,
+        },
+        ItemSpec {
+            id: 4,
+            name: "Aegis Bulwark".into(),
+            cost: 450,
+            bonus_hp: 220.0,
+            bonus_damage: 10.0,
+            bonus_speed: 0.0,
+            bonus_mana: 0.0,
+            cdr_pct: 0.0,
+        },
+    ]
 }
 
 #[repr(u8)]
@@ -722,6 +640,7 @@ struct HudDiscreteSig {
 }
 
 pub struct MobaState {
+    pub map: Option<Arc<MobaMap>>,
     pub players: BTreeMap<PlayerId, EntityId>,
     pub units: BTreeMap<EntityId, MobaUnit>,
     pub last_cmd_seq: BTreeMap<PlayerId, u16>,
@@ -810,6 +729,7 @@ impl GameRules for MobaRules {
 
     fn init(_map: &MapData, cfg: &Self::Config, world: &mut World) -> Self::State {
         let mut st = MobaState {
+            map: cfg.map.clone(),
             players: BTreeMap::new(),
             units: BTreeMap::new(),
             last_cmd_seq: BTreeMap::new(),
@@ -829,12 +749,17 @@ impl GameRules for MobaRules {
             hero_vision_radius: cfg.hero_vision_radius,
             starting_gold: cfg.starting_gold,
         };
-        spawn_structures(&mut st, world, cfg);
+        if let Some(map) = cfg.map.as_deref() {
+            spawn_structures(&mut st, world, cfg, map);
+        }
         st
     }
 
     fn sanitize(input: &mut Self::Input, cfg: &Self::Config) {
-        let lim = (cfg.map_half_extent * 10.0) as i32;
+        let Some(map) = cfg.map.as_deref() else {
+            return;
+        };
+        let lim = (map.half_extent * 10.0) as i32;
         match &mut input.command {
             MobaCommand::MoveTo { x_dm, z_dm } => {
                 *x_dm = (*x_dm).clamp(-lim, lim);
@@ -850,8 +775,11 @@ impl GameRules for MobaRules {
     }
 
     fn on_join(st: &mut Self::State, world: &mut World, p: PlayerId, _data: &JoinData) {
+        let Some(map) = st.map.as_deref() else {
+            return;
+        };
         let team = if p.0.is_multiple_of(2) { 2 } else { 1 };
-        let base = base_pos(team);
+        let base = map.base_pos(team);
         let offset = Vec2::new((p.0 as f32 % 5.0) * 1.8 - 3.6, 0.0);
         let spawn = base + offset;
         let id = world.spawn(Entity {
@@ -889,7 +817,7 @@ impl GameRules for MobaRules {
                 stun_timer: 0.0,
                 slow_timer: 0.0,
                 slow_factor: 0.6,
-                yaw: initial_yaw(team),
+                yaw: initial_yaw(map, team),
                 cast_seq: 0,
                 tower_aggro: false,
                 ability_cooldowns: [0.0; 4],
@@ -917,6 +845,9 @@ impl GameRules for MobaRules {
     }
 
     fn step(st: &mut Self::State, ctx: &mut StepCtx<'_, Self>, cfg: &Self::Config) {
+        let Some(map) = cfg.map.as_deref() else {
+            return;
+        };
         let dt = ctx.dt;
 
         // Post-match victory freeze: consume sequenced commands so they cannot replay on rematch,
@@ -930,7 +861,7 @@ impl GameRules for MobaRules {
             }
             st.rematch_timer = (st.rematch_timer - dt).max(0.0);
             if st.rematch_timer <= 0.0 && cfg.rematch_delay_secs > 0.0 {
-                reset_match(st, ctx.world, cfg);
+                reset_match(st, ctx.world, cfg, map);
             }
             emit_hud_snapshots(st, ctx.tick);
             return;
@@ -941,7 +872,7 @@ impl GameRules for MobaRules {
         if st.wave_timer <= 0.0 {
             st.wave_timer = cfg.wave_interval_secs;
             st.wave_count += 1;
-            spawn_minion_wave(st, ctx.world, cfg);
+            spawn_minion_wave(st, ctx.world, cfg, map);
             ctx.emit(MobaEvent::WaveSpawned {
                 wave_index: st.wave_count,
             });
@@ -970,7 +901,7 @@ impl GameRules for MobaRules {
             match input.command {
                 MobaCommand::MoveTo { x_dm, z_dm } => {
                     let dest = Vec2::new(x_dm as f32 * 0.1, z_dm as f32 * 0.1);
-                    unit.waypoints = cfg.nav.find_path(pos, dest);
+                    unit.waypoints = map.nav.find_path(pos, dest);
                 }
                 MobaCommand::CastAbility { slot, x_dm, z_dm } => {
                     let idx = slot as usize;
@@ -1070,7 +1001,7 @@ impl GameRules for MobaRules {
                 if u.kind == UnitKind::Hero {
                     u.respawn_timer -= dt;
                     if u.respawn_timer <= 0.0 {
-                        let spawn = base_pos(u.team);
+                        let spawn = map.base_pos(u.team);
                         if let Some(ent) = ctx.world.get_mut(id) {
                             ent.position = Vec3::new(spawn.x, 0.0, spawn.y);
                         }
@@ -1082,7 +1013,7 @@ impl GameRules for MobaRules {
                         u.slow_timer = 0.0;
                         u.pending_cast = None;
                         u.waypoints.clear();
-                        u.yaw = initial_yaw(u.team);
+                        u.yaw = initial_yaw(map, u.team);
                     }
                 }
                 continue;
@@ -1095,7 +1026,7 @@ impl GameRules for MobaRules {
                 *cd = (*cd - dt).max(0.0);
             }
             if u.kind == UnitKind::Hero {
-                let in_fountain = pos.distance(base_pos(u.team)) <= FOUNTAIN_HEAL_RADIUS;
+                let in_fountain = pos.distance(map.base_pos(u.team)) <= FOUNTAIN_HEAL_RADIUS;
                 let mana_regen = if in_fountain {
                     cfg.hero_mana_regen + FOUNTAIN_MANA_REGEN_PER_SEC
                 } else {
@@ -1216,10 +1147,10 @@ impl GameRules for MobaRules {
                         u.yaw = yaw;
                     }
                     if let Some(ent) = ctx.world.get_mut(id) {
-                        ent.position.x = (ent.position.x + step_vec.x)
-                            .clamp(-cfg.map_half_extent, cfg.map_half_extent);
-                        ent.position.z = (ent.position.z + step_vec.y)
-                            .clamp(-cfg.map_half_extent, cfg.map_half_extent);
+                        ent.position.x =
+                            (ent.position.x + step_vec.x).clamp(-map.half_extent, map.half_extent);
+                        ent.position.z =
+                            (ent.position.z + step_vec.y).clamp(-map.half_extent, map.half_extent);
                     }
                 }
             }
@@ -1259,8 +1190,8 @@ impl GameRules for MobaRules {
                         target
                     };
                     let dest = Vec2::new(
-                        clamped.x.clamp(-cfg.map_half_extent, cfg.map_half_extent),
-                        clamped.y.clamp(-cfg.map_half_extent, cfg.map_half_extent),
+                        clamped.x.clamp(-map.half_extent, map.half_extent),
+                        clamped.y.clamp(-map.half_extent, map.half_extent),
                     );
                     if let Some(ent) = ctx.world.get_mut(caster_ent) {
                         ent.position.x = dest.x;
@@ -1461,49 +1392,16 @@ fn yaw_from_dir(dx: f32, dz: f32) -> Option<f32> {
     }
 }
 
-fn initial_yaw(team: u8) -> f32 {
-    let from = base_pos(team);
-    let to = base_pos(if team == 1 { 2 } else { 1 });
+fn initial_yaw(map: &MobaMap, team: u8) -> f32 {
+    let from = map.base_pos(team);
+    let to = map.base_pos(if team == 1 { 2 } else { 1 });
     let dir = to - from;
     yaw_from_dir(dir.x, dir.y).unwrap_or(0.0)
 }
 
-fn base_pos(team: u8) -> Vec2 {
-    if team == 1 {
-        Vec2::new(-50.0, -50.0)
-    } else {
-        Vec2::new(50.0, 50.0)
-    }
-}
-
-fn core_pos(team: u8) -> Vec2 {
-    if team == 1 {
-        Vec2::new(-46.0, -46.0)
-    } else {
-        Vec2::new(46.0, 46.0)
-    }
-}
-
-fn lane_waypoints(team: u8, lane: u8) -> Vec<Vec2> {
-    let mid = match lane {
-        0 => Vec2::new(-50.0, 50.0),
-        2 => Vec2::new(50.0, -50.0),
-        _ => Vec2::new(0.0, 0.0),
-    };
-    vec![mid, core_pos(if team == 1 { 2 } else { 1 })]
-}
-
-fn spawn_structures(st: &mut MobaState, world: &mut World, cfg: &MobaConfig) {
-    // Spawn 3 outer towers per team (top, mid, bot).
-    let tower_positions = [
-        (1_u8, 0_u8, Vec2::new(-50.0, 10.0)),
-        (1_u8, 1_u8, Vec2::new(-20.0, -20.0)),
-        (1_u8, 2_u8, Vec2::new(10.0, -50.0)),
-        (2_u8, 0_u8, Vec2::new(-10.0, 50.0)),
-        (2_u8, 1_u8, Vec2::new(20.0, 20.0)),
-        (2_u8, 2_u8, Vec2::new(50.0, -10.0)),
-    ];
-    for (team, lane, pos) in tower_positions {
+fn spawn_structures(st: &mut MobaState, world: &mut World, cfg: &MobaConfig, map: &MobaMap) {
+    for tower in &map.towers {
+        let pos = Vec2::from_array(tower.position);
         let id = world.spawn(Entity {
             position: Vec3::new(pos.x, 0.0, pos.y),
             rotation: Quat::IDENTITY,
@@ -1515,9 +1413,9 @@ fn spawn_structures(st: &mut MobaState, world: &mut World, cfg: &MobaConfig) {
             id,
             MobaUnit {
                 kind: UnitKind::Tower,
-                team,
+                team: tower.team,
                 player: None,
-                lane,
+                lane: tower.lane,
                 radius: UnitKind::Tower.radius(),
                 hp: cfg.tower_hp,
                 max_hp: cfg.tower_hp,
@@ -1536,7 +1434,7 @@ fn spawn_structures(st: &mut MobaState, world: &mut World, cfg: &MobaConfig) {
                 stun_timer: 0.0,
                 slow_timer: 0.0,
                 slow_factor: 0.6,
-                yaw: initial_yaw(team),
+                yaw: initial_yaw(map, tower.team),
                 cast_seq: 0,
                 tower_aggro: false,
                 ability_cooldowns: [0.0; 4],
@@ -1549,7 +1447,7 @@ fn spawn_structures(st: &mut MobaState, world: &mut World, cfg: &MobaConfig) {
 
     // Spawn 1 team Core per team.
     for team in [1_u8, 2_u8] {
-        let pos = core_pos(team);
+        let pos = map.core_pos(team);
         let id = world.spawn(Entity {
             position: Vec3::new(pos.x, 0.0, pos.y),
             rotation: Quat::IDENTITY,
@@ -1582,7 +1480,7 @@ fn spawn_structures(st: &mut MobaState, world: &mut World, cfg: &MobaConfig) {
                 stun_timer: 0.0,
                 slow_timer: 0.0,
                 slow_factor: 0.6,
-                yaw: initial_yaw(team),
+                yaw: initial_yaw(map, team),
                 cast_seq: 0,
                 tower_aggro: false,
                 ability_cooldowns: [0.0; 4],
@@ -1594,7 +1492,7 @@ fn spawn_structures(st: &mut MobaState, world: &mut World, cfg: &MobaConfig) {
     }
 }
 
-fn reset_match(st: &mut MobaState, world: &mut World, cfg: &MobaConfig) {
+fn reset_match(st: &mut MobaState, world: &mut World, cfg: &MobaConfig, map: &MobaMap) {
     let to_despawn: Vec<EntityId> = st
         .units
         .iter()
@@ -1605,7 +1503,7 @@ fn reset_match(st: &mut MobaState, world: &mut World, cfg: &MobaConfig) {
         world.despawn(id);
     }
 
-    spawn_structures(st, world, cfg);
+    spawn_structures(st, world, cfg, map);
 
     let hero_ids: Vec<EntityId> = st
         .units
@@ -1634,8 +1532,8 @@ fn reset_match(st: &mut MobaState, world: &mut World, cfg: &MobaConfig) {
             u.alive = true;
             u.respawn_timer = 0.0;
             u.tower_aggro = false;
-            u.yaw = initial_yaw(u.team);
-            let spawn = base_pos(u.team);
+            u.yaw = initial_yaw(map, u.team);
+            let spawn = map.base_pos(u.team);
             if let Some(ent) = world.get_mut(id) {
                 ent.position = Vec3::new(spawn.x, 0.0, spawn.y);
             }
@@ -1745,9 +1643,9 @@ fn emit_hud_snapshots(st: &mut MobaState, tick: u64) {
     }
 }
 
-fn spawn_minion_wave(st: &mut MobaState, world: &mut World, cfg: &MobaConfig) {
+fn spawn_minion_wave(st: &mut MobaState, world: &mut World, cfg: &MobaConfig, map: &MobaMap) {
     for team in [1_u8, 2_u8] {
-        let base = base_pos(team);
+        let base = map.base_pos(team);
         for lane in 0..3_u8 {
             for i in 0..cfg.minions_per_lane {
                 let offset = Vec2::new(i as f32 * 1.1, lane as f32 * 1.1);
@@ -1784,12 +1682,12 @@ fn spawn_minion_wave(st: &mut MobaState, world: &mut World, cfg: &MobaConfig) {
                         stun_timer: 0.0,
                         slow_timer: 0.0,
                         slow_factor: 0.6,
-                        yaw: initial_yaw(team),
+                        yaw: initial_yaw(map, team),
                         cast_seq: 0,
                         tower_aggro: false,
                         ability_cooldowns: [0.0; 4],
                         pending_cast: None,
-                        waypoints: lane_waypoints(team, lane),
+                        waypoints: map.lane_waypoints(team, lane),
                         items: Vec::new(),
                     },
                 );
@@ -1808,7 +1706,7 @@ mod tests {
 
     #[test]
     fn write_read_entity_roundtrip() {
-        let mut sim = Sim::<MobaRules>::new(&MapData::default(), MobaConfig::default(), 1, 30);
+        let mut sim = Sim::<MobaRules>::new(&MapData::default(), MobaConfig::test_fixture(), 1, 30);
         sim.join(PlayerId(1), &JoinData::default());
         let id = sim.state.players[&PlayerId(1)];
         let core_id = sim
@@ -1855,7 +1753,7 @@ mod tests {
 
     #[test]
     fn fog_of_war_never_leaks_hidden_enemy_entities() {
-        let mut sim = Sim::<MobaRules>::new(&MapData::default(), MobaConfig::default(), 1, 30);
+        let mut sim = Sim::<MobaRules>::new(&MapData::default(), MobaConfig::test_fixture(), 1, 30);
         sim.join(PlayerId(1), &JoinData::default()); // team 1
         sim.join(PlayerId(2), &JoinData::default()); // team 2
         let p1 = sim.state.players[&PlayerId(1)];
@@ -1883,7 +1781,8 @@ mod tests {
 
     #[test]
     fn five_vs_five_with_minion_waves_abilities_items_within_30hz_budget() {
-        let mut sim = Sim::<MobaRules>::new(&MapData::default(), MobaConfig::default(), 77, 30);
+        let mut sim =
+            Sim::<MobaRules>::new(&MapData::default(), MobaConfig::test_fixture(), 77, 30);
         for p in 1..=10_u32 {
             sim.join(PlayerId(p), &JoinData::default());
         }
@@ -1975,7 +1874,7 @@ mod tests {
 
         let run = || {
             let mut sim =
-                Sim::<MobaRules>::new(&MapData::default(), MobaConfig::default(), 1337, 30);
+                Sim::<MobaRules>::new(&MapData::default(), MobaConfig::test_fixture(), 1337, 30);
             for p in 1..=4_u32 {
                 sim.join(PlayerId(p), &JoinData::default());
             }
@@ -1996,7 +1895,7 @@ mod tests {
     fn cmd_seq_deduplication_wraps_and_advances_during_victory_freeze() {
         let cfg = MobaConfig {
             rematch_delay_secs: 0.2,
-            ..MobaConfig::default()
+            ..MobaConfig::test_fixture()
         };
         let mut sim = Sim::<MobaRules>::new(&MapData::default(), cfg, 1, 30);
         sim.join(PlayerId(1), &JoinData::default());
@@ -2059,7 +1958,7 @@ mod tests {
     fn side_lane_minions_reach_and_damage_enemy_core() {
         let cfg = MobaConfig {
             wave_interval_secs: 999.0,
-            ..MobaConfig::default()
+            ..MobaConfig::test_fixture()
         };
         let mut sim = Sim::<MobaRules>::new(&MapData::default(), cfg, 1, 30);
 
@@ -2114,7 +2013,7 @@ mod tests {
             core_hp: 100.0,
             rematch_delay_secs: 0.5,
             wave_interval_secs: 999.0,
-            ..MobaConfig::default()
+            ..MobaConfig::test_fixture()
         };
         let mut sim = Sim::<MobaRules>::new(&MapData::default(), cfg, 1, 30);
         sim.join(PlayerId(1), &JoinData::default());
@@ -2187,7 +2086,7 @@ mod tests {
 
     #[test]
     fn phase_step_blink_clamps_range_and_map_bounds_with_zero_damage() {
-        let mut sim = Sim::<MobaRules>::new(&MapData::default(), MobaConfig::default(), 1, 30);
+        let mut sim = Sim::<MobaRules>::new(&MapData::default(), MobaConfig::test_fixture(), 1, 30);
         sim.join(PlayerId(1), &JoinData::default());
         sim.join(PlayerId(2), &JoinData::default());
         let h1 = sim.state.players[&PlayerId(1)];
@@ -2249,7 +2148,7 @@ mod tests {
 
     #[test]
     fn sapphire_tome_adds_mana_and_caps_cdr_at_40_percent() {
-        let mut sim = Sim::<MobaRules>::new(&MapData::default(), MobaConfig::default(), 1, 30);
+        let mut sim = Sim::<MobaRules>::new(&MapData::default(), MobaConfig::test_fixture(), 1, 30);
         sim.join(PlayerId(1), &JoinData::default());
         let h1 = sim.state.players[&PlayerId(1)];
         sim.world.get_mut(h1).unwrap().position = Vec3::new(0.0, 0.0, 0.0);
@@ -2291,7 +2190,7 @@ mod tests {
 
     #[test]
     fn hud_snapshot_emitted_via_drain_and_bounded_when_undrained() {
-        let mut sim = Sim::<MobaRules>::new(&MapData::default(), MobaConfig::default(), 1, 30);
+        let mut sim = Sim::<MobaRules>::new(&MapData::default(), MobaConfig::test_fixture(), 1, 30);
         sim.join(PlayerId(1), &JoinData::default());
 
         // Run 200 ticks without draining -> pending_hud must stay bounded to 1 entry per player.
@@ -2313,7 +2212,7 @@ mod tests {
 
     #[test]
     fn repeated_move_to_along_lane_never_backtracks_to_spawn() {
-        let mut sim = Sim::<MobaRules>::new(&MapData::default(), MobaConfig::default(), 1, 30);
+        let mut sim = Sim::<MobaRules>::new(&MapData::default(), MobaConfig::test_fixture(), 1, 30);
         sim.join(PlayerId(1), &JoinData::default());
         let h1 = sim.state.players[&PlayerId(1)];
         sim.state.wave_timer = 999.0;
@@ -2356,7 +2255,7 @@ mod tests {
 
     #[test]
     fn fountain_heals_damaged_allied_hero_only_at_own_base() {
-        let mut sim = Sim::<MobaRules>::new(&MapData::default(), MobaConfig::default(), 1, 30);
+        let mut sim = Sim::<MobaRules>::new(&MapData::default(), MobaConfig::test_fixture(), 1, 30);
         sim.join(PlayerId(1), &JoinData::default());
         let h1 = sim.state.players[&PlayerId(1)];
 
@@ -2385,7 +2284,7 @@ mod tests {
 
     #[test]
     fn max_range_quantized_cast_clamps_onto_range_while_far_cast_is_rejected() {
-        let mut sim = Sim::<MobaRules>::new(&MapData::default(), MobaConfig::default(), 1, 30);
+        let mut sim = Sim::<MobaRules>::new(&MapData::default(), MobaConfig::test_fixture(), 1, 30);
         sim.join(PlayerId(1), &JoinData::default());
         let h1 = sim.state.players[&PlayerId(1)];
         sim.world.get_mut(h1).unwrap().position = Vec3::new(0.0, 0.0, 0.0);
@@ -2424,74 +2323,211 @@ mod tests {
     }
 
     #[test]
-    fn config_validate_default_and_invalid_cases() {
-        assert!(MobaConfig::default().validate().is_ok());
+    fn config_validate_fixture_and_invalid_cases() {
+        let missing_map = MobaConfig {
+            map: None,
+            ..MobaConfig::test_fixture()
+        };
+        assert_eq!(missing_map.validate().unwrap_err(), "map: missing");
+        assert!(MobaConfig::test_fixture().validate().is_ok());
 
-        let mut cfg = MobaConfig::default();
+        let mut cfg = MobaConfig::test_fixture();
         let extra = cfg.abilities[0].clone();
         cfg.abilities.push(extra);
         let err = cfg.validate().unwrap_err();
         assert!(err.contains("abilities"), "unexpected err: {err}");
 
-        let mut cfg = MobaConfig::default();
-        cfg.nav.edges.push((0, cfg.nav.nodes.len()));
-        let err = cfg.validate().unwrap_err();
-        assert!(err.contains("nav.edges"), "unexpected err: {err}");
-
-        let mut cfg = MobaConfig::default();
+        let mut cfg = MobaConfig::test_fixture();
         cfg.items[1].id = cfg.items[0].id;
         let err = cfg.validate().unwrap_err();
         assert!(err.contains("items[1].id"), "unexpected err: {err}");
     }
 
     #[test]
+    fn sim_without_map_is_safe_noop() {
+        let cfg = MobaConfig {
+            map: None,
+            ..MobaConfig::test_fixture()
+        };
+        let mut sim = Sim::<MobaRules>::new(&MapData::default(), cfg, 1, 30);
+        sim.join(PlayerId(1), &JoinData::default());
+        sim.tick(BTreeMap::from([(
+            PlayerId(1),
+            MobaInput {
+                cmd_seq: 1,
+                command: MobaCommand::MoveTo {
+                    x_dm: 100,
+                    z_dm: 100,
+                },
+            },
+        )]));
+        assert!(sim.state.units.is_empty());
+    }
+
+    #[test]
     fn config_validate_rejects_oversized_bounties_and_starting_gold() {
-        assert!(MobaConfig::default().validate().is_ok());
+        assert!(MobaConfig::test_fixture().validate().is_ok());
 
         for (field, cfg) in [
             (
                 "hero_xp_bounty",
                 MobaConfig {
                     hero_xp_bounty: MAX_BOUNTY + 1,
-                    ..MobaConfig::default()
+                    ..MobaConfig::test_fixture()
                 },
             ),
             (
                 "minion_xp_bounty",
                 MobaConfig {
                     minion_xp_bounty: MAX_BOUNTY + 1,
-                    ..MobaConfig::default()
+                    ..MobaConfig::test_fixture()
                 },
             ),
             (
                 "hero_gold_bounty",
                 MobaConfig {
                     hero_gold_bounty: MAX_BOUNTY + 1,
-                    ..MobaConfig::default()
+                    ..MobaConfig::test_fixture()
                 },
             ),
             (
                 "minion_gold_bounty",
                 MobaConfig {
                     minion_gold_bounty: MAX_BOUNTY + 1,
-                    ..MobaConfig::default()
+                    ..MobaConfig::test_fixture()
                 },
             ),
             (
                 "starting_gold",
                 MobaConfig {
                     starting_gold: MAX_STARTING_GOLD + 1,
-                    ..MobaConfig::default()
+                    ..MobaConfig::test_fixture()
                 },
             ),
         ] {
             let err = cfg.validate().unwrap_err();
             assert!(err.contains(field), "unexpected err for {field}: {err}");
         }
+    }
 
-        let mut cfg = MobaConfig::default();
-        cfg.nav.edges = vec![(0, 1); MAX_NAV_EDGES + 1];
-        let err = cfg.validate().unwrap_err();
-        assert!(err.contains("nav.edges"), "unexpected err: {err}");
+    fn collect_scalar_leaf_paths(
+        val: &toml::Value,
+        prefix: &str,
+        out: &mut std::collections::BTreeSet<String>,
+    ) {
+        match val {
+            toml::Value::Table(t) => {
+                for (k, v) in t {
+                    let next = if prefix.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{prefix}.{k}")
+                    };
+                    collect_scalar_leaf_paths(v, &next, out);
+                }
+            }
+            toml::Value::Integer(_)
+            | toml::Value::Float(_)
+            | toml::Value::Boolean(_)
+            | toml::Value::String(_) => {
+                out.insert(prefix.to_owned());
+            }
+            other => panic!("unexpected non-scalar serialized field at '{prefix}': {other:?}"),
+        }
+    }
+
+    fn set_nested(table: &mut toml::Table, path: &str, value: toml::Value) {
+        let mut parts = path.split('.');
+        let mut cur = table;
+        let Some(mut seg) = parts.next() else {
+            return;
+        };
+        for next in parts {
+            let sub = cur
+                .entry(seg.to_owned())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+                .expect("nested table");
+            cur = sub;
+            seg = next;
+        }
+        cur.insert(seg.to_owned(), value);
+    }
+
+    #[test]
+    fn settings_toml_covers_all_scalar_leaves_and_round_trips() {
+        let settings = config::settings::parse(SETTINGS_TOML).expect("parse settings.toml");
+        let setting_paths: std::collections::BTreeSet<String> =
+            settings.iter().map(|s| s.path.clone()).collect();
+        assert_eq!(settings.len(), setting_paths.len());
+
+        let serialized =
+            toml::Value::try_from(MobaConfig::test_fixture()).expect("serialize test_fixture");
+        let mut config_paths = std::collections::BTreeSet::new();
+        collect_scalar_leaf_paths(&serialized, "", &mut config_paths);
+        assert_eq!(setting_paths, config_paths);
+
+        let defaults = config::settings::defaults_table(&settings);
+        let checked = config::settings::check(&settings, &defaults).expect("check defaults");
+        assert!(
+            checked.unknown.is_empty(),
+            "unexpected unknown keys: {:?}",
+            checked.unknown
+        );
+
+        let basic: Vec<&str> = settings
+            .iter()
+            .filter(|s| s.level == config::settings::Level::Basic)
+            .map(|s| s.path.as_str())
+            .collect();
+        assert_eq!(
+            basic,
+            vec![
+                "starting_gold",
+                "wave_interval_secs",
+                "minions_per_lane",
+                "core_hp",
+                "rematch_delay_secs",
+            ]
+        );
+    }
+
+    #[test]
+    fn settings_toml_numeric_bounds_validate() {
+        let settings = config::settings::parse(SETTINGS_TOML).expect("parse settings.toml");
+        let defaults = config::settings::defaults_table(&settings);
+        let map = Arc::new(MobaMap::test_fixture());
+
+        for s in &settings {
+            let (Some(min), Some(max)) = (s.min, s.max) else {
+                continue;
+            };
+            let is_int = matches!(s.default, toml::Value::Integer(_));
+            for (bound_name, bound_val) in [("min", min), ("max", max)] {
+                let mut table = defaults.clone();
+                let val = if is_int {
+                    toml::Value::Integer(bound_val as i64)
+                } else {
+                    toml::Value::Float(bound_val)
+                };
+                set_nested(&mut table, &s.path, val);
+                let checked = config::settings::check(&settings, &table).unwrap_or_else(|e| {
+                    panic!("{} {bound_name}={bound_val} failed check: {e}", s.path)
+                });
+                assert!(checked.unknown.is_empty());
+                let mut cfg: MobaConfig = toml::Value::Table(checked.table)
+                    .try_into()
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "{} {bound_name}={bound_val} failed deserialize: {e}",
+                            s.path
+                        )
+                    });
+                cfg.map = Some(Arc::clone(&map));
+                cfg.validate().unwrap_or_else(|e| {
+                    panic!("{} {bound_name}={bound_val} failed validate: {e}", s.path)
+                });
+            }
+        }
     }
 }

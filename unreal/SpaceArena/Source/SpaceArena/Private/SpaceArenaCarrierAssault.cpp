@@ -8,12 +8,15 @@
 #include "popgun_coords_math.h"
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Misc/AutomationTest.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
 #endif
 
 namespace SpaceArenaAssault
 {
 	namespace
 	{
+		const PopgunClient* GActiveNativeClient = nullptr;
 		constexpr float OctScale = 32767.0f;
 		const FLinearColor DarkWreck(0.015f, 0.012f, 0.012f);
 		const FLinearColor EnginePlasmaCoreColor(0.88f, 0.98f, 1.0f);
@@ -33,7 +36,6 @@ namespace SpaceArenaAssault
 		constexpr float TurretDoorDurationSec = 0.22f;
 		constexpr float TurretElevatorDurationSec = 0.40f;
 		constexpr float TurretRetractDelaySec = 2.0f;
-		constexpr float TurretSlewDegPerSec = 0.6f * (180.0f / PI);
 		constexpr float TurretHeatFadeSec = 0.35f;
 		constexpr float TurretElevatorStowedZCm = -700.0f;
 		constexpr float TurretElevatorDeployedZCm = 1000.0f;
@@ -335,46 +337,161 @@ namespace SpaceArenaAssault
 		return AnchorCm + Normal * TurretPivotOffsetCm + Aim * TurretBarrelLengthCm;
 	}
 
+	void SetActiveNativeClient(const PopgunClient* Client)
+	{
+		GActiveNativeClient = Client;
+	}
+
+	const PopgunClient* GetActiveNativeClient()
+	{
+		return GActiveNativeClient;
+	}
+
+	bool TryGetCarrierPose(int32 Team, FVector& OutOriginCm, double& OutYawDeg)
+	{
+		const PopgunClient* Client = GActiveNativeClient;
+		if (!Client || (Team != 1 && Team != 2))
+		{
+			return false;
+		}
+		const popgun_space_carrier_pose_fn Fn = FPopgunNativeApi::Get().space_carrier_pose;
+		if (!Fn)
+		{
+			return false;
+		}
+		float OriginSrv[3] = { 0.0f, 0.0f, 0.0f };
+		float YawRad = 0.0f;
+		if (Fn(Client, static_cast<uint8>(Team), OriginSrv, &YawRad) != 1u)
+		{
+			return false;
+		}
+		const PopgunVec3d UePos = popgun_server_to_ue_pos_cm(OriginSrv[0], OriginSrv[1], OriginSrv[2]);
+		OutOriginCm = FVector(UePos.x, UePos.y, UePos.z);
+		OutYawDeg = FMath::RadiansToDegrees(static_cast<double>(YawRad));
+		return true;
+	}
+
+	FVector CarrierOriginCm(int32 Team)
+	{
+		FVector OriginCm = FVector::ZeroVector;
+		double YawDeg = 0.0;
+		TryGetCarrierPose(Team, OriginCm, YawDeg);
+		return OriginCm;
+	}
+
+	double CarrierOriginZCm(int32 Team)
+	{
+		return CarrierOriginCm(Team).Z;
+	}
+
+	double CarrierYawDeg(int32 Team)
+	{
+		FVector OriginCm = FVector::ZeroVector;
+		double YawDeg = 0.0;
+		TryGetCarrierPose(Team, OriginCm, YawDeg);
+		return YawDeg;
+	}
+
+	float ArenaRadiusCm()
+	{
+		const PopgunClient* Client = GActiveNativeClient;
+		if (!Client)
+		{
+			return 0.0f;
+		}
+		const popgun_space_arena_radius_fn Fn = FPopgunNativeApi::Get().space_arena_radius;
+		if (!Fn)
+		{
+			return 0.0f;
+		}
+		float RadiusM = 0.0f;
+		if (Fn(Client, &RadiusM) != 1u)
+		{
+			return 0.0f;
+		}
+		return RadiusM * 100.0f;
+	}
+
+#if WITH_DEV_AUTOMATION_TESTS
+	FScopedTestMapClient::FScopedTestMapClient()
+	{
+		Previous = GActiveNativeClient;
+		FPopgunNativeApi& Api = FPopgunNativeApi::Get();
+		if (!Api.IsLoaded() || !Api.client_create || !Api.client_set_map_bytes)
+		{
+			return;
+		}
+		Client = Api.CreateClient();
+		if (!Client)
+		{
+			return;
+		}
+		const FString MapPath = FPaths::ConvertRelativePathToFull(
+			FPaths::Combine(FPaths::ProjectDir(), TEXT("../../maps/carriers.toml"))
+		);
+		TArray<uint8> Bytes;
+		if (FFileHelper::LoadFileToArray(Bytes, *MapPath) && Bytes.Num() > 0)
+		{
+			const uint8 Rc = Api.client_set_map_bytes(Client, Bytes.GetData(), static_cast<size_t>(Bytes.Num()));
+			bMapLoaded = (Rc == 0u);
+		}
+		GActiveNativeClient = Client;
+	}
+
+	FScopedTestMapClient::~FScopedTestMapClient()
+	{
+		GActiveNativeClient = Previous;
+		if (Client)
+		{
+			FPopgunNativeApi::Get().DestroyClient(Client);
+			Client = nullptr;
+		}
+	}
+#endif
+
 	FRotator LaunchRotation(int32 Team)
 	{
-		return Team == 2 ? FRotator(0.0f, -162.0f, 0.0f) : FRotator(0.0f, -90.0f, 0.0f);
+		return FRotator(0.0f, static_cast<float>(CarrierYawDeg(Team) - 90.0), 0.0f);
 	}
 
 	float HitRadiusCm(int32 Kind)
 	{
+		const FSpaceServerRules& Rules = SpaceArenaServerRules::Get();
 		switch (Kind)
 		{
-		case ShieldGen: return 3500.0f;
-		case Turret: return 2800.0f;
-		case Engine: return 3200.0f;
-		case Core: return 4500.0f;
-		case Torpedo: return 800.0f;
+		case ShieldGen: return Rules.ShieldGenHitRadiusCm;
+		case Turret: return Rules.TurretHitRadiusCm;
+		case Engine: return Rules.EngineHitRadiusCm;
+		case Core: return Rules.CoreHitRadiusCm;
+		case Torpedo: return Rules.TorpedoHitRadiusCm;
 		default: return 460.0f;
 		}
 	}
 
 	float MaxHp(int32 Kind)
 	{
+		const FSpaceServerRules& Rules = SpaceArenaServerRules::Get();
 		switch (Kind)
 		{
-		case ShieldGen: return 600.0f;
-		case Turret: return 350.0f;
-		case Engine: return 500.0f;
-		case Core: return 2800.0f;
-		case Torpedo: return 30.0f;
-		default: return 100.0f;
+		case ShieldGen: return Rules.ShieldGenMaxHp;
+		case Turret: return Rules.TurretMaxHp;
+		case Engine: return Rules.EngineMaxHp;
+		case Core: return Rules.CoreMaxHp;
+		case Torpedo: return Rules.TorpedoMaxHp;
+		default: return Rules.MaxHull;
 		}
 	}
 
 	FVector SubsystemMountNormalUe(int32 Kind, int32 Team, const FVector& PosCm)
 	{
-		if (!PosCm.ContainsNaN())
+		const PopgunClient* Client = GActiveNativeClient;
+		if (Client && !PosCm.ContainsNaN())
 		{
 			if (const popgun_space_subsystem_mount_normal_fn Fn = FPopgunNativeApi::Get().space_subsystem_mount_normal)
 			{
 				const PopgunVec3f SrvPos = popgun_ue_to_server_pos_m(PosCm.X, PosCm.Y, PosCm.Z);
 				float SrvNormal[3] = { 0.0f, 0.0f, 0.0f };
-				if (Fn(SrvPos.x, SrvPos.y, SrvPos.z, SrvNormal) != 0)
+				if (Fn(Client, SrvPos.x, SrvPos.y, SrvPos.z, SrvNormal) == 1u)
 				{
 					const PopgunVec3d UeDir = popgun_server_to_ue_dir(SrvNormal[0], SrvNormal[1], SrvNormal[2]);
 					const FVector Dir(UeDir.x, UeDir.y, UeDir.z);
@@ -431,31 +548,18 @@ namespace SpaceArenaAssault
 
 	bool IsInResupplyZone(int32 Team, const FVector& PosCm)
 	{
-		if (Team == 1)
+		const PopgunClient* Client = GActiveNativeClient;
+		if (!Client || PosCm.ContainsNaN() || (Team != 1 && Team != 2))
 		{
-			// Mirrors rules-space carriers::is_in_team_resupply_zone (carriers/v6 twin lateral -Y bays).
-			const FVector AuroraOrigin = CarrierOriginCm(1);
-			const FVector Local = PosCm - AuroraOrigin;
-			const bool bInYz = Local.Y >= -35000.0 && Local.Y <= -16900.0
-				&& Local.Z >= -5100.0 && Local.Z <= 1300.0;
-			if (Local.X >= -59000.0)
-			{
-				const bool bInBay01 = bInYz && Local.X <= -33900.0;
-				return bInBay01 || FVector::Dist(Local, FVector(-46500.0, -24400.0, -2700.0)) <= ResupplyRangeCm;
-			}
-			if (Local.X <= -67000.0)
-			{
-				const bool bInBay02 = bInYz && Local.X >= -92100.0;
-				return bInBay02 || FVector::Dist(Local, FVector(-79500.0, -24400.0, -2700.0)) <= ResupplyRangeCm;
-			}
 			return false;
 		}
-		if (Team == 2)
+		const popgun_space_is_in_resupply_zone_fn Fn = FPopgunNativeApi::Get().space_is_in_resupply_zone;
+		if (!Fn)
 		{
-			const FVector Spawn = CarrierOriginCm(2) + FRotator(0.0, CarrierYawDeg(2), 0.0).RotateVector(FVector(14000.0, -17500.0, -1500.0));
-			return FVector::Dist(PosCm, Spawn) <= ResupplyRangeCm;
+			return false;
 		}
-		return false;
+		const PopgunVec3f SrvPos = popgun_ue_to_server_pos_m(PosCm.X, PosCm.Y, PosCm.Z);
+		return Fn(Client, static_cast<uint8>(Team), SrvPos.x, SrvPos.y, SrvPos.z) == 1u;
 	}
 
 	EHitFeedback ClassifyHit(int32 Kind, bool bHasShield)
@@ -502,7 +606,7 @@ namespace SpaceArenaAssault
 			return;
 		}
 
-		const float MaxStepDeg = TurretSlewDegPerSec * SafeDt;
+		const float MaxStepDeg = SpaceArenaServerRules::Get().TurretSlewDegPerSec * SafeDt;
 		if (bHasTarget)
 		{
 			State.TimeSinceTargetSec = 0.0f;
@@ -1307,6 +1411,8 @@ bool FSpaceArenaCarrierLaunchThreatTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
 	using namespace SpaceArenaAssault;
+	const FScopedTestMapClient MapScope;
+	TestTrue(TEXT("Carriers map loaded via FFI"), MapScope.bMapLoaded);
 
 	TestTrue(TEXT("Team 1 launches along -Y (yaw -90)"), FMath::IsNearlyEqual(LaunchRotation(1).Yaw, -90.0f)
 		&& LaunchRotation(1).Vector().Equals(FVector(0.0, -1.0, 0.0), 1e-4));
@@ -1339,6 +1445,9 @@ bool FSpaceArenaCarrierStageGateFeedbackTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
 	using namespace SpaceArenaAssault;
+	const SpaceArenaServerRules::FScopedTestOverride RulesScope(SpaceArenaServerRules::MakeTestCarriersRules());
+	const FScopedTestMapClient MapScope;
+	TestTrue(TEXT("Carriers map loaded via FFI"), MapScope.bMapLoaded);
 
 	TestTrue(TEXT("ShieldGen max HP is 600"), FMath::IsNearlyEqual(MaxHp(ShieldGen), 600.0f));
 	TestTrue(TEXT("Turret max HP is 350"), FMath::IsNearlyEqual(MaxHp(Turret), 350.0f));
@@ -1356,21 +1465,12 @@ bool FSpaceArenaCarrierStageGateFeedbackTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Engine is a subsystem hit even with shield flag"), ClassifyHit(Engine, true) == EHitFeedback::Subsystem);
 	TestTrue(TEXT("Fighter with shield"), ClassifyHit(Fighter, true) == EHitFeedback::Shield);
 	TestTrue(TEXT("Fighter hull"), ClassifyHit(Bomber, false) == EHitFeedback::Hull);
-	const FVector AuroraOrigin = CarrierOriginCm(1);
-	const FVector AuroraBay01Slot0 = AuroraOrigin + FVector(-46500.0, -24400.0, -2700.0);
-	const FVector AuroraBay02Slot1 = AuroraOrigin + FVector(-79500.0, -24400.0, -2700.0);
-	TestTrue(TEXT("Aurora Bay 01 slot 0 resupplies"), IsInResupplyZone(1, AuroraBay01Slot0));
-	TestTrue(TEXT("Aurora Bay 02 slot 1 resupplies"), IsInResupplyZone(1, AuroraBay02Slot1));
-	TestTrue(TEXT("Aurora Bay 01 rearm apron resupplies"), IsInResupplyZone(1, AuroraOrigin + FVector(-46500.0, -36000.0, -1900.0)));
-	TestTrue(TEXT("Aurora Bay 02 rearm apron resupplies"), IsInResupplyZone(1, AuroraOrigin + FVector(-79500.0, -36000.0, -1900.0)));
-	TestFalse(TEXT("Aurora solid divider excludes resupply inside"), IsInResupplyZone(1, AuroraOrigin + FVector(-63000.0, -24400.0, -2700.0)));
-	TestFalse(TEXT("Aurora solid divider excludes resupply outside mouth"), IsInResupplyZone(1, AuroraOrigin + FVector(-63000.0, -36000.0, -1900.0)));
-	TestFalse(TEXT("Removed v4 dorsal hangar no longer resupplies"), IsInResupplyZone(1, AuroraOrigin + FVector(-9000.0, -13500.0, 10000.0)));
-	TestFalse(TEXT("Bastion cannot use Aurora Bay 01"), IsInResupplyZone(2, AuroraBay01Slot0));
-	TestFalse(TEXT("Bastion cannot use Aurora Bay 02"), IsInResupplyZone(2, AuroraBay02Slot1));
-	const FVector BastionSlot0 = CarrierOriginCm(2) + FRotator(0.0, CarrierYawDeg(2), 0.0).RotateVector(FVector(14000.0, -17500.0, -1500.0));
-	TestTrue(TEXT("Bastion slot 0 resupplies"), IsInResupplyZone(2, BastionSlot0));
-	TestFalse(TEXT("Old Bastion anchor is out of range"), IsInResupplyZone(2, FVector(99682.7, -2722.6, 46500.0)));
+	TestTrue(TEXT("Arena radius read from loaded map"), FMath::IsNearlyEqual(ArenaRadiusCm(), 800000.0f, 1.0f));
+	TestTrue(TEXT("Aurora pose read from loaded map"), CarrierOriginCm(1).Equals(FVector(-355500.0, -20000.0, -162000.0), 1.0));
+	TestTrue(TEXT("Bastion pose read from loaded map"), CarrierOriginCm(2).Equals(FVector(372500.0, 36000.0, 165000.0), 1.0));
+	TestTrue(TEXT("Bastion yaw read from loaded map"), FMath::IsNearlyEqual(CarrierYawDeg(2), -72.0, 1e-2));
+	// Without server GameConfig attached, popgun_space_is_in_resupply_zone returns POPGUN_SPACE_NO_MAP (2) -> false.
+	TestFalse(TEXT("Resupply check fails closed without server config"), IsInResupplyZone(1, CarrierOriginCm(1)));
 	TestTrue(TEXT("Torpedo hit is hull feedback"), ClassifyHit(Torpedo, false) == EHitFeedback::Hull);
 	return true;
 }
@@ -1437,6 +1537,8 @@ bool FSpaceArenaTargetFilterAndFlakTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
 	using namespace SpaceArenaAssault;
+	const FScopedTestMapClient MapScope;
+	TestTrue(TEXT("Carriers map loaded via FFI"), MapScope.bMapLoaded);
 
 	// Target filter separation: enemy units vs capital ship subsystems (Engine is subsystem, Torpedo is not)
 	TestTrue(TEXT("IsSubsystem accepts Engine"), IsSubsystem(Engine));
@@ -1586,6 +1688,9 @@ bool FSpaceArenaSubsystemVisualsTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
 	using namespace SpaceArenaAssault;
+	const SpaceArenaServerRules::FScopedTestOverride RulesScope(SpaceArenaServerRules::MakeTestCarriersRules());
+	const FScopedTestMapClient MapScope;
+	TestTrue(TEXT("Carriers map loaded via FFI"), MapScope.bMapLoaded);
 
 	// 1. Pure turret state machine: deploy within 0.8 s, slew, retract yaw/pitch -> 0 before elevator lowers, damaged no cycling.
 	{

@@ -17,9 +17,11 @@
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Math/RandomStream.h"
 #include "PopgunBlueprintLibrary.h"
+#include "PopgunClientComponent.h"
 #include "PopgunNativeApi.h"
 #include "popgun_coords_math.h"
 #include "SpaceArenaAudio.h"
+#include "SpaceArenaCarrierAssault.h"
 #include "SpaceArenaHud.h"
 #include "SpaceArenaPawn.h"
 #include "SpaceArenaVisuals.h"
@@ -28,13 +30,6 @@
 
 namespace
 {
-	struct FAsteroidDef
-	{
-		FVector PosGodotM;
-		float RadiusM;
-		const TCHAR* MeshName;
-	};
-
 	// Orbital vista layout constants (UE cm, camera-anchored on BackdropActor at safe sky depth)
 	namespace OrbitalVista
 	{
@@ -222,114 +217,19 @@ namespace
 		}
 	}
 
-	const FAsteroidDef AsteroidDefs[16] = {
-		{ FVector(-980.0, 120.0, -960.0), 26.0f, TEXT("meteor_detailed") },
-		{ FVector(-1480.0, -140.0, -1120.0), 32.0f, TEXT("rock_crystalsLargeA") },
-		{ FVector(-1120.0, -90.0, -340.0), 28.0f, TEXT("meteor") },
-		{ FVector(-1680.0, 210.0, -480.0), 34.0f, TEXT("rock_largeA") },
-		{ FVector(-960.0, 260.0, 260.0), 25.0f, TEXT("rock_crystalsLargeB") },
-		{ FVector(-1460.0, -240.0, 220.0), 36.0f, TEXT("meteor_detailed") },
-		{ FVector(-2060.0, 40.0, 80.0), 38.0f, TEXT("rock_largeA") },
-		{ FVector(-1180.0, 90.0, 860.0), 30.0f, TEXT("rock_crystalsLargeB") },
-		{ FVector(-1740.0, -160.0, 780.0), 35.0f, TEXT("meteor") },
-		{ FVector(-1360.0, 310.0, 1340.0), 29.0f, TEXT("rock_crystalsLargeA") },
-		{ FVector(-860.0, -280.0, 1180.0), 27.0f, TEXT("meteor_detailed") },
-		{ FVector(-2140.0, -80.0, -680.0), 34.0f, TEXT("rock_largeA") },
-		{ FVector(1550.0, 260.0, -1450.0), 34.0f, TEXT("rock_crystalsLargeA") },
-		{ FVector(1950.0, -180.0, -650.0), 36.0f, TEXT("meteor_detailed") },
-		{ FVector(1650.0, -240.0, 1350.0), 35.0f, TEXT("rock_largeA") },
-		{ FVector(950.0, 320.0, 1650.0), 30.0f, TEXT("rock_crystalsLargeB") },
+	const TCHAR* const AsteroidMeshNames[5] = {
+		TEXT("meteor_detailed"),
+		TEXT("rock_crystalsLargeA"),
+		TEXT("meteor"),
+		TEXT("rock_largeA"),
+		TEXT("rock_crystalsLargeB"),
 	};
-
-	const FVector BeaconPositionsGodotM[3] = {
-		FVector(-420.0, 110.0, -1520.0),
-		FVector(420.0, 110.0, -1520.0),
-		FVector(-260.0, -110.0, 1520.0),
-	};
-
-	const double GateLaneZGodotM[5] = { 1100.0, 550.0, 0.0, -550.0, -1100.0 };
-	constexpr double GateLaneXGodotM = 1150.0;
-	constexpr double GateLaneYGodotM = 0.0;
 
 	constexpr float GateTriggerRadiusCm = 2400.0f;
 	constexpr float GateCooldownSec = 3.0f;
 	constexpr float GateBoostImpulseCmPerSec = 9500.0f;
 	constexpr float BeaconTriggerRadiusCm = 3500.0f;
 	constexpr float BeaconCooldownSec = 4.0f;
-
-	UStaticMeshComponent* AttachArenaMesh(
-		AActor* Owner,
-		USceneComponent* Parent,
-		UStaticMesh* Mesh,
-		const FVector& LocalGodotPosM,
-		const FVector& Scale,
-		double PitchDeg = 0.0,
-		double YawDeg = 0.0,
-		double RollDeg = 0.0,
-		UMaterialInterface* OverrideMat = nullptr,
-		bool bCastShadow = true
-	)
-	{
-		if (!Owner || !Parent || !Mesh)
-		{
-			return nullptr;
-		}
-
-		UStaticMeshComponent* Comp = NewObject<UStaticMeshComponent>(Owner);
-		if (!Comp)
-		{
-			return nullptr;
-		}
-
-		Comp->SetMobility(EComponentMobility::Movable);
-		Comp->bDisallowNanite = true;
-		Comp->SetStaticMesh(Mesh);
-		Comp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-		Comp->SetCastShadow(bCastShadow);
-		Comp->SetRelativeLocation(USpaceArenaVisualAssets::ServerPosToUe(LocalGodotPosM));
-		Comp->SetRelativeRotation(USpaceArenaVisualAssets::ServerEulerDegToUeRotator(PitchDeg, YawDeg, RollDeg));
-		Comp->SetRelativeScale3D(Scale);
-		if (OverrideMat)
-		{
-			Comp->SetMaterial(0, OverrideMat);
-		}
-		Comp->SetupAttachment(Parent);
-		Comp->RegisterComponent();
-		return Comp;
-	}
-
-	UPointLightComponent* AttachPointLight(
-		AActor* Owner,
-		USceneComponent* Parent,
-		const FVector& LocalGodotPosM,
-		const FLinearColor& Color,
-		float Intensity,
-		float AttenuationRadiusCm
-	)
-	{
-		if (!Owner || !Parent)
-		{
-			return nullptr;
-		}
-
-		UPointLightComponent* Light = NewObject<UPointLightComponent>(Owner);
-		if (!Light)
-		{
-			return nullptr;
-		}
-
-		Light->SetMobility(EComponentMobility::Movable);
-		Light->SetLightColor(Color);
-		Light->SetIntensity(Intensity);
-		Light->SetAttenuationRadius(AttenuationRadiusCm);
-		Light->SetCastShadows(false);
-		Light->bUseInverseSquaredFalloff = false;
-		Light->LightFalloffExponent = 2.0f;
-		Light->SetRelativeLocation(USpaceArenaVisualAssets::ServerPosToUe(LocalGodotPosM));
-		Light->SetupAttachment(Parent);
-		Light->RegisterComponent();
-		return Light;
-	}
 
 	AActor* SpawnRootedActor(UWorld* World, const FVector& LocationUeCm, const FRotator& Rotation = FRotator::ZeroRotator)
 	{
@@ -374,11 +274,9 @@ void ASpaceArenaGameMode::BeginPlay()
 {
 	Super::BeginPlay();
 
-	ServerObstacles = UPopgunBlueprintLibrary::GetSpaceObstacles();
-
 	SpawnLightingAndPostProcess();
 	SpawnCelestialBackdrop();
-	SpawnArenaLandmarks();
+	BuildMenuBackdropLayout();
 
 	if (USpaceArenaAudioSubsystem* Audio = USpaceArenaAudioSubsystem::Get(this))
 	{
@@ -427,7 +325,8 @@ bool ASpaceArenaGameMode::RaycastCarrierHull(
 ) const
 {
 	const popgun_space_carrier_raycast_fn Raycast = FPopgunNativeApi::Get().space_carrier_raycast;
-	if (!bCarriersLayout || Raycast == nullptr)
+	const PopgunClient* NativeClient = SpaceArenaAssault::GetActiveNativeClient();
+	if (!bCarriersLayout || Raycast == nullptr || NativeClient == nullptr)
 	{
 		return false;
 	}
@@ -438,7 +337,7 @@ bool ASpaceArenaGameMode::RaycastCarrierHull(
 	float Hit[3] = {};
 	float Normal[3] = {};
 	uint8 Team = 0;
-	if (Raycast(FromXyz, ToXyz, Hit, Normal, &Team) == 0)
+	if (Raycast(NativeClient, FromXyz, ToXyz, Hit, Normal, &Team) != 1u)
 	{
 		return false;
 	}
@@ -523,10 +422,6 @@ bool ASpaceArenaGameMode::CheckGateBoost(const FVector& ShipUePos, FVector& OutI
 		{
 			Gate.CooldownRemaining = GateCooldownSec;
 			OutImpulseUe = Gate.ForwardUe * GateBoostImpulseCmPerSec;
-			if (USpaceArenaAudioSubsystem* Audio = USpaceArenaAudioSubsystem::Get(this))
-			{
-				Audio->PlayGateBoost(GetWorld());
-			}
 			return true;
 		}
 	}
@@ -545,10 +440,6 @@ bool ASpaceArenaGameMode::CheckBeaconHeal(const FVector& ShipUePos)
 		if (FVector::DistSquared(ShipUePos, Beacon.CenterUeCm) <= RadiusSq)
 		{
 			Beacon.CooldownRemaining = BeaconCooldownSec;
-			if (USpaceArenaAudioSubsystem* Audio = USpaceArenaAudioSubsystem::Get(this))
-			{
-				Audio->PlayBeaconHeal(GetWorld());
-			}
 			return true;
 		}
 	}
@@ -810,13 +701,7 @@ void ASpaceArenaGameMode::SpawnCelestialBackdrop()
 	}
 }
 
-void ASpaceArenaGameMode::SpawnArenaLandmarks()
-{
-	SpawnLegacyLandmarks();
-	SpawnAsteroids();
-}
-
-void ASpaceArenaGameMode::SpawnLegacyLandmarks()
+void ASpaceArenaGameMode::SpawnAsteroidsFromObstacles()
 {
 	UWorld* World = GetWorld();
 	if (!World)
@@ -824,323 +709,38 @@ void ASpaceArenaGameMode::SpawnLegacyLandmarks()
 		return;
 	}
 
-	TSet<const AActor*> ExistingActors;
-	for (TActorIterator<AActor> It(World); It; ++It)
+	int32 RockIdx = 0;
+	for (const FPopgunObstacle& Obs : ServerObstacles)
 	{
-		ExistingActors.Add(*It);
-	}
-
-	SpawnStations();
-	SpawnOverdriveGates();
-	SpawnRepairBeacons();
-
-	// Remembered so the carriers layout can remove exactly the legacy station, gate and beacon actors
-	LegacyLandmarkActors.Reset();
-	for (TActorIterator<AActor> It(World); It; ++It)
-	{
-		if (!ExistingActors.Contains(*It))
-		{
-			LegacyLandmarkActors.Add(*It);
-		}
-	}
-}
-
-void ASpaceArenaGameMode::SpawnStations()
-{
-	UWorld* World = GetWorld();
-	const USpaceArenaVisualAssets* Assets = GetDefault<USpaceArenaVisualAssets>();
-	if (!World || !Assets || !Assets->PlaneMesh)
-	{
-		return;
-	}
-
-	UStaticMesh* RoundHangar = USpaceArenaVisualAssets::LoadArenaStaticMesh(TEXT("hangar_roundGlass"));
-	UStaticMesh* LargeHangar = USpaceArenaVisualAssets::LoadArenaStaticMesh(TEXT("hangar_largeA"));
-	UStaticMesh* Structure = USpaceArenaVisualAssets::LoadArenaStaticMesh(TEXT("structure_detailed"));
-	UStaticMesh* Turret = USpaceArenaVisualAssets::LoadArenaStaticMesh(TEXT("turret_double"));
-	UStaticMesh* Dish = USpaceArenaVisualAssets::LoadArenaStaticMesh(TEXT("satelliteDish_large"));
-
-	// 1) North Orbital Relay Station (Vanguard Command) at Godot (0, 180, -1850)
-	if (AActor* NorthStation = SpawnRootedActor(World, USpaceArenaVisualAssets::ServerPosToUe(0.0, 180.0, -1850.0)))
-	{
-		USceneComponent* Root = NorthStation->GetRootComponent();
-		AttachArenaMesh(NorthStation, Root, RoundHangar, FVector(0.0, -18.0, 0.0), FVector(26.0));
-		AttachArenaMesh(NorthStation, Root, LargeHangar, FVector(-62.0, -12.0, 0.0), FVector(22.0), 0.0, 90.0, 0.0);
-		AttachArenaMesh(NorthStation, Root, LargeHangar, FVector(62.0, -12.0, 0.0), FVector(22.0), 0.0, -90.0, 0.0);
-		AttachArenaMesh(NorthStation, Root, Structure, FVector(0.0, 16.0, 0.0), FVector(22.0));
-		AttachArenaMesh(NorthStation, Root, Turret, FVector(-44.0, 8.0, 20.0), FVector(18.0));
-		AttachArenaMesh(NorthStation, Root, Turret, FVector(44.0, 8.0, 20.0), FVector(18.0));
-
-		if (UStaticMeshComponent* DishComp = AttachArenaMesh(NorthStation, Root, Dish, FVector(0.0, 38.0, 0.0), FVector(24.0)))
-		{
-			RotatingProps.Add({ DishComp, FVector::UpVector, 10.5f });
-		}
-
-		if (UMaterialInstanceDynamic* HaloMat = USpaceArenaVisualAssets::CreateHollowRingMaterial(
-				NorthStation,
-				FLinearColor(0.20f, 0.88f, 1.0f),
-				4.5f,
-				0.78f,
-				0.84f,
-				0.98f,
-				0.76f,
-				0.0f,
-				0.025f))
-		{
-			if (UStaticMeshComponent* Halo = AttachArenaMesh(
-					NorthStation,
-					Root,
-					Assets->PlaneMesh,
-					FVector(0.0, 0.0, 0.0),
-					FVector(155.0, 155.0, 1.0),
-					0.0,
-					0.0,
-					0.0,
-					HaloMat,
-					false))
-			{
-				RotatingProps.Add({ Halo, FVector::UpVector, 6.0f });
-			}
-		}
-
-		AttachPointLight(NorthStation, Root, FVector(0.0, 42.0, 25.0), FLinearColor(0.28f, 0.85f, 1.0f), 14.0f, 32000.0f);
-	}
-
-	// 2) South Deep Space Research Outpost (Syndicate) at Godot (120, -160, 1780)
-	if (AActor* SouthOutpost = SpawnRootedActor(World, USpaceArenaVisualAssets::ServerPosToUe(120.0, -160.0, 1780.0)))
-	{
-		USceneComponent* Root = SouthOutpost->GetRootComponent();
-		AttachArenaMesh(SouthOutpost, Root, RoundHangar, FVector(0.0, -16.0, 0.0), FVector(23.0), 0.0, 180.0, 0.0);
-		AttachArenaMesh(SouthOutpost, Root, Structure, FVector(0.0, 16.0, 0.0), FVector(20.0), 0.0, 45.0, 0.0);
-		AttachArenaMesh(SouthOutpost, Root, Turret, FVector(-30.0, 4.0, -18.0), FVector(16.0), 0.0, 180.0, 0.0);
-		AttachArenaMesh(SouthOutpost, Root, Turret, FVector(30.0, 4.0, -18.0), FVector(16.0), 0.0, 180.0, 0.0);
-
-		if (UStaticMeshComponent* DishComp = AttachArenaMesh(SouthOutpost, Root, Dish, FVector(0.0, 36.0, 0.0), FVector(22.0)))
-		{
-			RotatingProps.Add({ DishComp, FVector::UpVector, -10.5f });
-		}
-
-		if (UMaterialInstanceDynamic* HaloMat = USpaceArenaVisualAssets::CreateHollowRingMaterial(
-				SouthOutpost,
-				FLinearColor(1.0f, 0.42f, 0.14f),
-				4.5f,
-				0.78f,
-				0.84f,
-				0.98f,
-				0.76f,
-				0.0f,
-				0.025f))
-		{
-			if (UStaticMeshComponent* Halo = AttachArenaMesh(
-					SouthOutpost,
-					Root,
-					Assets->PlaneMesh,
-					FVector(0.0, 0.0, 0.0),
-					FVector(125.0, 125.0, 1.0),
-					0.0,
-					0.0,
-					0.0,
-					HaloMat,
-					false))
-			{
-				RotatingProps.Add({ Halo, FVector::UpVector, -7.0f });
-			}
-		}
-
-		AttachPointLight(SouthOutpost, Root, FVector(0.0, 38.0, -24.0), FLinearColor(1.0f, 0.55f, 0.20f), 14.0f, 32000.0f);
-	}
-}
-
-void ASpaceArenaGameMode::SpawnOverdriveGates()
-{
-	UWorld* World = GetWorld();
-	const USpaceArenaVisualAssets* Assets = GetDefault<USpaceArenaVisualAssets>();
-	if (!World || !Assets || !Assets->PlaneMesh)
-	{
-		return;
-	}
-
-	UStaticMesh* GateMesh = USpaceArenaVisualAssets::LoadArenaStaticMesh(TEXT("gate_complex"));
-	Gates.Empty();
-	Gates.Reserve(5);
-
-	for (const double LaneZ : GateLaneZGodotM)
-	{
-		const FVector CenterUe = USpaceArenaVisualAssets::ServerPosToUe(GateLaneXGodotM, GateLaneYGodotM, LaneZ);
-		AActor* GateActor = SpawnRootedActor(World, CenterUe);
-		if (!GateActor || !GateActor->GetRootComponent())
+		if (Obs.Kind != 1)
 		{
 			continue;
 		}
-		USceneComponent* Root = GateActor->GetRootComponent();
 
-		// Gate arch + mirrored side framing
-		AttachArenaMesh(GateActor, Root, GateMesh, FVector(0.0, -15.0, 0.0), FVector(30.0));
-		AttachArenaMesh(GateActor, Root, GateMesh, FVector(0.0, -15.0, 0.0), FVector(30.0), 0.0, 180.0, 0.0);
-
-		UMaterialInstanceDynamic* PortalMat = USpaceArenaVisualAssets::CreateHollowRingMaterial(
-			GateActor,
-			FLinearColor(0.18f, 0.92f, 1.0f),
-			5.5f,
-			0.88f,
-			0.72f,
-			0.96f,
-			0.76f,
-			0.0f,
-			0.03f
-		);
-
-		// Upright portal ring facing along UE +X (Godot -Z jump lane direction)
-		if (UStaticMeshComponent* Portal = NewObject<UStaticMeshComponent>(GateActor))
-		{
-			Portal->SetMobility(EComponentMobility::Movable);
-			Portal->SetStaticMesh(Assets->PlaneMesh);
-			Portal->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-			Portal->SetCastShadow(false);
-			Portal->SetRelativeLocation(FVector::ZeroVector);
-			Portal->SetRelativeRotation(FRotator(90.0, 0.0, 0.0));
-			Portal->SetRelativeScale3D(FVector(31.0, 31.0, 1.0));
-			if (PortalMat)
-			{
-				Portal->SetMaterial(0, PortalMat);
-			}
-			Portal->SetupAttachment(Root);
-			Portal->RegisterComponent();
-		}
-
-		UPointLightComponent* Light = AttachPointLight(
-			GateActor,
-			Root,
-			FVector(0.0, 2.0, 0.0),
-			FLinearColor(0.20f, 0.90f, 1.0f),
-			12.0f,
-			16000.0f
-		);
-
-		FGateState State;
-		State.CenterUeCm = CenterUe;
-		State.ForwardUe = USpaceArenaVisualAssets::ServerDirToUe(0.0, 0.0, -1.0).GetSafeNormal();
-		State.CooldownRemaining = 0.0f;
-		State.PortalMaterial = PortalMat;
-		State.PointLight = Light;
-		Gates.Add(State);
-	}
-}
-
-void ASpaceArenaGameMode::SpawnRepairBeacons()
-{
-	UWorld* World = GetWorld();
-	const USpaceArenaVisualAssets* Assets = GetDefault<USpaceArenaVisualAssets>();
-	if (!World || !Assets || !Assets->SphereMesh || !Assets->PlaneMesh)
-	{
-		return;
-	}
-
-	UStaticMesh* GenMesh = USpaceArenaVisualAssets::LoadArenaStaticMesh(TEXT("machine_generatorLarge"));
-	UStaticMesh* DishMesh = USpaceArenaVisualAssets::LoadArenaStaticMesh(TEXT("satelliteDish_large"));
-
-	Beacons.Empty();
-	Beacons.Reserve(3);
-
-	for (const FVector& PosGodotM : BeaconPositionsGodotM)
-	{
-		const FVector CenterUe = USpaceArenaVisualAssets::ServerPosToUe(PosGodotM);
-		AActor* BeaconActor = SpawnRootedActor(World, CenterUe);
-		if (!BeaconActor || !BeaconActor->GetRootComponent())
-		{
-			continue;
-		}
-		USceneComponent* Root = BeaconActor->GetRootComponent();
-
-		AttachArenaMesh(BeaconActor, Root, GenMesh, FVector(0.0, -5.0, 0.0), FVector(14.0));
-		if (UStaticMeshComponent* DishComp = AttachArenaMesh(BeaconActor, Root, DishMesh, FVector(0.0, 5.0, 0.0), FVector(10.0)))
-		{
-			RotatingProps.Add({ DishComp, FVector::UpVector, 32.0f });
-		}
-
-		UMaterialInstanceDynamic* CoreMat = USpaceArenaVisualAssets::CreateUnlitEmissiveMaterial(
-			BeaconActor,
-			FLinearColor(0.15f, 1.0f, 0.45f),
-			6.0f
-		);
-		AttachArenaMesh(BeaconActor, Root, Assets->SphereMesh, FVector(0.0, 14.0, 0.0), FVector(8.0), 0.0, 0.0, 0.0, CoreMat, false);
-
-		UMaterialInstanceDynamic* RingMat = USpaceArenaVisualAssets::CreateHollowRingMaterial(
-			BeaconActor,
-			FLinearColor(0.15f, 1.0f, 0.45f),
-			5.0f,
-			0.82f,
-			0.78f,
-			0.98f,
-			0.76f,
-			0.0f,
-			0.03f
-		);
-		if (UStaticMeshComponent* RingComp = AttachArenaMesh(
-				BeaconActor,
-				Root,
-				Assets->PlaneMesh,
-				FVector(0.0, 14.0, 0.0),
-				FVector(28.0, 28.0, 1.0),
-				0.0,
-				0.0,
-				0.0,
-				RingMat,
-				false))
-		{
-			RotatingProps.Add({ RingComp, FVector::UpVector, -18.0f });
-		}
-
-		UPointLightComponent* Light = AttachPointLight(
-			BeaconActor,
-			Root,
-			FVector(0.0, 14.0, 0.0),
-			FLinearColor(0.15f, 1.0f, 0.45f),
-			11.0f,
-			15000.0f
-		);
-
-		FBeaconState State;
-		State.CenterUeCm = CenterUe;
-		State.CooldownRemaining = 0.0f;
-		State.CoreMaterial = CoreMat;
-		State.RingMaterial = RingMat;
-		State.PointLight = Light;
-		Beacons.Add(State);
-	}
-}
-
-void ASpaceArenaGameMode::SpawnAsteroids()
-{
-	UWorld* World = GetWorld();
-	if (!World)
-	{
-		return;
-	}
-
-	for (int32 Idx = 0; Idx < 16; ++Idx)
-	{
-		const FAsteroidDef& Def = AsteroidDefs[Idx];
-		UStaticMesh* RockMesh = USpaceArenaVisualAssets::LoadArenaStaticMesh(Def.MeshName);
+		const TCHAR* MeshName = AsteroidMeshNames[RockIdx % UE_ARRAY_COUNT(AsteroidMeshNames)];
+		UStaticMesh* RockMesh = USpaceArenaVisualAssets::LoadArenaStaticMesh(MeshName);
 		if (!RockMesh)
 		{
+			++RockIdx;
 			continue;
 		}
 
-		FRandomStream Rng(42421337 + Idx * 7919);
+		FRandomStream Rng(42421337 + RockIdx * 7919);
 		const FRotator InitialRot(
 			Rng.FRandRange(0.0f, 360.0f),
 			Rng.FRandRange(0.0f, 360.0f),
 			Rng.FRandRange(0.0f, 360.0f)
 		);
-		const FVector CenterUe = USpaceArenaVisualAssets::ServerPosToUe(Def.PosGodotM);
-		AActor* RockActor = SpawnRootedActor(World, CenterUe, InitialRot);
+		AActor* RockActor = SpawnRootedActor(World, Obs.PositionCm, InitialRot);
 		if (!RockActor || !RockActor->GetRootComponent())
 		{
+			++RockIdx;
 			continue;
 		}
+		AsteroidActors.Add(RockActor);
 
-		const float Scale = Def.RadiusM / 0.42f;
+		const float RadiusM = Obs.RadiusCm / 100.0f;
+		const float Scale = RadiusM / 0.42f;
 		UStaticMeshComponent* RockComp = NewObject<UStaticMeshComponent>(RockActor);
 		RockComp->SetMobility(EComponentMobility::Movable);
 		RockComp->SetStaticMesh(RockMesh);
@@ -1166,6 +766,7 @@ void ASpaceArenaGameMode::SpawnAsteroids()
 		const FVector SpinAxis = SampleUnitSphere(Rng).GetSafeNormal();
 		const float SpinDegPerSec = Rng.FRandRange(4.0f, 14.0f);
 		RotatingProps.Add({ RockActor->GetRootComponent(), SpinAxis, SpinDegPerSec });
+		++RockIdx;
 	}
 }
 
@@ -1240,40 +841,40 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 
 bool FSpaceArenaFixedAsteroidInvariantsTest::RunTest(const FString& Parameters)
 {
-	// Verify all 16 fixed AsteroidDefs preserve exact server obstacle centers, radii, and visual scale contract.
-	constexpr int32 ExpectedCount = 16;
-	TestEqual(TEXT("AsteroidDefs count remains 16"), static_cast<int32>(UE_ARRAY_COUNT(AsteroidDefs)), ExpectedCount);
-
-	const TArray<FPopgunObstacle> ServerObstacles = UPopgunBlueprintLibrary::GetSpaceObstacles();
-	TestTrue(TEXT("Server obstacle catalog is available and covers all 16 asteroids"), ServerObstacles.Num() >= ExpectedCount);
-
-	int32 MatchedCount = 0;
-	for (int32 Idx = 0; Idx < ExpectedCount; ++Idx)
+	const SpaceArenaAssault::FScopedTestMapClient MapScope;
+	TestTrue(TEXT("Test client loads maps/carriers.toml"), MapScope.bMapLoaded);
+	if (!MapScope.bMapLoaded)
 	{
-		const FAsteroidDef& Def = AsteroidDefs[Idx];
-		TestTrue(TEXT("Asteroid radius is positive"), Def.RadiusM > 0.0f);
-		TestNotNull(TEXT("Asteroid mesh name is non-null"), Def.MeshName);
-
-		const float ExpectedVisualScale = Def.RadiusM / 0.42f;
-		TestTrue(TEXT("Visual scale preserves RadiusM / 0.42f formula"), ExpectedVisualScale > 50.0f);
-
-		const FVector DefUeCm = USpaceArenaVisualAssets::ServerPosToUe(Def.PosGodotM);
-		const float ExpectedRadiusCm = Def.RadiusM * 100.0f;
-		bool bFoundMatch = false;
-		for (const FPopgunObstacle& Obs : ServerObstacles)
-		{
-			if (Obs.PositionCm.Equals(DefUeCm, 1.0) && FMath::IsNearlyEqual(Obs.RadiusCm, ExpectedRadiusCm, 50.0f))
-			{
-				bFoundMatch = true;
-				break;
-			}
-		}
-		if (bFoundMatch)
-		{
-			++MatchedCount;
-		}
+		return false;
 	}
-	TestEqual(TEXT("All 16 AsteroidDefs align with server space obstacles"), MatchedCount, ExpectedCount);
+
+	const FPopgunNativeApi& Api = FPopgunNativeApi::Get();
+	TestTrue(TEXT("space_obstacles FFI bound"), Api.space_obstacles != nullptr);
+	if (!Api.space_obstacles)
+	{
+		return false;
+	}
+
+	const uint32 Count = Api.space_obstacles(MapScope.Client, nullptr, 0);
+	TestTrue(TEXT("Map obstacle count is valid and non-zero"), Count != UINT32_MAX && Count >= 16u);
+	TArray<PopgunObstacle> Raw;
+	Raw.SetNumZeroed(Count);
+	const uint32 Written = Api.space_obstacles(MapScope.Client, Raw.GetData(), Count);
+	TestEqual(TEXT("Written obstacle count matches"), Written, Count);
+
+	int32 AsteroidCount = 0;
+	for (const PopgunObstacle& Obs : Raw)
+	{
+		if (Obs.kind != 1u)
+		{
+			continue;
+		}
+		++AsteroidCount;
+		TestTrue(TEXT("Asteroid radius is positive"), Obs.radius > 0.0f);
+		const float ExpectedVisualScale = Obs.radius / 0.42f;
+		TestTrue(TEXT("Visual scale preserves RadiusM / 0.42f formula"), ExpectedVisualScale > 50.0f);
+	}
+	TestEqual(TEXT("Carriers map contains 16 asteroid obstacles"), AsteroidCount, 16);
 
 	// Verify rock local pivot/radius vs server collision contract (max radius 0.42 m centered -> 42 cm local bounds)
 	const FBoxSphereBounds ValidRockBounds(FVector(0.5, -0.4, 0.3), FVector(38.0, 36.0, 35.0), 41.5);

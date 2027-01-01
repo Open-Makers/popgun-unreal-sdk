@@ -9,10 +9,16 @@
 #include "GameFramework/PlayerController.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Misc/AutomationTest.h"
+#include "Misc/FileHelper.h"
 #include "Misc/PackageName.h"
+#include "Misc/Paths.h"
 #include "PopgunBlueprintLibrary.h"
 #include "PopgunClientComponent.h"
+#include "PopgunNativeApi.h"
+#include "popgun_coords_math.h"
+#include "SpaceArenaAudio.h"
 #include "SpaceArenaCarrierAssault.h"
+#include "SpaceArenaCarrierBatteries.h"
 #include "SpaceArenaPawn.h"
 #include "SpaceArenaVisuals.h"
 
@@ -22,10 +28,7 @@ DEFINE_LOG_CATEGORY_STATIC(LogSpaceArenaCarriers, Log, All);
 // Hull profile numbers come from the hero_{aurora,bastion}7.py artwork (Blender metres).
 namespace SpaceArenaCarriers
 {
-	const TCHAR* const MapName = TEXT("carriers");
-	// FNV-1a 64 of "popgun-space/carriers/v7"; older servers send the name with hash 0 and stay on the legacy layout
 	constexpr float HangarFillIntensity = 5.8f;
-	constexpr uint64 MapHash = 0xcbdf14d948f4d797ULL;
 
 	FTransform AuroraTransform()
 	{
@@ -151,47 +154,6 @@ namespace SpaceArenaCarriers
 		return Profile;
 	}
 
-	// Same sphere chains as the Rust server (UE local metres); legacy station spheres are dropped on this map
-	TArray<FPopgunObstacle> BuildCarrierObstacles()
-	{
-		TArray<FPopgunObstacle> Out;
-		const FTransform Aurora = AuroraTransform();
-		const FTransform Bastion = BastionTransform();
-		auto Add = [&Out](const FTransform& Hull, double X, double Y, double Z, double RadiusM)
-		{
-			FPopgunObstacle Obs;
-			Obs.PositionCm = Hull.TransformPosition(FVector(X, Y, Z) * 100.0);
-			Obs.RadiusCm = static_cast<float>(RadiusM * 100.0);
-			Obs.Kind = 0;
-			Out.Add(Obs);
-		};
-		// Order matches the server: Aurora grid, Aurora caps, Bastion chain, Bastion caps
-		for (int32 X = -1200; X <= 1200; X += 150)
-		{
-			for (const int32 Y : { -150, 0, 150 })
-			{
-				Add(Aurora, X, Y, -48.0, 107.0);
-			}
-		}
-		Add(Aurora, -1250.0, 0.0, -48.0, 100.0);
-		Add(Aurora, 1300.0, 0.0, -48.0, 100.0);
-		for (int32 X = -1200; X <= 1200; X += 150)
-		{
-			Add(Bastion, X, 0.0, 0.0, 125.0);
-		}
-		Add(Bastion, -1255.0, 0.0, 0.0, 125.0);
-		Add(Bastion, 1275.0, 0.0, 0.0, 125.0);
-		return Out;
-	}
-
-	// Same filter as the server: keep non-station obstacles larger than 10 m (drops stations and gate pylons)
-	TArray<FPopgunObstacle> ComposeCarrierObstacles(TArray<FPopgunObstacle> Legacy)
-	{
-		Legacy.RemoveAll([](const FPopgunObstacle& Obs) { return Obs.Kind == 0 || Obs.RadiusCm <= 1000.0f; });
-		Legacy.Append(BuildCarrierObstacles());
-		return Legacy;
-	}
-
 	uint32 HashMix(uint32 X)
 	{
 		X ^= X >> 16;
@@ -220,59 +182,6 @@ namespace SpaceArenaCarriers
 	constexpr int32 FlashPoolSize = 40;
 	constexpr float FirePuffGrowthRate = 5.0f;
 	constexpr float SmokePuffGrowthRate = 1.6f;
-	constexpr double CrossfireBackfillSec = 4.5;
-
-	// Blender right-handed metres -> Unreal left-handed cm (Y flips)
-	FVector BlenderToLocalCm(double X, double Y, double Z)
-	{
-		return FVector(X, -Y, Z) * 100.0;
-	}
-
-	struct FCarrierShot
-	{
-		double FireSec = 0.0;
-		float FlightSec = 2.8f;
-		FVector Start = FVector::ZeroVector;
-		FVector End = FVector::ZeroVector;
-		FVector TargetNormal = FVector::UpVector;
-		FLinearColor Color = FLinearColor::White;
-		float TracerLengthCm = 6000.0f;
-		float TracerWidthCm = 320.0f;
-		float FlashRadiusCm = 1200.0f;
-		float ImpactScale = 1.0f;
-		uint32 ImpactSeed = 0;
-		bool bBastion = false;
-		bool bShieldHit = true;
-	};
-
-	struct FCarrierBattery
-	{
-		bool bBastion = false;
-		TArray<TArray<FVector>> Groups;
-		double Period = 7.6;
-		double Phase = 0.0;
-		int32 Rounds = 1;
-		double RoundGap = 0.35;
-		double GroupStagger = 0.28;
-		double BarrelStagger = 0.09;
-		float SpeedCmPerSec = 300000.0f;
-		float TracerLengthCm = 6000.0f;
-		float TracerWidthCm = 320.0f;
-		float FlashRadiusCm = 1200.0f;
-		float ImpactScale = 1.0f;
-		FLinearColor Color = FLinearColor(0.30f, 0.85f, 1.0f);
-		uint32 Salt = 0;
-	};
-
-	struct FCrossfireGate
-	{
-		bool bRoundFrozen = false;
-		bool bMatchOver = false;
-		bool bCoreAlive[3] = { true, true, true };
-		bool bShieldsUp[3] = { true, true, true };
-		int32 TurretAlive[3] = { 0, 0, 0 };
-		int32 TurretTotal[3] = { 0, 0, 0 };
-	};
 
 	struct FCarrierClock
 	{
@@ -312,89 +221,6 @@ namespace SpaceArenaCarriers
 		return Clock.NowSec;
 	}
 
-	TArray<FVector> TurretMuzzlesCm(double Cx, double Cy, double Cz, int32 Barrels, double PitchDeg, double BarrelLengthM)
-	{
-		TArray<FVector> Out;
-		const double Rad = FMath::DegreesToRadians(PitchDeg);
-		const double Spacing = Barrels == 3 ? 3.5 : 3.2;
-		for (int32 Idx = 0; Idx < Barrels; ++Idx)
-		{
-			const double Off = (Idx - (Barrels - 1) * 0.5) * Spacing;
-			Out.Add(BlenderToLocalCm(
-				Cx + Off,
-				Cy - BarrelLengthM * FMath::Cos(Rad),
-				Cz + 2.5 + BarrelLengthM * FMath::Sin(Rad)));
-		}
-		return Out;
-	}
-
-	TArray<FVector> AuroraFlankGroup(double X, double Z)
-	{
-		const double Width = AuroraHull().Sample(X).HalfWidth;
-		return TurretMuzzlesCm(X, -(Width + 8.0), Z, 2, 18.0, 20.0);
-	}
-
-	TArray<FVector> AuroraDeckGroup(double X, double Side)
-	{
-		const FHullStation S = AuroraHull().Sample(X);
-		return TurretMuzzlesCm(X, S.HalfWidth * Side, S.CenterZ + S.TopHeight + 6.0, 2, 22.0, 22.0);
-	}
-
-	// Moderate ambient crossfire across the 8 km gap (~3.0 km/s Aurora, ~2.4 km/s Bastion)
-	const TArray<FCarrierBattery>& BuildBatteries()
-	{
-		static const TArray<FCarrierBattery> Batteries = []()
-		{
-			TArray<FCarrierBattery> Out;
-			const FLinearColor AuroraColor(0.32f, 0.86f, 1.0f);
-			const FLinearColor BastionColor(1.0f, 0.44f, 0.14f);
-
-			auto AddAurora = [&](double Phase, uint32 Salt, TArray<TArray<FVector>> Groups)
-			{
-				FCarrierBattery Bat;
-				Bat.bBastion = false;
-				Bat.Groups = MoveTemp(Groups);
-				Bat.Period = 7.6;
-				Bat.Phase = Phase;
-				Bat.Rounds = 1;
-				Bat.GroupStagger = 0.30;
-				Bat.BarrelStagger = 0.10;
-				Bat.SpeedCmPerSec = 300000.0f;
-				Bat.TracerLengthCm = 6200.0f;
-				Bat.TracerWidthCm = 320.0f;
-				Bat.FlashRadiusCm = 1200.0f;
-				Bat.ImpactScale = 0.90f;
-				Bat.Color = AuroraColor;
-				Bat.Salt = Salt;
-				Out.Add(MoveTemp(Bat));
-			};
-			AddAurora(0.4, 11u, { AuroraFlankGroup(860.0, 10.0), AuroraDeckGroup(520.0, -0.35) });
-			AddAurora(4.2, 23u, { AuroraFlankGroup(-60.0, 10.0), AuroraDeckGroup(-560.0, -0.62) });
-
-			FCarrierBattery Heavy;
-			Heavy.bBastion = true;
-			Heavy.Period = 6.2;
-			Heavy.Phase = 2.1;
-			Heavy.Rounds = 1;
-			Heavy.GroupStagger = 0.42;
-			Heavy.SpeedCmPerSec = 240000.0f;
-			Heavy.TracerLengthCm = 8200.0f;
-			Heavy.TracerWidthCm = 480.0f;
-			Heavy.FlashRadiusCm = 1800.0f;
-			Heavy.ImpactScale = 1.25f;
-			Heavy.Color = BastionColor;
-			Heavy.Salt = 37u;
-			for (const double X : { -390.0, -335.0, -280.0 })
-			{
-				const double Width = BastionHull().Sample(X).HalfWidth;
-				Heavy.Groups.Add({ BlenderToLocalCm(X, Width + 48.0, 3.0) });
-			}
-			Out.Add(MoveTemp(Heavy));
-			return Out;
-		}();
-		return Batteries;
-	}
-
 	// Impact point on the target carrier's facing flank (Aurora +Y, Bastion -Y)
 	FVector FlankTargetLocalCm(bool bTargetIsBastion, uint32 Index)
 	{
@@ -407,85 +233,6 @@ namespace SpaceArenaCarriers
 		const double ZFrac = static_cast<double>((Mix >> 16) & 0xffffu) / 65535.0;
 		const double Z = S.CenterZ + FMath::Lerp(-S.BottomHeight * 0.55, S.TopHeight * 0.7, ZFrac);
 		return FVector(X, bTargetIsBastion ? -S.HalfWidth : S.HalfWidth, Z) * 100.0;
-	}
-
-	// Collects deterministic crossfire shots whose fire time lies in (FromSec, ToSec]
-	void CollectBatteryShots(
-		const FCarrierBattery& Battery,
-		const FTransform& OwnXf,
-		const FTransform& EnemyXf,
-		double FromSec,
-		double ToSec,
-		const FCrossfireGate& Gate,
-		TArray<FCarrierShot>& Out
-	)
-	{
-		if (ToSec <= FromSec || Gate.bRoundFrozen || Gate.bMatchOver)
-		{
-			return;
-		}
-		const int32 ShooterTeam = Battery.bBastion ? 2 : 1;
-		const int32 TargetTeam = Battery.bBastion ? 1 : 2;
-		if (!Gate.bCoreAlive[ShooterTeam])
-		{
-			return;
-		}
-		const bool bTargetShieldsUp = Gate.bShieldsUp[TargetTeam];
-		const int32 FirstCycle = FMath::Max(0, FMath::FloorToInt((FromSec - Battery.Phase) / Battery.Period) - 1);
-		const int32 LastCycle = FMath::FloorToInt((ToSec - Battery.Phase) / Battery.Period);
-		const FVector TargetNormalWorld = EnemyXf.TransformVectorNoScale(FVector(0.0, Battery.bBastion ? 1.0 : -1.0, 0.0)).GetSafeNormal();
-		for (int32 Cycle = FirstCycle; Cycle <= LastCycle; ++Cycle)
-		{
-			const double CycleStart = Battery.Phase + Cycle * Battery.Period;
-			for (int32 Group = 0; Group < Battery.Groups.Num(); ++Group)
-			{
-				const TArray<FVector>& Muzzles = Battery.Groups[Group];
-				for (int32 Round = 0; Round < Battery.Rounds; ++Round)
-				{
-					for (int32 Barrel = 0; Barrel < Muzzles.Num(); ++Barrel)
-					{
-						const double FireSec = CycleStart + Group * Battery.GroupStagger + Round * Battery.RoundGap + Barrel * Battery.BarrelStagger;
-						if (FireSec <= FromSec || FireSec > ToSec)
-						{
-							continue;
-						}
-						const uint32 Key = (static_cast<uint32>(Cycle) << 8) ^ (static_cast<uint32>(Group) << 4)
-							^ (static_cast<uint32>(Round) << 2) ^ static_cast<uint32>(Barrel) ^ Battery.Salt;
-						const uint32 ImpactSeed = HashMix(Key ^ 0x9e3779b9u);
-						if (Gate.TurretTotal[ShooterTeam] > 0)
-						{
-							if (Gate.TurretAlive[ShooterTeam] <= 0
-								|| static_cast<int32>(ImpactSeed % static_cast<uint32>(Gate.TurretTotal[ShooterTeam])) >= Gate.TurretAlive[ShooterTeam])
-							{
-								continue;
-							}
-						}
-						FVector TargetLocal = FlankTargetLocalCm(!Battery.bBastion, Key);
-						if (bTargetShieldsUp)
-						{
-							TargetLocal.Y += (TargetLocal.Y >= 0.0 ? 1.0 : -1.0) * 2800.0;
-						}
-						const FVector Start = OwnXf.TransformPosition(Muzzles[Barrel]);
-						const FVector End = EnemyXf.TransformPosition(TargetLocal);
-						FCarrierShot Shot;
-						Shot.FireSec = FireSec;
-						Shot.FlightSec = FMath::Max(0.25f, static_cast<float>(FVector::Dist(Start, End)) / Battery.SpeedCmPerSec);
-						Shot.Start = Start;
-						Shot.End = End;
-						Shot.TargetNormal = TargetNormalWorld;
-						Shot.Color = Battery.Color;
-						Shot.TracerLengthCm = Battery.TracerLengthCm;
-						Shot.TracerWidthCm = Battery.TracerWidthCm;
-						Shot.FlashRadiusCm = Battery.FlashRadiusCm;
-						Shot.ImpactScale = Battery.ImpactScale;
-						Shot.ImpactSeed = ImpactSeed;
-						Shot.bBastion = Battery.bBastion;
-						Shot.bShieldHit = bTargetShieldsUp;
-						Out.Add(Shot);
-					}
-				}
-			}
-		}
 	}
 
 	// Dim close-range impact flashes so nearby explosions do not blind the pilot (30 m -> 0.15, 150 m+ -> 1.0)
@@ -521,11 +268,14 @@ namespace SpaceArenaCarriers
 	{
 		TWeakObjectPtr<UStaticMeshComponent> Component;
 		TWeakObjectPtr<UMaterialInstanceDynamic> Material;
+		TWeakObjectPtr<USceneComponent> MuzzleSocket;
 		bool bActive = false;
 		double StartSec = 0.0;
-		float DurationSec = 0.16f;
+		float DurationSec = 0.09f;
 		FVector Location = FVector::ZeroVector;
-		float RadiusCm = 1200.0f;
+		FVector Forward = FVector::ForwardVector;
+		float LengthCm = 700.0f;
+		float RadiusCm = 300.0f;
 		FLinearColor Color = FLinearColor::White;
 	};
 
@@ -620,8 +370,11 @@ struct FCarrierBattleState
 	TWeakObjectPtr<UStaticMeshComponent> HullMesh[3];
 	TWeakObjectPtr<UMaterialInstanceDynamic> ShieldOverlayMat[3];
 	float ShieldOverlayIntensity[3] = { 0.0f, 1.0f, 1.0f };
-	float ShieldOverlayPulse[3] = { 0.0f, 0.0f, 0.0f };
+	float ShieldOverlayHitPulse[3] = { 0.0f, 0.0f, 0.0f };
+	FVector ShieldHitPosLocal[3] = { FVector::ZeroVector, FVector::ZeroVector, FVector::ZeroVector };
+	double LastCrossfireShieldPulseSec[3] = { -100.0, -100.0, -100.0 };
 	bool bShieldOverlayApplied[3] = { false, false, false };
+	TArray<SpaceArenaCarriers::FCarrierTurretState> Batteries;
 	TArray<SpaceArenaCarriers::FTracerFx> Tracers;
 	TArray<SpaceArenaCarriers::FFlashFx> Flashes;
 	TArray<SpaceArenaCarriers::FImpactFx> Rings;
@@ -634,7 +387,6 @@ struct FCarrierBattleState
 	TArray<SpaceArenaCarriers::FHangarFieldFx> HangarFields;
 	TArray<SpaceArenaCarriers::FCarrierShot> ShotScratch;
 	SpaceArenaCarriers::FCarrierClock Clock;
-	double LastProcessedSec = -1.0;
 	double LocalEffectSec = 0.0;
 };
 
@@ -875,19 +627,39 @@ namespace SpaceArenaCarriers
 			Burst.bActive = false;
 		}
 		State.Clock = FCarrierClock();
-		State.LastProcessedSec = -1.0;
+		ResetCarrierBatteries(State.Batteries);
 		for (int32 Team = 1; Team <= 2; ++Team)
 		{
-			State.ShieldOverlayPulse[Team] = 0.0f;
+			State.ShieldOverlayHitPulse[Team] = 0.0f;
+			State.LastCrossfireShieldPulseSec[Team] = -100.0;
 		}
 	}
 
-	void PulseShieldOverlayAt(FCarrierBattleState& State, const FVector& PosCm)
+	void PulseShieldOverlayAt(FCarrierBattleState& State, const FVector& PosCm, bool bFromCrossfire, double NowSec)
 	{
 		const double DistAuroraSq = FVector::DistSquared(PosCm, AuroraTransform().GetLocation());
 		const double DistBastionSq = FVector::DistSquared(PosCm, BastionTransform().GetLocation());
 		const int32 Team = (DistAuroraSq <= DistBastionSq) ? 1 : 2;
-		State.ShieldOverlayPulse[Team] = 1.0f;
+
+		float Amplitude = 1.0f;
+		if (bFromCrossfire)
+		{
+			constexpr double CrossfireCooldownSec = 0.85;
+			constexpr float CrossfireAmplitude = 0.25f;
+			if (NowSec - State.LastCrossfireShieldPulseSec[Team] < CrossfireCooldownSec
+				|| State.ShieldOverlayHitPulse[Team] > CrossfireAmplitude)
+			{
+				return;
+			}
+			State.LastCrossfireShieldPulseSec[Team] = NowSec;
+			Amplitude = CrossfireAmplitude;
+		}
+
+		const FTransform HullXf = State.HullMesh[Team].IsValid()
+			? State.HullMesh[Team]->GetComponentTransform()
+			: (Team == 1 ? AuroraTransform() : BastionTransform());
+		State.ShieldHitPosLocal[Team] = HullXf.InverseTransformPosition(PosCm);
+		State.ShieldOverlayHitPulse[Team] = Amplitude;
 	}
 
 	// Oldest-first ring buffer: a free slot, else the slot with the smallest StartSec is recycled
@@ -973,7 +745,7 @@ namespace SpaceArenaCarriers
 	}
 
 	// Pooled spawner for the public SpawnCarrierSurfaceImpact entry point
-	void SpawnSurfaceImpact(FCarrierBattleState& State, const FVector& PosCm, const FVector& Normal, bool bShieldHit, float Scale, uint32 Seed, double NowSec)
+	void SpawnSurfaceImpact(FCarrierBattleState& State, const FVector& PosCm, const FVector& Normal, bool bShieldHit, float Scale, uint32 Seed, double NowSec, bool bFromCrossfire = false)
 	{
 		uint32 Rng = HashMix(Seed ^ 0x51ed270bu);
 		if (bShieldHit)
@@ -981,7 +753,7 @@ namespace SpaceArenaCarriers
 			const FLinearColor Cyan(0.45f, 0.8f, 1.0f);
 			StartImpactFx(State.Rings, PosCm, Normal, NowSec, FMath::Lerp(0.40f, 0.55f, NextRand(Rng)), 7000.0f * Scale, 0.0f, Cyan);
 			SpawnSparkStreaks(State, PosCm, Normal, NowSec, 3 + static_cast<int32>(NextRand(Rng) * 2.0f), 0.05f, 0.5f, Scale, Cyan, Rng);
-			PulseShieldOverlayAt(State, PosCm);
+			PulseShieldOverlayAt(State, PosCm, bFromCrossfire, NowSec);
 			return;
 		}
 
@@ -1134,16 +906,19 @@ namespace SpaceArenaCarriers
 		}
 	}
 
-	void StartFlash(FCarrierBattleState& State, const FVector& Location, double StartSec, float RadiusCm, const FLinearColor& Color)
+	void StartFlash(FCarrierBattleState& State, const FCarrierShot& Shot)
 	{
 		if (FFlashFx* Flash = AcquireSlot(State.Flashes))
 		{
 			Flash->bActive = true;
-			Flash->StartSec = StartSec;
-			Flash->DurationSec = 0.16f;
-			Flash->Location = Location;
-			Flash->RadiusCm = RadiusCm;
-			Flash->Color = Color;
+			Flash->StartSec = Shot.FireSec;
+			Flash->DurationSec = Shot.FlashDurationSec;
+			Flash->Location = Shot.Start;
+			Flash->Forward = (Shot.End - Shot.Start).GetSafeNormal(UE_SMALL_NUMBER, FVector::ForwardVector);
+			Flash->LengthCm = Shot.FlashLengthCm;
+			Flash->RadiusCm = Shot.FlashRadiusCm;
+			Flash->Color = Shot.Color;
+			Flash->MuzzleSocket = Shot.MuzzleSocket;
 		}
 	}
 
@@ -1166,7 +941,7 @@ namespace SpaceArenaCarriers
 				}
 				if (bArrived)
 				{
-					SpawnSurfaceImpact(State, Tracer.End, Tracer.TargetNormal, Tracer.bShieldHit, Tracer.ImpactScale, Tracer.ImpactSeed, ImpactNowSec);
+					SpawnSurfaceImpact(State, Tracer.End, Tracer.TargetNormal, Tracer.bShieldHit, Tracer.ImpactScale, Tracer.ImpactSeed, ImpactNowSec, /*bFromCrossfire=*/true);
 				}
 				continue;
 			}
@@ -1198,15 +973,24 @@ namespace SpaceArenaCarriers
 				continue;
 			}
 			const float Fade = FMath::Square(1.0f - T);
-			const float Dim = CameraFlashDimFactor(Flash.Location, CameraLoc);
+			FVector Pos = Flash.Location;
+			FVector Dir = Flash.Forward;
+			if (USceneComponent* Socket = Flash.MuzzleSocket.Get())
+			{
+				const FTransform MuzzleXf = Socket->GetComponentTransform();
+				Pos = MuzzleXf.GetLocation();
+				Dir = MuzzleXf.GetUnitAxis(EAxis::X);
+			}
+			const float Dim = CameraFlashDimFactor(Pos, CameraLoc);
+			const float Grow = 0.55f + 0.45f * T;
 			UStaticMeshComponent* Comp = Flash.Component.Get();
-			Comp->SetWorldLocation(Flash.Location);
-			Comp->SetWorldScale3D(FVector(Flash.RadiusCm * (0.45f + 0.55f * T) / 100.0f));
+			Comp->SetWorldLocationAndRotation(Pos + Dir * (Flash.LengthCm * 0.35f * Grow), FRotationMatrix::MakeFromX(Dir).ToQuat());
+			Comp->SetWorldScale3D(FVector(Flash.LengthCm * Grow / 100.0f, Flash.RadiusCm * Grow / 100.0f, Flash.RadiusCm * Grow / 100.0f));
 			Comp->SetVisibility(true);
 			if (UMaterialInstanceDynamic* Mat = Flash.Material.Get())
 			{
 				Mat->SetVectorParameterValue(TEXT("Color"), Flash.Color);
-				Mat->SetScalarParameterValue(TEXT("Intensity"), 2.2f * Fade * Dim);
+				Mat->SetScalarParameterValue(TEXT("Intensity"), 2.4f * Fade * Dim);
 			}
 		}
 	}
@@ -1223,7 +1007,7 @@ namespace SpaceArenaCarriers
 			}
 			const float TargetIntensity = FMath::Clamp(static_cast<float>(ShieldGenAlive[Team]) / 2.0f, 0.0f, 1.0f);
 			State.ShieldOverlayIntensity[Team] = FMath::FInterpTo(State.ShieldOverlayIntensity[Team], TargetIntensity, DeltaSeconds, 4.0f);
-			State.ShieldOverlayPulse[Team] = FMath::Max(0.0f, State.ShieldOverlayPulse[Team] - DeltaSeconds / 0.3f);
+			State.ShieldOverlayHitPulse[Team] = FMath::Max(0.0f, State.ShieldOverlayHitPulse[Team] - DeltaSeconds / 0.45f);
 
 			if (ShieldGenAlive[Team] <= 0 && State.ShieldOverlayIntensity[Team] <= 0.01f)
 			{
@@ -1239,8 +1023,9 @@ namespace SpaceArenaCarriers
 				Hull->SetOverlayMaterial(Mat);
 				State.bShieldOverlayApplied[Team] = true;
 			}
-			Mat->SetScalarParameterValue(TEXT("Intensity"), State.ShieldOverlayIntensity[Team] * 0.75f);
-			Mat->SetScalarParameterValue(TEXT("Pulse"), State.ShieldOverlayPulse[Team]);
+			Mat->SetScalarParameterValue(TEXT("Intensity"), State.ShieldOverlayIntensity[Team]);
+			Mat->SetVectorParameterValue(TEXT("HitPosLocal"), FLinearColor(State.ShieldHitPosLocal[Team]));
+			Mat->SetScalarParameterValue(TEXT("HitPulse"), State.ShieldOverlayHitPulse[Team]);
 		}
 	}
 
@@ -1432,23 +1217,127 @@ TArray<FVector> ASpaceArenaGameMode::GetCarrierBlipLocationsCm() const
 	return Result;
 }
 
-void ASpaceArenaGameMode::SyncServerMap(const FString& MapName, int64 MapHash)
+namespace SpaceArenaCarriers
 {
-	// Callers pass this only for a welcomed session, so an empty name is an authoritative legacy server
-	const bool bWantsCarriers = MapName.Equals(SpaceArenaCarriers::MapName, ESearchCase::CaseSensitive)
-		&& static_cast<uint64>(MapHash) == SpaceArenaCarriers::MapHash;
-	if (bWantsCarriers == bCarriersLayout)
+	bool LoadMenuBackdropMapBytes(TArray<uint8>& OutBytes, FString& OutPath)
+	{
+		// Prefer the live repo map in dev checkouts; fall back to the UFS-staged map in packaged builds.
+		const FString Candidates[] = {
+			FPaths::ConvertRelativePathToFull(FPaths::Combine(FPaths::ProjectDir(), TEXT("../../maps/carriers.toml"))),
+			FPaths::Combine(FPaths::ProjectContentDir(), TEXT("Maps/carriers.toml"))
+		};
+		for (const FString& Candidate : Candidates)
+		{
+			OutBytes.Reset();
+			if (FFileHelper::LoadFileToArray(OutBytes, *Candidate) && !OutBytes.IsEmpty())
+			{
+				OutPath = Candidate;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	void ReadObstaclesFromNativeClient(const PopgunClient* NativeClient, TArray<FPopgunObstacle>& OutObstacles)
+	{
+		OutObstacles.Reset();
+		const FPopgunNativeApi& Api = FPopgunNativeApi::Get();
+		if (NativeClient == nullptr || !Api.IsLoaded() || Api.space_obstacles == nullptr)
+		{
+			return;
+		}
+		const uint32 Count = Api.space_obstacles(NativeClient, nullptr, 0);
+		if (Count == 0u || Count == UINT32_MAX)
+		{
+			return;
+		}
+		TArray<PopgunObstacle> Raw;
+		Raw.SetNumZeroed(static_cast<int32>(Count));
+		const uint32 Written = Api.space_obstacles(NativeClient, Raw.GetData(), Count);
+		if (Written == UINT32_MAX)
+		{
+			return;
+		}
+		OutObstacles.Reserve(static_cast<int32>(Written));
+		for (uint32 Idx = 0; Idx < Written; ++Idx)
+		{
+			const PopgunObstacle& R = Raw[static_cast<int32>(Idx)];
+			const PopgunVec3d Pos = popgun_server_to_ue_pos_cm(R.x, R.y, R.z);
+			FPopgunObstacle Obs;
+			Obs.PositionCm = FVector(Pos.x, Pos.y, Pos.z);
+			Obs.RadiusCm = R.radius * 100.0f;
+			Obs.Kind = static_cast<int32>(R.kind);
+			OutObstacles.Add(Obs);
+		}
+	}
+}
+
+void ASpaceArenaGameMode::SyncMapReady(const UPopgunClientComponent* Client)
+{
+	const bool bReady = Client != nullptr && Client->IsMapReady();
+	if (bReady == bCarriersLayout)
 	{
 		return;
 	}
-	if (bWantsCarriers)
+	if (bReady)
 	{
-		SwitchToCarriersLayout();
+		ClearCarriersLayout();
+		BuildCarriersLayout(Client);
 	}
 	else
 	{
-		RestoreLegacyLayout();
+		ClearCarriersLayout();
+		BuildMenuBackdropLayout();
 	}
+}
+
+void ASpaceArenaGameMode::BuildMenuBackdropLayout()
+{
+	if (bCarriersLayout || bMenuBackdropLayout)
+	{
+		return;
+	}
+
+	FPopgunNativeApi& Api = FPopgunNativeApi::Get();
+	if (!Api.IsLoaded() || Api.client_set_map_bytes == nullptr || Api.space_obstacles == nullptr)
+	{
+		UE_LOG(LogSpaceArenaCarriers, Warning, TEXT("Skipping menu backdrop: Popgun native API is not loaded."));
+		return;
+	}
+
+	TArray<uint8> Bytes;
+	FString MapPath;
+	if (!SpaceArenaCarriers::LoadMenuBackdropMapBytes(Bytes, MapPath))
+	{
+		UE_LOG(LogSpaceArenaCarriers, Warning, TEXT("Skipping menu backdrop: carriers.toml not found."));
+		return;
+	}
+
+	PopgunClient* TempClient = Api.CreateClient();
+	if (TempClient == nullptr)
+	{
+		return;
+	}
+
+	const uint8 Rc = Api.client_set_map_bytes(TempClient, Bytes.GetData(), static_cast<size_t>(Bytes.Num()));
+	if (Rc != 0)
+	{
+		UE_LOG(LogSpaceArenaCarriers, Warning, TEXT("Skipping menu backdrop: failed to load '%s' (rc=%u)."), *MapPath, static_cast<uint32>(Rc));
+		Api.DestroyClient(TempClient);
+		return;
+	}
+
+	const PopgunClient* PreviousClient = SpaceArenaAssault::GetActiveNativeClient();
+	SpaceArenaAssault::SetActiveNativeClient(TempClient);
+
+	SpaceArenaCarriers::ReadObstaclesFromNativeClient(TempClient, ServerObstacles);
+	SpawnAsteroidsFromObstacles();
+	SpawnCarrierShips();
+
+	SpaceArenaAssault::SetActiveNativeClient(PreviousClient);
+	Api.DestroyClient(TempClient);
+
+	bMenuBackdropLayout = true;
 }
 
 void ASpaceArenaGameMode::NotifyServerSessionStarted()
@@ -1470,51 +1359,33 @@ bool ASpaceArenaGameMode::ConsumeCarrierSpawnFacingReset()
 	return true;
 }
 
-void ASpaceArenaGameMode::RebuildServerObstacles()
+void ASpaceArenaGameMode::RebuildServerObstacles(const UPopgunClientComponent* Client)
 {
-	TArray<FPopgunObstacle> Obstacles = UPopgunBlueprintLibrary::GetSpaceObstacles();
-	if (bCarriersLayout)
-	{
-		Obstacles = SpaceArenaCarriers::ComposeCarrierObstacles(MoveTemp(Obstacles));
-	}
-	ServerObstacles = MoveTemp(Obstacles);
+	ServerObstacles = UPopgunBlueprintLibrary::GetSpaceObstacles(Client);
 }
 
-void ASpaceArenaGameMode::SwitchToCarriersLayout()
+void ASpaceArenaGameMode::BuildCarriersLayout(const UPopgunClientComponent* Client)
 {
-	if (bCarriersLayout)
+	if (bCarriersLayout || Client == nullptr || !Client->IsMapReady())
 	{
 		return;
 	}
-
-	TSet<const AActor*> RemovedActors;
-	for (const TWeakObjectPtr<AActor>& Weak : LegacyLandmarkActors)
+	if (bMenuBackdropLayout)
 	{
-		if (AActor* Actor = Weak.Get())
-		{
-			RemovedActors.Add(Actor);
-			Actor->Destroy();
-		}
+		ClearCarriersLayout();
 	}
-	LegacyLandmarkActors.Reset();
-	Gates.Reset();
-	Beacons.Reset();
-	RotatingProps.RemoveAll([&RemovedActors](const FRotatingProp& Prop)
-	{
-		const USceneComponent* Comp = Prop.Component.Get();
-		return !Comp || RemovedActors.Contains(Comp->GetOwner());
-	});
 
 	bCarriersLayout = true;
 	bCarrierFacingPending = true;
-	RebuildServerObstacles();
+	RebuildServerObstacles(Client);
+	SpawnAsteroidsFromObstacles();
 	SpawnCarrierShips();
 	CreateCarrierEffectPools();
 }
 
-void ASpaceArenaGameMode::RestoreLegacyLayout()
+void ASpaceArenaGameMode::ClearCarriersLayout()
 {
-	if (!bCarriersLayout)
+	if (!bCarriersLayout && !bMenuBackdropLayout)
 	{
 		return;
 	}
@@ -1529,10 +1400,19 @@ void ASpaceArenaGameMode::RestoreLegacyLayout()
 		}
 		CarrierBattle.Reset();
 	}
+	for (const TWeakObjectPtr<AActor>& Weak : AsteroidActors)
+	{
+		if (AActor* Actor = Weak.Get())
+		{
+			Actor->Destroy();
+		}
+	}
+	AsteroidActors.Reset();
+	RotatingProps.Reset();
+	ServerObstacles.Reset();
 	bCarriersLayout = false;
+	bMenuBackdropLayout = false;
 	bCarrierFacingPending = false;
-	RebuildServerObstacles();
-	SpawnLegacyLandmarks();
 }
 
 void ASpaceArenaGameMode::SpawnCarrierShips()
@@ -1559,7 +1439,10 @@ void ASpaceArenaGameMode::SpawnCarrierShips()
 		CarrierBattle->HullMesh[2] = Bastion->FindComponentByClass<UStaticMeshComponent>();
 		CarrierBattle->ShieldOverlayMat[2] = USpaceArenaVisualAssets::CreateShieldOverlayMaterial(Bastion);
 	}
-	SpaceArenaCarriers::AddHangarForceFields(*CarrierBattle, GetDefault<USpaceArenaVisualAssets>());
+	const USpaceArenaVisualAssets* Assets = GetDefault<USpaceArenaVisualAssets>();
+	SpaceArenaCarriers::AddHangarForceFields(*CarrierBattle, Assets);
+	SpaceArenaCarriers::InitCarrierBatteries(CarrierBattle->Batteries);
+	SpaceArenaCarriers::SpawnCarrierBatteryVisuals(Aurora, Bastion, Assets, CarrierBattle->Batteries);
 }
 
 void ASpaceArenaGameMode::CreateCarrierEffectPools()
@@ -1651,32 +1534,29 @@ void ASpaceArenaGameMode::UpdateCarrierSalvos(float DeltaSeconds)
 	}
 
 	const double SimNowSec = AdvanceCarrierClock(State.Clock, DeltaSeconds, SnapshotTick, TickHz);
-	const bool bFirstFrame = State.LastProcessedSec < 0.0 || SimNowSec < State.LastProcessedSec;
-	const double FromSec = bFirstFrame ? FMath::Max(0.0, SimNowSec - CrossfireBackfillSec) : State.LastProcessedSec;
-	State.LastProcessedSec = SimNowSec;
-
-	if (!Gate.bRoundFrozen && !Gate.bMatchOver && SimNowSec > FromSec)
+	const FTransform AuroraXf = AuroraTransform();
+	const FTransform BastionXf = BastionTransform();
+	StepCarrierBatteries(State.Batteries, AuroraXf, BastionXf, SimNowSec, Gate, &FlankTargetLocalCm, State.ShotScratch);
+	bool bHasAudioShot = false;
+	FVector BestAudioShotStart = FVector::ZeroVector;
+	double BestAudioShotDistSq = TNumericLimits<double>::Max();
+	for (const FCarrierShot& Shot : State.ShotScratch)
 	{
-		const FTransform AuroraXf = AuroraTransform();
-		const FTransform BastionXf = BastionTransform();
-		State.ShotScratch.Reset();
-		for (const FCarrierBattery& Battery : BuildBatteries())
+		StartTracer(State, Shot);
+		StartFlash(State, Shot);
+		const double DistSq = CameraPtr ? FVector::DistSquared(Shot.Start, *CameraPtr) : 0.0;
+		if (!bHasAudioShot || DistSq < BestAudioShotDistSq)
 		{
-			const FTransform& OwnXf = Battery.bBastion ? BastionXf : AuroraXf;
-			const FTransform& EnemyXf = Battery.bBastion ? AuroraXf : BastionXf;
-			CollectBatteryShots(Battery, OwnXf, EnemyXf, FromSec, SimNowSec, Gate, State.ShotScratch);
+			bHasAudioShot = true;
+			BestAudioShotDistSq = DistSq;
+			BestAudioShotStart = Shot.Start;
 		}
-		for (const FCarrierShot& Shot : State.ShotScratch)
+	}
+	if (bHasAudioShot)
+	{
+		if (USpaceArenaAudioSubsystem* Audio = USpaceArenaAudioSubsystem::Get(this))
 		{
-			if (Shot.FireSec + Shot.FlightSec <= SimNowSec)
-			{
-				continue;
-			}
-			StartTracer(State, Shot);
-			if (!bFirstFrame)
-			{
-				StartFlash(State, Shot.Start, Shot.FireSec, Shot.FlashRadiusCm, Shot.Color);
-			}
+			Audio->PlayCapitalMainGunFire3D(GetWorld(), BestAudioShotStart);
 		}
 	}
 
@@ -1718,29 +1598,61 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FSpaceArenaCarrierLayoutTest::RunTest(const FString& Parameters)
 {
 	using namespace SpaceArenaCarriers;
-	const TArray<FPopgunObstacle> Chains = BuildCarrierObstacles();
+	const SpaceArenaAssault::FScopedTestMapClient MapScope;
+	TestTrue(TEXT("Test client loads maps/carriers.toml"), MapScope.bMapLoaded);
+	if (!MapScope.bMapLoaded)
+	{
+		return false;
+	}
+
+	const FPopgunNativeApi& Api = FPopgunNativeApi::Get();
+	TestTrue(TEXT("space_obstacles FFI bound"), Api.space_obstacles != nullptr);
+	if (!Api.space_obstacles)
+	{
+		return false;
+	}
+	const uint32 Count = Api.space_obstacles(MapScope.Client, nullptr, 0);
+	TestTrue(TEXT("Map obstacle count is valid"), Count != UINT32_MAX && Count > 0u);
+	TArray<PopgunObstacle> Raw;
+	Raw.SetNumZeroed(Count);
+	Api.space_obstacles(MapScope.Client, Raw.GetData(), Count);
+
+	TArray<FPopgunObstacle> AllObstacles;
+	TArray<FPopgunObstacle> Chains;
+	TArray<FPopgunObstacle> Asteroids;
+	AllObstacles.Reserve(Raw.Num());
+	for (const PopgunObstacle& R : Raw)
+	{
+		const PopgunVec3d Pos = popgun_server_to_ue_pos_cm(R.x, R.y, R.z);
+		FPopgunObstacle Obs;
+		Obs.PositionCm = FVector(Pos.x, Pos.y, Pos.z);
+		Obs.RadiusCm = R.radius * 100.0f;
+		Obs.Kind = static_cast<int32>(R.kind);
+		AllObstacles.Add(Obs);
+		if (Obs.Kind == 0)
+		{
+			Chains.Add(Obs);
+		}
+		else
+		{
+			Asteroids.Add(Obs);
+		}
+	}
+
 	TestEqual(TEXT("51 + 2 Aurora and 17 + 2 Bastion spheres"), Chains.Num(), 72);
-	TestTrue(TEXT("Chains are never station-kind so the legacy filter cannot drop them twice"), Chains.FilterByPredicate([](const FPopgunObstacle& O) { return O.Kind != 0; }).IsEmpty());
+	TestEqual(TEXT("16 asteroids in map"), Asteroids.Num(), 16);
+	TestEqual(TEXT("16 asteroids + 72 hull spheres"), AllObstacles.Num(), 88);
 
 	// First Aurora sphere (x=-1200,y=-150,z=-48, r=107) and last Bastion sphere (x=1275, r=125) in world cm
 	const FVector AuroraOrigin = SpaceArenaAssault::CarrierOriginCm(1);
-	TestTrue(TEXT("Aurora first sphere center"), Chains[0].PositionCm.Equals(AuroraOrigin + FVector(-120000.0, -15000.0, -4800.0), 0.5));
+	TestTrue(TEXT("Aurora first sphere center"), Chains[0].PositionCm.Equals(AuroraOrigin + FVector(-120000.0, -15000.0, -4800.0), 1.0));
 	TestEqual(TEXT("Aurora grid radius"), Chains[0].RadiusCm, 10700.0f);
-	TestTrue(TEXT("Aurora bow cap center and radius"), Chains[52].PositionCm.Equals(AuroraOrigin + FVector(130000.0, 0.0, -4800.0), 0.5) && Chains[52].RadiusCm == 10000.0f);
+	TestTrue(TEXT("Aurora bow cap center and radius"), Chains[52].PositionCm.Equals(AuroraOrigin + FVector(130000.0, 0.0, -4800.0), 1.0) && Chains[52].RadiusCm == 10000.0f);
 	const FVector BastionFirst = BastionTransform().TransformPosition(FVector(-120000.0, 0.0, 0.0));
-	TestTrue(TEXT("Bastion chain starts at x=-1200"), Chains[53].PositionCm.Equals(BastionFirst, 0.5) && Chains[53].RadiusCm == 12500.0f);
+	TestTrue(TEXT("Bastion chain starts at x=-1200"), Chains[53].PositionCm.Equals(BastionFirst, 1.0) && Chains[53].RadiusCm == 12500.0f);
 	const FVector BastionBowCap = BastionTransform().TransformPosition(FVector(127500.0, 0.0, 0.0));
-	TestTrue(TEXT("Bastion bow cap is last"), Chains.Last().PositionCm.Equals(BastionBowCap, 0.5) && Chains.Last().RadiusCm == 12500.0f);
-
-	const TArray<FPopgunObstacle> Legacy = UPopgunBlueprintLibrary::GetSpaceObstacles();
-	const TArray<FPopgunObstacle> Composed = ComposeCarrierObstacles(Legacy);
-	TestEqual(TEXT("16 asteroids + 72 hull spheres"), Composed.Num(), 88);
-	TestEqual(TEXT("Only the 16 asteroids survive from legacy"), Composed.Num() - Chains.Num(), 16);
-	TestTrue(TEXT("No station or gate pylon (<=10 m) remains"), Composed.FilterByPredicate([](const FPopgunObstacle& O) { return O.RadiusCm <= 1000.0f && O.Kind != 0; }).IsEmpty());
-	TestTrue(TEXT("Legacy list is untouched"), Legacy.Num() > 16);
-
-	TestEqual(TEXT("Map hash is the v7 FNV-1a of popgun-space/carriers/v7"), MapHash, 0xcbdf14d948f4d797ULL);
-	TestEqual(TEXT("Map name"), FString(MapName), FString(TEXT("carriers")));
+	TestTrue(TEXT("Bastion bow cap is last"), Chains.Last().PositionCm.Equals(BastionBowCap, 1.0) && Chains.Last().RadiusCm == 12500.0f);
+	TestTrue(TEXT("Map arena radius from FFI is positive"), SpaceArenaAssault::ArenaRadiusCm() > 100000.0f);
 
 	// Server samples: ids 0, 1, 2, 3, 128 and 255 in hull-local metres (dual lateral bays)
 	const FTransform Aurora = AuroraTransform();
@@ -1983,54 +1895,111 @@ bool FSpaceArenaCarrierSalvoTest::RunTest(const FString& Parameters)
 	const FTransform BastionXf = BastionTransform();
 	const FCrossfireGate ActiveGate;
 
-	auto CollectWindow = [&](double FromSec, double ToSec, const FCrossfireGate& Gate)
+	auto SimulateWindow = [&](double EndSec, double StepSec, const FCrossfireGate& Gate)
 	{
-		TArray<FCarrierShot> Shots;
-		for (const FCarrierBattery& Bat : BuildBatteries())
+		TArray<FCarrierTurretState> Turrets;
+		InitCarrierBatteries(Turrets);
+		TArray<FCarrierShot> AllShots;
+		TArray<FCarrierShot> FrameShots;
+		for (double T = 0.0; T <= EndSec + 1e-6; T += StepSec)
 		{
-			CollectBatteryShots(Bat, Bat.bBastion ? BastionXf : AuroraXf, Bat.bBastion ? AuroraXf : BastionXf, FromSec, ToSec, Gate, Shots);
+			StepCarrierBatteries(Turrets, AuroraXf, BastionXf, T, Gate, &FlankTargetLocalCm, FrameShots);
+			AllShots.Append(FrameShots);
 		}
-		return Shots;
+		return AllShots;
 	};
 
-	const TArray<FCarrierShot> WholeA = CollectWindow(0.0, 20.0, ActiveGate);
-	const TArray<FCarrierShot> WholeB = CollectWindow(0.0, 20.0, ActiveGate);
-	TestTrue(TEXT("Deterministic crossfire produces shots"), WholeA.Num() >= 10);
-	TestEqual(TEXT("Same server time produces identical shot count"), WholeA.Num(), WholeB.Num());
-	bool bIdentical = WholeA.Num() == WholeB.Num();
+	const TArray<FCarrierShot> RunA = SimulateWindow(20.0, 1.0 / 30.0, ActiveGate);
+	const TArray<FCarrierShot> RunB = SimulateWindow(20.0, 1.0 / 30.0, ActiveGate);
+	TestTrue(TEXT("Live turret state produces crossfire shots"), RunA.Num() >= 10);
+	TestEqual(TEXT("Repeated runs produce identical shot count"), RunA.Num(), RunB.Num());
+
+	bool bIdentical = RunA.Num() == RunB.Num();
 	int32 AuroraShots = 0;
 	int32 BastionShots = 0;
-	for (int32 Idx = 0; Idx < WholeA.Num(); ++Idx)
+	for (int32 Idx = 0; Idx < RunA.Num(); ++Idx)
 	{
-		bIdentical &= FMath::IsNearlyEqual(WholeA[Idx].FireSec, WholeB[Idx].FireSec, 1e-6)
-			&& WholeA[Idx].Start.Equals(WholeB[Idx].Start, 1e-2)
-			&& WholeA[Idx].End.Equals(WholeB[Idx].End, 1e-2)
-			&& WholeA[Idx].ImpactSeed == WholeB[Idx].ImpactSeed;
-		TestTrue(TEXT("8 km tracer flight time is 2-4 s"), WholeA[Idx].FlightSec >= 1.8f && WholeA[Idx].FlightSec <= 4.5f);
-		TestTrue(TEXT("Shielded target produces shield hit"), WholeA[Idx].bShieldHit);
-		(WholeA[Idx].bBastion ? BastionShots : AuroraShots)++;
+		bIdentical &= FMath::IsNearlyEqual(RunA[Idx].FireSec, RunB[Idx].FireSec, 1e-6)
+			&& RunA[Idx].Start.Equals(RunB[Idx].Start, 1e-2)
+			&& RunA[Idx].End.Equals(RunB[Idx].End, 1e-2)
+			&& RunA[Idx].ImpactSeed == RunB[Idx].ImpactSeed;
+		TestTrue(TEXT("8 km tracer flight time is 1.4-4.0 s"), RunA[Idx].FlightSec >= 1.4f && RunA[Idx].FlightSec <= 4.0f);
+		TestTrue(TEXT("Shielded target produces shield hit"), RunA[Idx].bShieldHit);
+		(RunA[Idx].bBastion ? BastionShots : AuroraShots)++;
 	}
-	TestTrue(TEXT("Repeated queries produce identical shots"), bIdentical);
-	TestTrue(TEXT("Both carriers fire"), AuroraShots > 0 && BastionShots > 0);
+	TestTrue(TEXT("Repeated runs produce identical shots"), bIdentical);
+	TestTrue(TEXT("Both carriers fire from aligned turrets"), AuroraShots > 0 && BastionShots > 0);
+
+	// Alignment gate + recoil + bore heat + clock rewind + hitch clamp
+	{
+		TArray<FCarrierTurretState> Turrets;
+		InitCarrierBatteries(Turrets);
+		TArray<FCarrierShot> FrameShots;
+		StepCarrierBatteries(Turrets, AuroraXf, BastionXf, 0.0, ActiveGate, &FlankTargetLocalCm, FrameShots);
+		// Force all turrets far off-target right at the first fire window; none may fire while unaligned
+		for (FCarrierTurretState& T : Turrets)
+		{
+			T.YawDeg = 120.0;
+			T.PitchDeg = 0.0;
+		}
+		StepCarrierBatteries(Turrets, AuroraXf, BastionXf, 0.45, ActiveGate, &FlankTargetLocalCm, FrameShots);
+		TestEqual(TEXT("Unaligned turret does not fire before slewing onto target"), FrameShots.Num(), 0);
+
+		// Hitch catch-up clamp: jumping 30 s in a single step must not dump a multi-cycle burst
+		StepCarrierBatteries(Turrets, AuroraXf, BastionXf, 30.45, ActiveGate, &FlankTargetLocalCm, FrameShots);
+		TestEqual(TEXT("Hitch jump is clamped and emits no burst"), FrameShots.Num(), 0);
+
+		// Step smoothly until a shot fires, then verify recoil and bore heat activate
+		bool bSawShotWithRecoilAndHeat = false;
+		for (double T = 30.50; T <= 40.0; T += 1.0 / 30.0)
+		{
+			StepCarrierBatteries(Turrets, AuroraXf, BastionXf, T, ActiveGate, &FlankTargetLocalCm, FrameShots);
+			if (!FrameShots.IsEmpty())
+			{
+				for (const FCarrierTurretState& Turret : Turrets)
+				{
+					if (Turret.BarrelHeat[0] > 0.5f && Turret.BarrelRecoilAgeSec[0] >= 0.0f)
+					{
+						bSawShotWithRecoilAndHeat = true;
+						break;
+					}
+				}
+				if (bSawShotWithRecoilAndHeat)
+				{
+					break;
+				}
+			}
+		}
+		TestTrue(TEXT("Firing activates barrel recoil and heated bore"), bSawShotWithRecoilAndHeat);
+
+		// Clock rewind resets turret state cleanly without emitting shots
+		StepCarrierBatteries(Turrets, AuroraXf, BastionXf, 1.0, ActiveGate, &FlankTargetLocalCm, FrameShots);
+		TestEqual(TEXT("Clock rewind emits no shots"), FrameShots.Num(), 0);
+		TestTrue(TEXT("Clock rewind resets yaw, pitch, recoil, and heat"),
+			FMath::IsNearlyZero(Turrets[0].YawDeg)
+			&& FMath::IsNearlyZero(Turrets[0].PitchDeg)
+			&& Turrets[0].BarrelRecoilAgeSec[0] < 0.0f
+			&& FMath::IsNearlyZero(Turrets[0].BarrelHeat[0]));
+	}
 
 	FCrossfireGate FrozenGate;
 	FrozenGate.bRoundFrozen = true;
-	TestEqual(TEXT("Frozen round suppresses crossfire"), CollectWindow(0.0, 20.0, FrozenGate).Num(), 0);
+	TestEqual(TEXT("Frozen round suppresses crossfire"), SimulateWindow(20.0, 1.0 / 30.0, FrozenGate).Num(), 0);
 
 	FCrossfireGate MatchOverGate;
 	MatchOverGate.bMatchOver = true;
-	TestEqual(TEXT("Match over suppresses crossfire"), CollectWindow(0.0, 20.0, MatchOverGate).Num(), 0);
+	TestEqual(TEXT("Match over suppresses crossfire"), SimulateWindow(20.0, 1.0 / 30.0, MatchOverGate).Num(), 0);
 
 	FCrossfireGate AuroraDeadGate;
 	AuroraDeadGate.bCoreAlive[1] = false;
-	const TArray<FCarrierShot> OnlyBastion = CollectWindow(0.0, 20.0, AuroraDeadGate);
+	const TArray<FCarrierShot> OnlyBastion = SimulateWindow(20.0, 1.0 / 30.0, AuroraDeadGate);
 	TestTrue(TEXT("Dead Aurora stops firing while Bastion continues"),
 		OnlyBastion.Num() > 0 && OnlyBastion.FilterByPredicate([](const FCarrierShot& S) { return !S.bBastion; }).IsEmpty());
 
 	FCrossfireGate ShieldsDownGate;
 	ShieldsDownGate.bShieldsUp[1] = false;
 	ShieldsDownGate.bShieldsUp[2] = false;
-	const TArray<FCarrierShot> HullShots = CollectWindow(0.0, 20.0, ShieldsDownGate);
+	const TArray<FCarrierShot> HullShots = SimulateWindow(20.0, 1.0 / 30.0, ShieldsDownGate);
 	TestTrue(TEXT("Shields down turns impacts into hull hits"),
 		HullShots.Num() > 0 && HullShots.FilterByPredicate([](const FCarrierShot& S) { return S.bShieldHit; }).IsEmpty());
 
@@ -2041,6 +2010,44 @@ bool FSpaceArenaCarrierSalvoTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Close impact dimmed to ~0.15"), FMath::IsNearlyEqual(CameraFlashDimFactor(Origin, &NearCam), 0.15f, 1e-3f));
 	TestTrue(TEXT("Far impact stays at 1.0"), FMath::IsNearlyEqual(CameraFlashDimFactor(Origin, &FarCam), 1.0f, 1e-3f));
 
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FSpaceArenaMenuBackdropTest,
+	"SpaceArena.Carriers.MenuBackdropFromFile",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FSpaceArenaMenuBackdropTest::RunTest(const FString& Parameters)
+{
+	UWorld* World = UWorld::CreateWorld(EWorldType::Game, false);
+	TestNotNull(TEXT("Transient world created"), World);
+	if (!World)
+	{
+		return false;
+	}
+
+	ASpaceArenaGameMode* GameMode = World->SpawnActor<ASpaceArenaGameMode>();
+	TestNotNull(TEXT("GameMode spawned"), GameMode);
+	if (!GameMode)
+	{
+		World->DestroyWorld(false);
+		return false;
+	}
+
+	const PopgunClient* PrevClient = SpaceArenaAssault::GetActiveNativeClient();
+	GameMode->BuildMenuBackdropLayout();
+
+	TestTrue(TEXT("Menu backdrop builds from maps/carriers.toml when offline"), GameMode->IsMenuBackdropLayout());
+	TestFalse(TEXT("Menu backdrop does not activate live carriers match state"), GameMode->IsCarriersLayout());
+	TestEqual(TEXT("Menu backdrop loads all 88 carrier map obstacles"), GameMode->GetServerObstacles().Num(), 88);
+	TestEqual(TEXT("Active native client is restored after backdrop load"), SpaceArenaAssault::GetActiveNativeClient(), PrevClient);
+
+	GameMode->ClearCarriersLayout();
+	TestFalse(TEXT("ClearCarriersLayout tears down menu backdrop"), GameMode->IsMenuBackdropLayout());
+	TestEqual(TEXT("ClearCarriersLayout empties obstacles"), GameMode->GetServerObstacles().Num(), 0);
+
+	World->DestroyWorld(false);
 	return true;
 }
 

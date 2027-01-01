@@ -8,7 +8,13 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Exposes `FpsMap::test_fixture` / `FpsConfig::test_fixture` for integration tests.
+# Never enable in production binaries or SDK crates (enforced by `scripts/check_deps.sh`).
+test-support = ["dep:config"]
+
 [dependencies]
+config = { path = "../config", optional = true }
 sim = { path = "../sim" }
 glam.workspace = true
 bitcode.workspace = true
@@ -17,4 +23,5 @@ toml.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+config = { path = "../config" }
 hdrhistogram.workspace = true

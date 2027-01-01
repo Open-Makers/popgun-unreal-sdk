@@ -38,7 +38,7 @@ struct FDisplayedRemoteShip
 // Carrier Assault battle state mirrored from replicated entities (index 1 = Aurora, 2 = Bastion).
 struct FCarrierAssaultHud
 {
-	float RemainingSecs = SpaceArenaAssault::MatchSecs;
+	float RemainingSecs = 0.0f;
 	bool bShieldGenAlive[3] = { true, true, true };
 	bool bShieldGenSeen[3] = {};
 	int32 ShieldGenAlive[3] = { 2, 2, 2 };
@@ -100,6 +100,12 @@ namespace SpaceArenaDock
 	}
 }
 
+enum class ESecondary : uint8
+{
+	Missile,
+	Torpedo,
+};
+
 UCLASS()
 class SPACEARENA_API ASpaceArenaPawn : public APawn
 {
@@ -140,7 +146,9 @@ public:
 	static constexpr float GimbalConeDeg = 24.0f;
 	static constexpr float MinMouseSensitivity = 0.20f;
 	static constexpr float MaxMouseSensitivity = 3.00f;
-	static constexpr float LocalRespawnDelaySec = 3.5f;
+	static float GetLocalRespawnDelaySec() { return SpaceArenaServerRules::Get().RespawnSecs; }
+	static float GetMaxHull() { return SpaceArenaServerRules::Get().MaxHull; }
+	static float GetMaxShield() { return SpaceArenaServerRules::Get().MaxShield; }
 	static FVector SafeUnitDir(const FVector& V, const FVector& Fallback = FVector::ForwardVector);
 
 	float GetMouseSensitivity() const { return MouseSensitivity; }
@@ -190,15 +198,17 @@ public:
 	int32 GetDeaths() const { return Deaths; }
 
 	int32 GetMissileAmmo() const { return MissileAmmo; }
-	int32 GetMaxMissiles() const { return MaxMissiles; }
-	float GetMissileRegenProgress() const { return MissileRegenProgress; }
+	int32 GetMaxMissiles() const { return SpaceArenaServerRules::Get().MaxMissiles; }
+	float GetMissileRegenProgress() const { return 0.0f; }
 	float GetMissileLockProgress() const { return MissileLockProgress; }
 	float GetMissileLockRemainingSeconds() const { return IsMissileLocked() ? MissileLockRemainingSec : 0.0f; }
 	bool IsMissileLocked() const { return LockedTargetId >= 0 && MissileLockProgress >= 1.0f && MissileLockRemainingSec > 0.0f; }
 	int64 GetLockedTargetId() const { return LockedTargetId; }
+	ESecondary GetSelectedSecondary() const { return SelectedSecondary; }
 
 	// Carrier Assault HUD state
 	bool IsCarriersAssault() const;
+	bool HasMapLoadTimedOut() const { return MapWaitElapsedSec >= 5.0f; }
 	int32 GetLocalTeam() const { return LocalTeam; }
 	const FCarrierAssaultHud& GetAssaultHud() const { return Assault; }
 	bool AreCarrierShieldsUp(uint8 Team) const;
@@ -208,12 +218,13 @@ public:
 	void GatherAssaultMarkers(TArray<FDisplayedRemoteShip>& OutMarkers) const;
 	void GatherCarrierSubsystems(int32 Team, TArray<FDisplayedRemoteShip>& OutSubsystems) const;
 	int32 GetTorpedoAmmo() const { return TorpedoAmmo; }
-	int32 GetMaxTorpedoes() const { return SpaceArenaAssault::MaxTorpedoes; }
+	int32 GetMaxTorpedoes() const { return SpaceArenaAssault::MaxTorpedoes(); }
 	float GetTorpedoReloadRemainingSec() const { return TorpedoCooldown; }
 	float GetTorpedoCooldownProgress() const
 	{
-		return TorpedoCooldown > 0.0f
-			? 1.0f - FMath::Clamp(TorpedoCooldown / SpaceArenaAssault::TorpedoCooldownSec, 0.0f, 1.0f)
+		const float CooldownSec = SpaceArenaAssault::TorpedoCooldownSec();
+		return (TorpedoCooldown > 0.0f && CooldownSec > 0.0f)
+			? 1.0f - FMath::Clamp(TorpedoCooldown / CooldownSec, 0.0f, 1.0f)
 			: 1.0f;
 	}
 	bool IsNearResupply() const;
@@ -408,6 +419,8 @@ private:
 	bool IsTargetInCameraViewport(const FVector& TargetPosCm) const;
 	void UpdateMissileLockAndRack(float DeltaSeconds);
 	void TryFireHomingMissile();
+	void HandleMouseWheelInput(bool bScrollUp);
+	int32 ResolveWireMissileTargetOwnerId(bool bCarriersLayout, bool bMissileAimLatched) const;
 	void UpdateHomingMissiles(float DeltaSeconds);
 	void SpawnHitSparks(const FVector& LocationCm, const FLinearColor& Color, int32 Count = 8);
 	void EmitSubsystemDamagePlume(FRemoteShipState& State, const FPopgunEntity& Entity, const AActor& SubsystemActor, double NowSec);
@@ -535,7 +548,19 @@ private:
 	TArray<FPlasmaBoltPoolSlot> PlasmaBoltPool;
 	TMap<int64, int32> ActivePlasmaBoltSlots;
 	TArray<FPlasmaImpactPoolSlot> PlasmaImpactPool;
-	void UpdatePlasmaBoltVisual(UWorld* World, const FPopgunEntity& Entity, uint32 CurrentSnapTick, float SafeDt);
+	bool bHasReconciledPlasmaSnapshot = false;
+	bool bWasInHullContact = false;
+	void UpdatePlasmaBoltVisual(
+		UWorld* World,
+		const FPopgunEntity& Entity,
+		uint32 CurrentSnapTick,
+		float SafeDt,
+		float ServerTickHz,
+		const FVector& CameraLocCm,
+		bool& bInOutHasFlakCandidate,
+		FVector& InOutBestFlakPosCm,
+		double& InOutBestFlakDistSq
+	);
 	void FinalizePlasmaBoltPool(UWorld* World);
 	void SpawnPlasmaImpactFx(UWorld* World, const FVector& HitPosCm, bool bShieldHit, int64 FollowEntityId, bool bFollowLocalPlayer, const FVector& ShipCenterCm);
 	void UpdatePlasmaImpactPool(float SafeDt);
@@ -616,6 +641,7 @@ private:
 	bool bPendingLaunchFacing = false;
 	FVector LatchedTorpedoAimWorld = FVector::ZeroVector;
 	float LatchedTorpedoAimTimerSec = 0.0f;
+	int32 LatchedMissileTargetOwnerId = 0;
 	float ShieldsDownBannerTimer = 0.0f;
 	FString ShieldsDownBannerText;
 	float ResupplyFlashAlpha = 0.0f;
@@ -632,14 +658,13 @@ private:
 	bool bLocalDead = false;
 	bool bMissileQueuedThisTick = false;
 
-	// Homing missile rack & aspect lock
-	static constexpr int32 MaxMissiles = 8;
-	int32 MissileAmmo = MaxMissiles;
-	float MissileRegenTimer = 0.0f;
-	float MissileRegenProgress = 0.0f;
+	// Server-authoritative missile/torpedo ammo & local aspect lock
+	ESecondary SelectedSecondary = ESecondary::Missile;
+	int32 MissileAmmo = 0;
 	float MissileCooldown = 0.0f;
-	int32 TorpedoAmmo = SpaceArenaAssault::MaxTorpedoes;
+	int32 TorpedoAmmo = 0;
 	float TorpedoCooldown = 0.0f;
+	bool bHasReceivedServerAmmo = false;
 	int64 LockedTargetId = -1;
 	bool bManualTargetPinned = false;
 	double LastPlayerLaserFireWorldTimeSec = -10.0;
@@ -656,6 +681,7 @@ private:
 	FString MissileWarningText;
 
 #if WITH_DEV_AUTOMATION_TESTS
+	int8 TestCarriersAssaultOverride = -1;
 	friend struct FSpaceArenaMissileLockTestAccess;
 #endif
 
@@ -681,6 +707,8 @@ private:
 	bool bMenuVisible = true;
 	bool bHasLocalPosition = false;
 	bool bWasConnected = false;
+	int64 LastWelcomedPlayerId = 0;
+	float MapWaitElapsedSec = 0.0f;
 
 	FVector2D LastConsumedMouseDelta = FVector2D::ZeroVector;
 #if PLATFORM_MAC

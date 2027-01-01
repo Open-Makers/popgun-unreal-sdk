@@ -23,19 +23,30 @@
 //! |------------------|-----------|-----------------|
 //! | `Hello`          | C → S     | ReliableOrdered |
 //! | `Welcome`/`Reject` | S → C   | ReliableOrdered |
+//! | `MapFile`        | S → C     | ReliableOrdered |
+//! | `GameConfig`     | S → C     | ReliableOrdered |
 //! | `Ping`           | C → S     | ReliableOrdered |
 //! | `Pong`           | S → C     | ReliableOrdered |
 //! | `Input<I>`       | C → S     | Unreliable      |
 //! | `FullSnapshot`   | S → C     | Unreliable      |
 
-use bitcode::{Decode, DecodeOwned, Encode};
+use std::fmt;
 
-/// Version of the core protocol; bump on any change to the messages below.
+use bitcode::{Decode, DecodeOwned, Encode};
+use sha2::{Digest, Sha256};
+
+/// Version of the core protocol; bump on breaking changes. New trailing
+/// `Control` variants are additive because older decoders return `Err` for
+/// them and clients ignore undecodable control messages.
 pub const CORE_VERSION: u16 = 2;
 /// Maximum datagram payload we ever send (stays under typical path MTU).
 pub const MAX_PACKET: usize = 1200;
 /// Number of most recent inputs carried per packet to survive packet loss.
 pub const INPUT_REDUNDANCY: usize = 4;
+/// Maximum downloadable map file size (64 MiB).
+pub const MAP_FILE_MAX_SIZE: u32 = 64 * 1024 * 1024;
+/// Maximum downloadable map URL length in bytes.
+pub const MAP_FILE_MAX_URL_LEN: usize = 512;
 
 pub type Tick = u32;
 
@@ -83,6 +94,119 @@ pub struct Welcome {
     pub map_epoch: u16,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+pub struct MapFile {
+    pub url: String,
+    pub sha256: [u8; 32],
+    pub size: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapFileError {
+    BadUrl,
+    BadSize,
+    SizeMismatch,
+    HashMismatch,
+}
+
+impl fmt::Display for MapFileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadUrl => f.write_str("invalid map file URL"),
+            Self::BadSize => f.write_str("invalid map file size"),
+            Self::SizeMismatch => f.write_str("map file size mismatch"),
+            Self::HashMismatch => f.write_str("map file sha256 mismatch"),
+        }
+    }
+}
+
+impl std::error::Error for MapFileError {}
+
+impl MapFile {
+    pub fn new(url: String, bytes: &[u8]) -> Result<Self, MapFileError> {
+        let size = u32::try_from(bytes.len()).map_err(|_| MapFileError::BadSize)?;
+        let sha256: [u8; 32] = Sha256::digest(bytes).into();
+        let file = Self { url, sha256, size };
+        file.validate()?;
+        Ok(file)
+    }
+
+    pub fn validate(&self) -> Result<(), MapFileError> {
+        validate_map_file_url(&self.url)?;
+        if self.size == 0 || self.size > MAP_FILE_MAX_SIZE {
+            return Err(MapFileError::BadSize);
+        }
+        Ok(())
+    }
+
+    pub fn verify(&self, bytes: &[u8]) -> Result<(), MapFileError> {
+        if bytes.len() != self.size as usize {
+            return Err(MapFileError::SizeMismatch);
+        }
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        if digest != self.sha256 {
+            return Err(MapFileError::HashMismatch);
+        }
+        Ok(())
+    }
+}
+
+pub fn validate_map_file_url(url: &str) -> Result<(), MapFileError> {
+    if url.len() > MAP_FILE_MAX_URL_LEN
+        || !url
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'#' && b != b'\\')
+    {
+        return Err(MapFileError::BadUrl);
+    }
+    let (is_http, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (false, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (true, r)
+    } else {
+        return Err(MapFileError::BadUrl);
+    };
+    let Some((authority, _)) = rest.split_once('/') else {
+        return Err(MapFileError::BadUrl);
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err(MapFileError::BadUrl);
+    }
+    if is_http {
+        let (host, port) = if authority.starts_with('[') {
+            let Some(end) = authority.find(']') else {
+                return Err(MapFileError::BadUrl);
+            };
+            let after = &authority[end + 1..];
+            let port = if after.is_empty() {
+                None
+            } else if let Some(p) = after.strip_prefix(':') {
+                Some(p)
+            } else {
+                return Err(MapFileError::BadUrl);
+            };
+            (&authority[..=end], port)
+        } else {
+            match authority.split_once(':') {
+                Some((h, p)) => (h, Some(p)),
+                None => (authority, None),
+            }
+        };
+        if !matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
+            return Err(MapFileError::BadUrl);
+        }
+        if let Some(p) = port
+            && (p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err(MapFileError::BadUrl);
+        }
+    }
+    Ok(())
+}
+
+/// Maximum canonical `[game]` TOML config payload size sent via [`Control::GameConfig`] (64 KiB).
+pub const MAX_GAME_CONFIG_BYTES: usize = 64 * 1024;
+
 /// Handshake, keep-alive, reconnect and resync messages (rules-independent).
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub enum Control {
@@ -120,6 +244,12 @@ pub enum Control {
         map_epoch: u16,
         start_tick: Tick,
     },
+    /// Server → client on ReliableOrdered right after Welcome/MapChange when the map is downloadable.
+    MapFile(MapFile),
+    /// Canonical TOML of the server's validated `[game]` rules config, constant for the
+    /// instance lifetime, sent on ReliableOrdered after `Welcome` (and `MapFile`) on join
+    /// and reconnect.
+    GameConfig(String),
 }
 
 /// Client → server. `inputs` holds the newest inputs, oldest first; the last
@@ -312,6 +442,160 @@ mod tests {
         });
         assert_round_trip(Control::Leave);
         assert_round_trip(Control::RulesData(vec![1, 2, 3, 4]));
+        assert_round_trip(Control::MapFile(
+            MapFile::new("https://fastdl.example.com/maps/arena.pgmap".into(), b"map").unwrap(),
+        ));
+        assert_round_trip(Control::GameConfig("tick_hz = 60\n".into()));
+    }
+
+    #[test]
+    fn control_v2_wire_compat() {
+        #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+        enum ControlV2 {
+            Hello(Hello),
+            Welcome(Welcome),
+            Reject {
+                reason: RejectReason,
+            },
+            Ping {
+                client_time: u32,
+            },
+            Pong {
+                client_time: u32,
+                server_tick: Tick,
+            },
+            Reconnect {
+                session_token: [u8; 16],
+                last_snapshot_tick: Tick,
+            },
+            ResyncRequest {
+                last_known_tick: Tick,
+            },
+            SetPlayerName {
+                name: String,
+            },
+            Leave,
+            RulesData(Vec<u8>),
+            MapChange {
+                map_name: String,
+                map_hash: u64,
+                map_epoch: u16,
+                start_tick: Tick,
+            },
+        }
+
+        let welcome = Welcome {
+            player_id: 7,
+            tick_hz: 60,
+            server_tick: 99,
+            map_name: "blacktide".into(),
+            map_hash: 0xDEAD_BEEF_CAFE_BABE,
+            map_epoch: 1,
+        };
+        let existing = [
+            Control::Hello(hello()),
+            Control::Welcome(welcome.clone()),
+            Control::Reject {
+                reason: RejectReason::ServerFull,
+            },
+            Control::Ping {
+                client_time: 123_456,
+            },
+            Control::Pong {
+                client_time: 123_456,
+                server_tick: 42,
+            },
+            Control::Reconnect {
+                session_token: [0xAB; 16],
+                last_snapshot_tick: 120,
+            },
+            Control::ResyncRequest {
+                last_known_tick: 118,
+            },
+            Control::SetPlayerName {
+                name: "Maverick".into(),
+            },
+            Control::Leave,
+            Control::RulesData(vec![1, 2, 3, 4]),
+            Control::MapChange {
+                map_name: "arena_2".into(),
+                map_hash: 0x1234_5678_9ABC_DEF0,
+                map_epoch: 2,
+                start_tick: 100,
+            },
+        ];
+
+        for msg in existing {
+            let bytes = encode(&msg);
+            let old: ControlV2 = decode(&bytes).expect("v2 decoder should accept existing variant");
+            assert_eq!(encode(&old), bytes);
+        }
+
+        let map_file = MapFile::new(
+            "https://fastdl.example.com/maps/blacktide.pgmap".into(),
+            b"pgmap",
+        )
+        .unwrap();
+        let bytes = encode(&Control::MapFile(map_file));
+        assert!(decode::<ControlV2>(&bytes).is_err());
+
+        let game_cfg = Control::GameConfig("speed = 42.0\n".into());
+        let game_cfg_bytes = encode(&game_cfg);
+        assert!(decode::<ControlV2>(&game_cfg_bytes).is_err());
+        assert_eq!(decode::<Control>(&game_cfg_bytes).unwrap(), game_cfg);
+
+        let v2_welcome_bytes = encode(&ControlV2::Welcome(welcome.clone()));
+        assert_eq!(
+            decode::<Control>(&v2_welcome_bytes).unwrap(),
+            Control::Welcome(welcome)
+        );
+    }
+
+    #[test]
+    fn validate_map_file_url_rules() {
+        for ok in [
+            "https://fastdl.example.com/maps/arena.pgmap",
+            "http://127.0.0.1:8000/maps/a.pgmap",
+            "http://localhost/x",
+            "http://[::1]:8000/x",
+            "http://[::1]/x",
+        ] {
+            assert_eq!(validate_map_file_url(ok), Ok(()), "expected ok: {ok}");
+        }
+
+        let too_long = format!(
+            "https://fastdl.example.com/{}",
+            "a".repeat(MAP_FILE_MAX_URL_LEN)
+        );
+        for bad in [
+            "http://example.com/x",
+            "ftp://x/y",
+            "https://user:pw@h/x",
+            "https://h/x#f",
+            "https://h/a b",
+            "https://h",
+            "https://h/a\\b",
+            "http://127.0.0.1.evil.com/x",
+            too_long.as_str(),
+        ] {
+            assert_eq!(
+                validate_map_file_url(bad),
+                Err(MapFileError::BadUrl),
+                "expected BadUrl: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_file_new_and_verify() {
+        let url = "https://fastdl.example.com/maps/arena.pgmap".to_string();
+        assert_eq!(MapFile::new(url.clone(), b""), Err(MapFileError::BadSize));
+
+        let file = MapFile::new(url, b"hello map").unwrap();
+        assert_eq!(file.size, 9);
+        assert_eq!(file.verify(b"hello map"), Ok(()));
+        assert_eq!(file.verify(b"hello"), Err(MapFileError::SizeMismatch));
+        assert_eq!(file.verify(b"hello ma!"), Err(MapFileError::HashMismatch));
     }
 
     #[test]

@@ -18,13 +18,14 @@ namespace SpaceArenaKeybinds
 		ECategory Category;
 		const TCHAR* Keys;
 		const TCHAR* Action;
+		const TCHAR* CarriersAction = nullptr;
 	};
 
 	inline constexpr FBinding Bindings[] = {
 		{ ECategory::Flight, TEXT("MOUSE"), TEXT("Aim - hold ring at edge to keep turning") },
 		{ ECategory::Flight, TEXT("A / D"), TEXT("Strafe left / right") },
 		{ ECategory::Flight, TEXT("W / S"), TEXT("Throttle up / down") },
-		{ ECategory::Flight, TEXT("WHEEL"), TEXT("Throttle +/-10%") },
+		{ ECategory::Flight, TEXT("WHEEL"), TEXT("Throttle +/-10%"), TEXT("Secondary weapon") },
 		{ ECategory::Flight, TEXT("X"), TEXT("Stop + tight turn (hold)") },
 		{ ECategory::Flight, TEXT("L SHIFT"), TEXT("Afterburner") },
 		{ ECategory::Flight, TEXT("Q / E"), TEXT("Roll") },
@@ -47,6 +48,11 @@ namespace SpaceArenaKeybinds
 		{ ECategory::ShieldsOther, TEXT("F3"), TEXT("Telemetry") },
 		{ ECategory::ShieldsOther, TEXT("ESC"), TEXT("Menu") },
 	};
+
+	inline const TCHAR* ActionForMode(const FBinding& Binding, bool bCarriers)
+	{
+		return (bCarriers && Binding.CarriersAction) ? Binding.CarriersAction : Binding.Action;
+	}
 
 	inline const TCHAR* CategoryTitle(ECategory Category)
 	{

@@ -8,6 +8,7 @@
 class AActor;
 class UMaterialInstanceDynamic;
 class UPointLightComponent;
+class UPopgunClientComponent;
 class USceneComponent;
 class UStaticMeshComponent;
 struct FCarrierBattleState;
@@ -46,10 +47,15 @@ public:
 
 	// Stationary-carriers map ("carriers" Welcome map name): Aurora (friendly) then Bastion (enemy) radar blips
 	bool IsCarriersLayout() const { return bCarriersLayout; }
+	// True while showing the purely visual offline menu backdrop loaded from maps/carriers.toml
+	bool IsMenuBackdropLayout() const { return bMenuBackdropLayout; }
 	TArray<FVector> GetCarrierBlipLocationsCm() const;
 
-	// Applies the Welcome map name: only name "carriers" with the v2 hash switches to carriers; any other welcomed server restores legacy
-	void SyncServerMap(const FString& MapName, int64 MapHash);
+	// Builds the carriers arena layout once the client map is ready, or restores the menu backdrop when not ready
+	void SyncMapReady(const UPopgunClientComponent* Client);
+	// Loads maps/carriers.toml via the SDK into a temporary client to spawn the offline menu backdrop
+	void BuildMenuBackdropLayout();
+	void ClearCarriersLayout();
 	// Marks a fresh connection so the next carriers spawn faces world +X again
 	void NotifyServerSessionStarted();
 	// True once per spawn/session on the carriers layout: the pawn must face world +X
@@ -83,17 +89,11 @@ private:
 
 	void SpawnLightingAndPostProcess();
 	void SpawnCelestialBackdrop();
-	void SpawnArenaLandmarks();
-	void SpawnLegacyLandmarks();
-	void SpawnStations();
-	void SpawnOverdriveGates();
-	void SpawnRepairBeacons();
-	void SpawnAsteroids();
+	void SpawnAsteroidsFromObstacles();
 	void UpdateArenaAnimations(float DeltaSeconds);
 
-	void SwitchToCarriersLayout();
-	void RestoreLegacyLayout();
-	void RebuildServerObstacles();
+	void BuildCarriersLayout(const UPopgunClientComponent* Client);
+	void RebuildServerObstacles(const UPopgunClientComponent* Client);
 	void SpawnCarrierShips();
 	void CreateCarrierEffectPools();
 	void UpdateCarrierSalvos(float DeltaSeconds);
@@ -105,9 +105,10 @@ private:
 	TArray<FRotatingProp> RotatingProps;
 	TArray<FGateState> Gates;
 	TArray<FBeaconState> Beacons;
-	TArray<TWeakObjectPtr<AActor>> LegacyLandmarkActors;
+	TArray<TWeakObjectPtr<AActor>> AsteroidActors;
 	TSharedPtr<FCarrierBattleState> CarrierBattle;
 	bool bCarriersLayout = false;
+	bool bMenuBackdropLayout = false;
 	bool bCarrierFacingPending = false;
 	float ElapsedTime = 0.0f;
 };

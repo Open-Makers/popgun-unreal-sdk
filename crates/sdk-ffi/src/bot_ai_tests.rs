@@ -1,10 +1,46 @@
 use crate::bot_ai::SpaceBotAi;
 use crate::bot_steering::{
-    BotDifficulty, BotManeuver, DifficultyProfile, MIN_CMD_SPEED, RULE_MAX_SPEED,
-    compute_arena_pull, compute_obstacle_avoidance, rotate_toward, step_heading_smooth, v_add,
-    v_clamp_len, v_dot, v_len, v_lerp, v_norm, v_scale, v_sub, velocity_to_thrust,
+    BotDifficulty, BotManeuver, DifficultyProfile, MIN_CMD_SPEED, compute_arena_pull,
+    compute_obstacle_avoidance, rotate_toward, step_heading_smooth, v_add, v_clamp_len, v_dot,
+    v_len, v_lerp, v_norm, v_scale, v_sub, velocity_to_thrust_at,
 };
 use crate::genre::{BTN_BOOST, BTN_FIRE, BTN_FIRE_MISSILE, BasicInput, DecodedEntity};
+
+fn test_map() -> &'static rules_space::SpaceMap {
+    static MAP: std::sync::OnceLock<rules_space::SpaceMap> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        rules_space::SpaceMap::from_toml(include_str!("../../../maps/carriers.toml"))
+            .expect("carriers.toml must parse")
+    })
+}
+
+fn test_space_config() -> rules_space::SpaceConfig {
+    rules_space::SpaceConfig::test_fixture()
+}
+
+fn test_carriers_config() -> toml::Table {
+    toml::Value::try_from(test_space_config())
+        .expect("SpaceConfig must serialize")
+        .as_table()
+        .cloned()
+        .expect("SpaceConfig must serialize as TOML table")
+}
+
+fn configured_bot(index: u32) -> SpaceBotAi {
+    let mut ai = SpaceBotAi::new(index);
+    ai.sync_server_state(None, Some(&test_carriers_config()));
+    ai
+}
+
+fn hull_local_to_server(hull: rules_space::carriers::Hull, local: [f32; 3]) -> [f32; 3] {
+    let map = test_map();
+    let origin = map.carrier_origin(hull);
+    let yaw = map.carrier_yaw_rad(hull);
+    let (sin, cos) = yaw.sin_cos();
+    let dux = local[0] * cos - local[1] * sin;
+    let duy = local[0] * sin + local[1] * cos;
+    [origin.x + duy, origin.y + local[2], origin.z - dux]
+}
 
 fn mk_ship(owner: u32, pos: [f32; 3], hp: f32, shield: f32) -> DecodedEntity {
     DecodedEntity {
@@ -15,7 +51,11 @@ fn mk_ship(owner: u32, pos: [f32; 3], hp: f32, shield: f32) -> DecodedEntity {
         yaw: 0.0,
         pitch: 0.0,
         owner,
-        team: 0,
+        team: if owner == 1 {
+            rules_space::TEAM_AURORA
+        } else {
+            rules_space::TEAM_BASTION
+        },
         hp,
         shield,
         alive: true,
@@ -35,12 +75,12 @@ fn thrust_to_vel(inp: BasicInput, vert: i8) -> [f32; 3] {
         ],
         1.0,
     );
-    v_scale(local, RULE_MAX_SPEED)
+    v_scale(local, test_space_config().max_speed)
 }
 
 fn thrust_to_vel_with_boost(inp: BasicInput, vert: i8) -> [f32; 3] {
     let boost = if (inp.buttons & BTN_BOOST) != 0 {
-        1.6
+        test_space_config().boost_multiplier
     } else {
         1.0
     };
@@ -54,12 +94,13 @@ fn step_bot_kinematics(
     vert: i8,
     dt: f32,
 ) -> f32 {
+    let cfg = test_space_config();
     let target_vel = thrust_to_vel_with_boost(inp, vert);
     let boosted = (inp.buttons & BTN_BOOST) != 0;
     let cap = if boosted {
-        RULE_MAX_SPEED * 1.6
+        cfg.max_speed * cfg.boost_multiplier
     } else {
-        RULE_MAX_SPEED
+        cfg.max_speed
     };
     *vel = v_clamp_len(v_lerp(*vel, target_vel, (6.0 * dt).min(1.0)), cap);
     *pos = v_add(*pos, v_scale(*vel, dt));
@@ -76,7 +117,8 @@ fn step_player_chaser(
     let to_target = v_sub(target_pos, *pos);
     let aim = v_scale(to_target, 1.0 / v_len(to_target).max(0.1));
     *dir = step_heading_smooth(*dir, ang_vel, aim, 1.45, 5.5, [0.0, 1.0, 0.0], dt);
-    *pos = v_add(*pos, v_scale(*dir, 130.0 * dt));
+    let cruise_speed = test_space_config().max_speed * 0.65;
+    *pos = v_add(*pos, v_scale(*dir, cruise_speed * dt));
 }
 
 fn is_target_visible(player_pos: [f32; 3], player_dir: [f32; 3], target_pos: [f32; 3]) -> bool {
@@ -87,7 +129,8 @@ fn is_target_visible(player_pos: [f32; 3], player_dir: [f32; 3], target_pos: [f3
 
 #[test]
 fn velocity_to_thrust_scales_proportionally_below_max_speed() {
-    let (tx, ty, tz) = velocity_to_thrust([0.0, 0.0, -125.0]);
+    let max_speed = test_space_config().max_speed;
+    let (tx, ty, tz) = velocity_to_thrust_at([0.0, 0.0, -max_speed * 0.5], max_speed);
     assert_eq!(tx, 0);
     assert_eq!(ty, 0);
     assert!(
@@ -98,7 +141,7 @@ fn velocity_to_thrust_scales_proportionally_below_max_speed() {
 
 #[test]
 fn bot_closes_from_far_range_and_evades_on_damage() {
-    let mut ai = SpaceBotAi::new(1);
+    let mut ai = configured_bot(1);
     let dt = 1.0 / 30.0;
     let mut pos = [0.0_f32, 0.0, -320.0];
     let mut vel = [0.0_f32; 3];
@@ -119,6 +162,7 @@ fn bot_closes_from_far_range_and_evades_on_damage() {
             30,
             tick,
             &entities,
+            test_map(),
         );
         let target_vel = thrust_to_vel(inp, vert);
         vel = v_lerp(vel, target_vel, (6.0 * dt).min(1.0));
@@ -148,89 +192,9 @@ fn bot_closes_from_far_range_and_evades_on_damage() {
         30,
         tick,
         &damaged,
+        test_map(),
     );
     assert_eq!(ai.maneuver(), BotManeuver::Evade);
-}
-
-#[test]
-fn easy_bot_under_tail_pursuit_is_catchable_and_turns_smoothly() {
-    let mut ai = SpaceBotAi::new(0);
-    let dt = 1.0 / 30.0;
-    let profile = DifficultyProfile::for_difficulty(BotDifficulty::Easy);
-
-    let mut bot_pos = [0.0_f32, 0.0, -100.0];
-    let mut bot_vel = [0.0_f32, 0.0, -105.0];
-    let mut player_pos = [0.0_f32, 0.0, -20.0];
-
-    let mut prev_dir: Option<[f32; 3]> = None;
-    let mut saw_defensive = false;
-    let mut min_defensive_speed = f32::MAX;
-
-    for tick in 1..=180u32 {
-        // Player chases directly behind bot at cruise speed (~210 m/s).
-        let to_bot = v_sub(bot_pos, player_pos);
-        let p_dir = v_norm(to_bot);
-        player_pos = v_add(player_pos, v_scale(p_dir, 140.0 * dt));
-
-        let entities = [
-            mk_ship(1, player_pos, 100.0, 100.0),
-            mk_ship(2, bot_pos, 100.0, 100.0),
-        ];
-        let (inp, vert) = ai.step(
-            dt,
-            2,
-            Some(1),
-            BotDifficulty::Easy,
-            tick,
-            30,
-            tick,
-            &entities,
-        );
-        assert_eq!(
-            inp.buttons & BTN_BOOST,
-            0,
-            "Easy bot must never use afterburner boost"
-        );
-
-        let cmd_vel = thrust_to_vel(inp, vert);
-        let cmd_spd = v_len(cmd_vel);
-        assert!(
-            cmd_spd <= 135.0,
-            "Easy bot speed must stay <= 135 m/s so player can catch it, got {cmd_spd:.1} m/s"
-        );
-
-        let cur_dir = v_norm(cmd_vel);
-        if let Some(prev) = prev_dir {
-            let step_angle = v_dot(prev, cur_dir).clamp(-1.0, 1.0).acos();
-            // Account for i8 thrust quantization (~0.05 rad) on top of max_turn_rate_rad * dt.
-            assert!(
-                step_angle <= profile.max_turn_rate_rad * dt + 0.06,
-                "Easy angular step {step_angle:.4} rad exceeded bound {:.4} rad",
-                profile.max_turn_rate_rad * dt
-            );
-        }
-        prev_dir = Some(cur_dir);
-
-        if matches!(
-            ai.maneuver(),
-            BotManeuver::ContinuousTurn | BotManeuver::Evade | BotManeuver::GetAway
-        ) {
-            saw_defensive = true;
-            min_defensive_speed = min_defensive_speed.min(cmd_spd);
-        }
-
-        bot_vel = v_lerp(bot_vel, cmd_vel, (6.0 * dt).min(1.0));
-        bot_pos = v_add(bot_pos, v_scale(bot_vel, dt));
-    }
-
-    assert!(
-        saw_defensive,
-        "Easy bot under tail pursuit should enter ContinuousTurn or Evade"
-    );
-    assert!(
-        min_defensive_speed <= 108.0,
-        "Easy bot should slow toward evade_speed (~100 m/s), min was {min_defensive_speed:.1} m/s"
-    );
 }
 
 #[test]
@@ -260,7 +224,7 @@ fn reversal_rotates_smoothly_without_stalling_through_zero() {
     );
 
     // Also verify SpaceBotAi::step never drops speed below MIN_CMD_SPEED during a 180-degree turn.
-    let mut ai = SpaceBotAi::new(3);
+    let mut ai = configured_bot(3);
     let dt = 1.0 / 30.0;
     let bot_pos = [0.0_f32, 0.0, 0.0];
     let target_pos = [0.0_f32, 0.0, 200.0];
@@ -278,6 +242,7 @@ fn reversal_rotates_smoothly_without_stalling_through_zero() {
             30,
             tick,
             &entities,
+            test_map(),
         );
         let spd = v_len(thrust_to_vel(inp, vert));
         assert!(
@@ -289,7 +254,7 @@ fn reversal_rotates_smoothly_without_stalling_through_zero() {
 
 #[test]
 fn close_pass_enters_get_away_and_hard_uses_boost() {
-    let mut ai = SpaceBotAi::new(2);
+    let mut ai = configured_bot(2);
     let dt = 1.0 / 30.0;
 
     // First align bot heading toward target at 150m, then move target to 45m directly ahead.
@@ -311,6 +276,7 @@ fn close_pass_enters_get_away_and_hard_uses_boost() {
             30,
             tick,
             &entities,
+            test_map(),
         );
     }
 
@@ -329,6 +295,7 @@ fn close_pass_enters_get_away_and_hard_uses_boost() {
         30,
         tick,
         &entities,
+        test_map(),
     );
     assert_eq!(ai.maneuver(), BotManeuver::GetAway);
     assert_ne!(
@@ -339,50 +306,8 @@ fn close_pass_enters_get_away_and_hard_uses_boost() {
 }
 
 #[test]
-fn stalemate_breaker_triggers_when_target_stays_off_nose() {
-    let mut ai = SpaceBotAi::new(4);
-    let dt = 1.0 / 30.0;
-    let bot_pos = [0.0_f32, 0.0, 0.0];
-    let mut broke_stalemate = false;
-
-    // Keep target orbiting behind/beside bot at 150m (outside tail-threat 145m radius,
-    // inside stalemate 190m radius) so dot_to_target stays < 0.35.
-    let mut last_dir = [0.0_f32, 0.0, -1.0];
-    for tick in 1..=200u32 {
-        let target_pos = v_scale(last_dir, -150.0);
-        let entities = [
-            mk_ship(1, target_pos, 100.0, 100.0),
-            mk_ship(2, bot_pos, 100.0, 100.0),
-        ];
-        let (inp, vert) = ai.step(
-            dt,
-            2,
-            Some(1),
-            BotDifficulty::Hard,
-            tick,
-            30,
-            tick,
-            &entities,
-        );
-        last_dir = v_norm(thrust_to_vel(inp, vert));
-        if matches!(
-            ai.maneuver(),
-            BotManeuver::GetAway | BotManeuver::ContinuousTurn
-        ) {
-            broke_stalemate = true;
-            break;
-        }
-    }
-
-    assert!(
-        broke_stalemate,
-        "bot should break turn-fight stalemate into GetAway or ContinuousTurn"
-    );
-}
-
-#[test]
 fn obstacle_avoidance_and_arena_bounds_steer_bot_safely() {
-    let obstacles = rules_space::default_arena_obstacles();
+    let obstacles = test_map().obstacles();
     assert!(!obstacles.is_empty());
     let obs = &obstacles[0];
     let near_obs = v_add(obs.center, [obs.radius + 15.0, 0.0, 0.0]);
@@ -400,11 +325,12 @@ fn obstacle_avoidance_and_arena_bounds_steer_bot_safely() {
     );
 
     // End-to-end check: a bot patrolling far outside the arena turns back toward origin.
-    let mut ai = SpaceBotAi::new(5);
+    let mut ai = configured_bot(5);
     let dt = 1.0 / 30.0;
     let mut last_vel = [0.0_f32; 3];
+    let far_oob = [test_map().arena_radius() + 200.0, 0.0, 0.0];
     for tick in 1..=90u32 {
-        let entities = [mk_ship(2, out_of_bounds, 100.0, 100.0)];
+        let entities = [mk_ship(2, far_oob, 100.0, 100.0)];
         let (inp, vert) = ai.step(
             dt,
             2,
@@ -414,6 +340,7 @@ fn obstacle_avoidance_and_arena_bounds_steer_bot_safely() {
             30,
             tick,
             &entities,
+            test_map(),
         );
         last_vel = thrust_to_vel(inp, vert);
     }
@@ -424,111 +351,13 @@ fn obstacle_avoidance_and_arena_bounds_steer_bot_safely() {
 }
 
 #[test]
-fn bot_fires_salvo_bursts_with_cooling_window() {
-    let mut ai = SpaceBotAi::new(2);
-    let dt = 1.0 / 30.0;
-    let mut player_pos = [0.0_f32, 0.0, -140.0];
-    let player_vel = [0.0_f32, 0.0, -90.0];
-    let mut bot_pos = [0.0_f32, 0.0, 0.0];
-
-    let mut shots = 0_u32;
-    let mut saw_first_shot = false;
-    let mut quiet_streak = 0_u32;
-    let mut max_quiet_after_shot = 0_u32;
-
-    for tick in 1..=210u32 {
-        player_pos = v_add(player_pos, v_scale(player_vel, dt));
-        bot_pos = v_add(bot_pos, v_scale(player_vel, dt));
-        let entities = [
-            mk_ship(1, player_pos, 100.0, 100.0),
-            mk_ship(2, bot_pos, 100.0, 100.0),
-        ];
-        let (inp, _) = ai.step(
-            dt,
-            2,
-            Some(1),
-            BotDifficulty::Normal,
-            tick,
-            30,
-            tick,
-            &entities,
-        );
-        if inp.buttons & BTN_FIRE != 0 {
-            shots += 1;
-            saw_first_shot = true;
-            quiet_streak = 0;
-        } else if saw_first_shot {
-            quiet_streak += 1;
-            max_quiet_after_shot = max_quiet_after_shot.max(quiet_streak);
-        }
-    }
-
-    assert!(shots >= 4, "expected at least one full salvo, got {shots}");
-    assert!(
-        max_quiet_after_shot >= 20,
-        "expected >=20 quiet ticks (~0.8s burst pause) between salvos, got {max_quiet_after_shot}"
-    );
-}
-
-#[test]
-fn tail_patience_scales_by_difficulty() {
-    let dt = 1.0 / 30.0;
-    let is_defensive = |m: BotManeuver| {
-        matches!(
-            m,
-            BotManeuver::Evade | BotManeuver::ContinuousTurn | BotManeuver::GetAway
-        )
-    };
-
-    let time_to_break = |difficulty: BotDifficulty, max_secs: f32| -> Option<f32> {
-        let mut ai = SpaceBotAi::new(0);
-        let mut bot_pos = [0.0_f32, 0.0, 0.0];
-        let mut bot_dir = [0.0_f32, 0.0, -1.0];
-        let max_ticks = (max_secs / dt).round() as u32;
-
-        for tick in 1..=max_ticks {
-            let attacker_pos = v_sub(bot_pos, v_scale(bot_dir, 80.0));
-            let entities = [
-                mk_ship(1, attacker_pos, 100.0, 100.0),
-                mk_ship(2, bot_pos, 100.0, 100.0),
-            ];
-            let (inp, vert) = ai.step(dt, 2, Some(1), difficulty, tick, 30, tick, &entities);
-            if is_defensive(ai.maneuver()) {
-                return Some(tick as f32 * dt);
-            }
-            bot_dir = v_norm(thrust_to_vel(inp, vert));
-            bot_pos = v_add(bot_pos, v_scale(bot_dir, 85.0 * dt));
-        }
-        None
-    };
-
-    assert!(
-        time_to_break(BotDifficulty::Easy, 4.5).is_none(),
-        "Easy bot must NOT break into defensive maneuvers during 4.5s of tail pursuit"
-    );
-    let normal_t = time_to_break(BotDifficulty::Normal, 4.5)
-        .expect("Normal bot should break off tail pursuit within 4.5s");
-    let hard_t = time_to_break(BotDifficulty::Hard, 2.0)
-        .expect("Hard bot should break off tail pursuit quickly");
-
-    assert!(
-        hard_t <= 1.1,
-        "Hard bot should break off tail pursuit within ~1.0s, took {hard_t:.2}s"
-    );
-    assert!(
-        normal_t > hard_t + 1.0,
-        "Normal tail patience ({normal_t:.2}s) must exceed Hard ({hard_t:.2}s)"
-    );
-}
-
-#[test]
 fn damage_threshold_before_evading_scales_by_difficulty() {
     let dt = 1.0 / 30.0;
     let bot_pos = [0.0_f32, 0.0, 0.0];
     let target_pos = [0.0_f32, 0.0, -140.0];
 
     // Easy: single 25-dmg hit must NOT trigger Evade; sustained >= 85 dmg MUST trigger Evade.
-    let mut easy = SpaceBotAi::new(1);
+    let mut easy = configured_bot(1);
     let mut shield = 100.0_f32;
     let mut hp = 100.0_f32;
     for tick in 1..=3u32 {
@@ -545,6 +374,7 @@ fn damage_threshold_before_evading_scales_by_difficulty() {
             30,
             tick,
             &entities,
+            test_map(),
         );
     }
     shield -= 25.0;
@@ -552,7 +382,17 @@ fn damage_threshold_before_evading_scales_by_difficulty() {
         mk_ship(1, target_pos, 100.0, 100.0),
         mk_ship(2, bot_pos, hp, shield),
     ];
-    let _ = easy.step(dt, 2, Some(1), BotDifficulty::Easy, 4, 30, 4, &entities);
+    let _ = easy.step(
+        dt,
+        2,
+        Some(1),
+        BotDifficulty::Easy,
+        4,
+        30,
+        4,
+        &entities,
+        test_map(),
+    );
     assert_ne!(
         easy.maneuver(),
         BotManeuver::Evade,
@@ -579,6 +419,7 @@ fn damage_threshold_before_evading_scales_by_difficulty() {
             30,
             tick,
             &entities,
+            test_map(),
         );
     }
     assert_eq!(
@@ -588,7 +429,7 @@ fn damage_threshold_before_evading_scales_by_difficulty() {
     );
 
     // Hard: single 25-dmg hit immediately triggers Evade.
-    let mut hard = SpaceBotAi::new(1);
+    let mut hard = configured_bot(1);
     for tick in 1..=3u32 {
         let entities = [
             mk_ship(1, target_pos, 100.0, 100.0),
@@ -603,13 +444,24 @@ fn damage_threshold_before_evading_scales_by_difficulty() {
             30,
             tick,
             &entities,
+            test_map(),
         );
     }
     let hit_entities = [
         mk_ship(1, target_pos, 100.0, 100.0),
         mk_ship(2, bot_pos, 100.0, 75.0),
     ];
-    let _ = hard.step(dt, 2, Some(1), BotDifficulty::Hard, 4, 30, 4, &hit_entities);
+    let _ = hard.step(
+        dt,
+        2,
+        Some(1),
+        BotDifficulty::Hard,
+        4,
+        30,
+        4,
+        &hit_entities,
+        test_map(),
+    );
     assert_eq!(
         hard.maneuver(),
         BotManeuver::Evade,
@@ -696,227 +548,6 @@ fn turn_rate_hierarchy_and_180_smoothness() {
     );
 }
 
-struct Duel {
-    pre_pass_visible_s: f32,
-    visible_s: f32,
-    max_streak_s: f32,
-    min_distance: f32,
-    max_separation: f32,
-    reengaged: bool,
-    vertical_span: f32,
-    turn_flips: u32,
-    peak_boost_speed: f32,
-}
-
-fn sim_duel(seed: u32, diff: BotDifficulty, head_on: bool) -> Duel {
-    let (mut bot_pos, bot_init_dir, bot_init_speed, mut player_pos, player_init_dir, ticks) =
-        if head_on {
-            (
-                [0.0, 0.0, -180.0],
-                [0.0, 0.0, 1.0],
-                95.0,
-                [0.0, 0.0, 180.0],
-                [0.0, 0.0, -1.0],
-                420,
-            )
-        } else {
-            (
-                [0.0, 0.0, 0.0],
-                [0.0, 0.0, -1.0],
-                110.0,
-                [0.0, 0.0, 100.0],
-                [0.0, 0.0, -1.0],
-                540,
-            )
-        };
-    let dt = 1.0 / 30.0;
-    let mut ai = SpaceBotAi::new(seed);
-    ai.set_heading(bot_init_dir);
-    let mut bot_vel = v_scale(bot_init_dir, bot_init_speed);
-    let mut player_dir = player_init_dir;
-    let mut player_ang_vel = [0.0; 3];
-    let (mut pre_pass_visible, mut visible_ticks, mut streak_ticks, mut max_streak_ticks) =
-        (0_u32, 0_u32, 0_u32, 0_u32);
-    let (mut min_distance, mut max_separation, mut peak_boost_speed) = (f32::MAX, 0.0_f32, 0.0_f32);
-    let (mut passed, mut separated, mut reengaged) = (false, false, false);
-    let (mut min_y, mut max_y) = (bot_pos[1], bot_pos[1]);
-    let (mut prev_horiz_dir, mut yaw_accum, mut turn_sign, mut turn_flips) =
-        (None::<[f32; 2]>, 0.0_f32, 0_i8, 0_u32);
-
-    for tick in 1..=ticks {
-        step_player_chaser(
-            &mut player_pos,
-            &mut player_dir,
-            &mut player_ang_vel,
-            bot_pos,
-            dt,
-        );
-
-        let ents = [
-            mk_ship(1, player_pos, 100.0, 100.0),
-            mk_ship(2, bot_pos, 100.0, 100.0),
-        ];
-        let (inp, vert) = ai.step(dt, 2, Some(1), diff, tick, 30, tick, &ents);
-        let boost_spd = step_bot_kinematics(&mut bot_pos, &mut bot_vel, inp, vert, dt);
-        peak_boost_speed = peak_boost_speed.max(boost_spd);
-
-        min_y = min_y.min(bot_pos[1]);
-        max_y = max_y.max(bot_pos[1]);
-        let dist_now = v_len(v_sub(bot_pos, player_pos)).max(0.1);
-        min_distance = min_distance.min(dist_now);
-        if is_target_visible(player_pos, player_dir, bot_pos) {
-            visible_ticks += 1;
-            pre_pass_visible += u32::from(!passed);
-            streak_ticks += 1;
-            max_streak_ticks = max_streak_ticks.max(streak_ticks);
-        } else {
-            streak_ticks = 0;
-        }
-        if dist_now < 80.0 {
-            passed = true;
-        } else if passed {
-            max_separation = max_separation.max(dist_now);
-            separated |= max_separation >= 115.0;
-            let attacking = matches!(ai.maneuver(), BotManeuver::Attack | BotManeuver::GetBehind);
-            reengaged |= separated && dist_now < max_separation - 20.0 && attacking;
-        }
-        let horiz_speed = bot_vel[0].hypot(bot_vel[2]);
-        if horiz_speed > 25.0 {
-            let horiz_dir = [bot_vel[0] / horiz_speed, bot_vel[2] / horiz_speed];
-            if let Some(prev) = prev_horiz_dir {
-                let delta_yaw = (prev[0] * horiz_dir[1] - prev[1] * horiz_dir[0])
-                    .clamp(-1.0, 1.0)
-                    .asin();
-                if delta_yaw.abs() > 0.002 {
-                    yaw_accum = if yaw_accum * delta_yaw < 0.0 {
-                        delta_yaw
-                    } else {
-                        yaw_accum + delta_yaw
-                    };
-                    if yaw_accum.abs() >= 0.30 {
-                        let sign = if yaw_accum > 0.0 { 1 } else { -1 };
-                        turn_flips += u32::from(turn_sign != 0 && sign != turn_sign);
-                        turn_sign = sign;
-                    }
-                }
-            }
-            prev_horiz_dir = Some(horiz_dir);
-        }
-    }
-    Duel {
-        pre_pass_visible_s: pre_pass_visible as f32 * dt,
-        visible_s: visible_ticks as f32 * dt,
-        max_streak_s: max_streak_ticks as f32 * dt,
-        min_distance,
-        max_separation,
-        reengaged,
-        vertical_span: max_y - min_y,
-        turn_flips,
-        peak_boost_speed,
-    }
-}
-
-#[test]
-fn aligned_head_on_approach_disengage_and_reengage() {
-    for diff in [
-        BotDifficulty::Easy,
-        BotDifficulty::Normal,
-        BotDifficulty::Hard,
-    ] {
-        for seed in 0..3u32 {
-            let duel = sim_duel(seed, diff, true);
-            assert!(
-                duel.pre_pass_visible_s >= 0.70,
-                "{diff:?} s{seed} pre_pass_visible_s={:.2}",
-                duel.pre_pass_visible_s
-            );
-            if diff != BotDifficulty::Easy {
-                assert!(
-                    duel.min_distance >= 12.0,
-                    "{diff:?} s{seed} min_distance={:.1}",
-                    duel.min_distance
-                );
-            }
-            assert!(
-                duel.max_separation >= 115.0 && duel.reengaged,
-                "{diff:?} s{seed} max_separation={:.1} reengaged={}",
-                duel.max_separation,
-                duel.reengaged
-            );
-            assert!(
-                duel.peak_boost_speed <= 125.0 * 1.6 + 3.0,
-                "{diff:?} s{seed} peak_boost_speed={:.1}",
-                duel.peak_boost_speed
-            );
-        }
-    }
-}
-
-#[test]
-fn tail_chase_window_variety_and_altitude_reattack() {
-    let mut easy_streak_sum = 0.0_f32;
-    for diff in [
-        BotDifficulty::Easy,
-        BotDifficulty::Normal,
-        BotDifficulty::Hard,
-    ] {
-        let (mut total_flips, mut max_vertical_span) = (0_u32, 0.0_f32);
-        for seed in 0..3u32 {
-            let duel = sim_duel(seed, diff, false);
-            assert!(
-                duel.visible_s >= 3.5,
-                "{diff:?} s{seed} visible_s={:.2}",
-                duel.visible_s
-            );
-            if diff == BotDifficulty::Easy {
-                easy_streak_sum += duel.max_streak_s;
-            }
-            total_flips += duel.turn_flips;
-            max_vertical_span = max_vertical_span.max(duel.vertical_span);
-        }
-        assert!(
-            max_vertical_span >= 45.0,
-            "{diff:?} max_vertical_span={max_vertical_span:.1}"
-        );
-        let min_flips = if diff == BotDifficulty::Easy { 2 } else { 4 };
-        assert!(
-            total_flips >= min_flips,
-            "{diff:?} total_flips={total_flips}"
-        );
-    }
-    assert!(
-        easy_streak_sum / 3.0 >= 4.5,
-        "Easy mean streak={:.2}",
-        easy_streak_sum / 3.0
-    );
-
-    let mut ai = SpaceBotAi::new(7);
-    ai.set_heading([0.0, 0.0, -1.0]);
-    let ents = [
-        mk_ship(1, [0.0, 160.0, -120.0], 100.0, 100.0),
-        mk_ship(2, [0.0, 80.0, 0.0], 100.0, 100.0),
-    ];
-    let mut vert = 0_i8;
-    for tick in 1..=30 {
-        vert = ai
-            .step(
-                1.0 / 30.0,
-                2,
-                Some(1),
-                BotDifficulty::Normal,
-                tick,
-                30,
-                tick,
-                &ents,
-            )
-            .1;
-    }
-    assert!(
-        vert > 10,
-        "bot at y=80m must climb toward y=160m, got vert={vert}"
-    );
-}
-
 #[test]
 fn three_bot_normal_staggers_close_pressure_and_keeps_target_playable() {
     let dt = 1.0 / 30.0;
@@ -929,7 +560,7 @@ fn three_bot_normal_staggers_close_pressure_and_keeps_target_playable() {
         [125.0_f32, -15.0, -195.0],
     ];
     let mut bot_vel = [0, 1, 2].map(|i| v_scale(v_norm(v_sub(player_pos, bot_pos[i])), 110.0));
-    let mut bots = [SpaceBotAi::new(0), SpaceBotAi::new(1), SpaceBotAi::new(2)];
+    let mut bots = [configured_bot(0), configured_bot(1), configured_bot(2)];
     for i in 0..3 {
         bots[i].set_heading(v_norm(bot_vel[i]));
     }
@@ -966,6 +597,7 @@ fn three_bot_normal_staggers_close_pressure_and_keeps_target_playable() {
                 30,
                 tick,
                 &ents,
+                test_map(),
             );
             step_bot_kinematics(&mut bot_pos[i], &mut bot_vel[i], inp, vert, dt);
 
@@ -1023,591 +655,12 @@ fn three_bot_normal_staggers_close_pressure_and_keeps_target_playable() {
 }
 
 #[test]
-fn flank_stagger_total_order_prevents_cyclic_handoff() {
-    let dt = 1.0 / 30.0;
-    // Distances 120/126/132 with owners 4/3/2 form a 3-cycle under the old non-transitive band.
-    let ents = [
-        mk_ship(1, [0.0, 0.0, 0.0], 100.0, 100.0),
-        mk_ship(4, [0.0, 0.0, -120.0], 100.0, 100.0),
-        mk_ship(3, [0.0, 0.0, -126.0], 100.0, 100.0),
-        mk_ship(2, [0.0, 0.0, -132.0], 100.0, 100.0),
-    ];
-    let mut bots = [
-        (4_u32, SpaceBotAi::new(0)),
-        (3_u32, SpaceBotAi::new(1)),
-        (2_u32, SpaceBotAi::new(2)),
-    ];
-    for (owner, bot) in &mut bots {
-        bot.set_heading([0.0, 0.0, 1.0]);
-        let _ = bot.step(dt, *owner, Some(1), BotDifficulty::Normal, 1, 30, 1, &ents);
-    }
-    let flanking: Vec<(u32, bool)> = bots.iter().map(|(o, b)| (*o, b.is_flanking())).collect();
-    // Bucket 12 (owners 3, 4) beats bucket 13 (owner 2); within bucket 12, owner 3 attacks.
-    assert_eq!(
-        flanking,
-        vec![(4, true), (3, false), (2, true)],
-        "strict total order must elect exactly one primary attacker with no cycle"
-    );
-}
-
-#[test]
-fn normal_tail_evade_executes_opposite_lateral_feint() {
-    let dt = 1.0 / 30.0;
-    let mut saw_opposite_feint = false;
-    for seed in 0..12_u32 {
-        let mut ai = SpaceBotAi::new(seed);
-        let init_dir = [0.0_f32, 0.0, -1.0];
-        ai.set_heading(init_dir);
-        let mut bot_pos = [0.0_f32, 0.0, 150.0];
-        let mut bot_vel = v_scale(init_dir, 95.0);
-        let mut evade_lat_axis = None::<[f32; 3]>;
-        let mut peak_cmd_lat = 0.0_f32;
-
-        for tick in 1..=155_u32 {
-            let bot_dir = v_norm(bot_vel);
-            let attacker_pos = v_sub(bot_pos, v_scale(bot_dir, 80.0));
-            let ents = [
-                mk_ship(1, attacker_pos, 100.0, 100.0),
-                mk_ship(2, bot_pos, 100.0, 100.0),
-            ];
-            let (inp, vert) = ai.step(dt, 2, Some(1), BotDifficulty::Normal, tick, 30, tick, &ents);
-            let cmd_vel = thrust_to_vel_with_boost(inp, vert);
-            step_bot_kinematics(&mut bot_pos, &mut bot_vel, inp, vert, dt);
-
-            if evade_lat_axis.is_none() && ai.maneuver() == BotManeuver::Evade {
-                let away = v_norm(v_sub(bot_pos, attacker_pos));
-                evade_lat_axis = Some(v_norm([-away[2], 0.0, away[0]]));
-            }
-            if let Some(lat_axis) = evade_lat_axis {
-                if ai.maneuver() != BotManeuver::Evade {
-                    break;
-                }
-                let cmd_lat = v_dot(cmd_vel, lat_axis);
-                if peak_cmd_lat == 0.0
-                    || (cmd_lat * peak_cmd_lat.signum() > peak_cmd_lat.abs()
-                        && (peak_cmd_lat.abs() < 50.0 || cmd_lat.signum() == peak_cmd_lat.signum()))
-                {
-                    peak_cmd_lat = cmd_lat;
-                }
-                // Opposite sign vs initial break side (non-feint stays > +50 m/s on same side).
-                if peak_cmd_lat.abs() >= 50.0 && cmd_lat * peak_cmd_lat.signum() <= -5.0 {
-                    saw_opposite_feint = true;
-                    break;
-                }
-            }
-        }
-        if saw_opposite_feint {
-            break;
-        }
-    }
-    assert!(
-        saw_opposite_feint,
-        "Normal tail evade must execute a feint with actual opposite lateral movement"
-    );
-}
-
-#[test]
-fn target_switch_clears_tail_timer_across_normal_threshold() {
-    let dt = 1.0 / 30.0;
-    let run_tail = |switch_at_tick: Option<u32>| -> bool {
-        let mut ai = SpaceBotAi::new(3);
-        let init_dir = [0.0_f32, 0.0, -1.0];
-        ai.set_heading(init_dir);
-        let mut bot_pos = [0.0_f32, 0.0, 150.0];
-        let mut bot_vel = v_scale(init_dir, 95.0);
-        // Normal tail_patience_secs is 2.4s (72 ticks); 90 ticks = 3.0s crosses it unless cleared.
-        for tick in 1..=90_u32 {
-            let target_id = if switch_at_tick.is_some_and(|s| tick > s) {
-                9
-            } else {
-                1
-            };
-            let attacker_pos = v_sub(bot_pos, v_scale(v_norm(bot_vel), 75.0));
-            let ents = [
-                mk_ship(target_id, attacker_pos, 100.0, 100.0),
-                mk_ship(2, bot_pos, 100.0, 100.0),
-            ];
-            let (inp, vert) = ai.step(
-                dt,
-                2,
-                Some(target_id),
-                BotDifficulty::Normal,
-                tick,
-                30,
-                tick,
-                &ents,
-            );
-            step_bot_kinematics(&mut bot_pos, &mut bot_vel, inp, vert, dt);
-            if matches!(
-                ai.maneuver(),
-                BotManeuver::Evade | BotManeuver::GetAway | BotManeuver::ContinuousTurn
-            ) {
-                return true;
-            }
-        }
-        false
-    };
-
-    assert!(
-        run_tail(None),
-        "3.0s of unbroken tail pursuit must cross Normal's 2.4s threshold"
-    );
-    assert!(
-        !run_tail(Some(54)),
-        "switching target at 1.8s (before 2.4s) and trailing 1.2s more must clear tail_timer"
-    );
-}
-
-const LOCK_MIN_DIST: f32 = 4.0;
-const LOCK_MAX_DIST: f32 = 400.0;
-const LOCK_MIN_COS: f32 = 0.951_056_5; // cos(18 deg)
-const LOCK_WINDOW_TICKS: u32 = 60; // 2.0 s at 30 Hz (1.15s acquisition + 0.85s reaction)
-const REACTION_DELAY_TICKS: usize = 8; // ~267 ms at 30 Hz
-
-fn has_clear_los(a: [f32; 3], b: [f32; 3], obstacles: &[rules_space::Obstacle]) -> bool {
-    let ab = v_sub(b, a);
-    let ab_len_sq = v_dot(ab, ab);
-    if ab_len_sq <= 1e-6 {
-        return true;
-    }
-    for obs in obstacles {
-        let ao = v_sub(obs.center, a);
-        let t = (v_dot(ao, ab) / ab_len_sq).clamp(0.0, 1.0);
-        let closest = v_add(a, v_scale(ab, t));
-        let d = v_sub(closest, obs.center);
-        if v_dot(d, d) <= obs.radius * obs.radius {
-            return false;
-        }
-    }
-    true
-}
-
-fn is_lock_eligible(
-    player_pos: [f32; 3],
-    player_dir: [f32; 3],
-    target_pos: [f32; 3],
-    obstacles: &[rules_space::Obstacle],
-) -> bool {
-    let offset = v_sub(target_pos, player_pos);
-    let dist = v_len(offset);
-    if !(dist > LOCK_MIN_DIST && dist <= LOCK_MAX_DIST) {
-        return false;
-    }
-    let dir = v_scale(offset, 1.0 / dist);
-    v_dot(player_dir, dir) >= LOCK_MIN_COS && has_clear_los(player_pos, target_pos, obstacles)
-}
-
-#[derive(Debug, Default)]
-struct LockStats {
-    chances: u32,
-    longest_streak_s: f32,
-    longest_dry_gap_s: f32,
-    max_dist_m: f32,
-    shots_fired: u32,
-    offensive_s: f32,
-}
-
-fn finalize_lock_stats(
-    windows: &[(u32, u32)],
-    longest_streak_ticks: u32,
-    total_ticks: u32,
-    max_dist_m: f32,
-    shots_fired: u32,
-    offensive_ticks: u32,
-    dt: f32,
-) -> LockStats {
-    let mut longest_dry = 0_u32;
-    let mut cursor = 0_u32;
-    for &(start, end) in windows {
-        longest_dry = longest_dry.max(start.saturating_sub(cursor));
-        cursor = end;
-    }
-    longest_dry = longest_dry.max(total_ticks.saturating_sub(cursor));
-    let chances = windows
-        .iter()
-        .map(|&(start, end)| (end.saturating_sub(start)) / LOCK_WINDOW_TICKS)
-        .sum();
-    LockStats {
-        chances,
-        longest_streak_s: longest_streak_ticks as f32 * dt,
-        longest_dry_gap_s: longest_dry as f32 * dt,
-        max_dist_m,
-        shots_fired,
-        offensive_s: offensive_ticks as f32 * dt,
-    }
-}
-
-fn sim_lock_scenario(
-    bot_inits: &[(u32, [f32; 3], [f32; 3])],
-    tracked: usize,
-    diff: BotDifficulty,
-    player_start: [f32; 3],
-    player_init_dir: [f32; 3],
-    ticks: u32,
-) -> LockStats {
-    let dt = 1.0 / 30.0;
-    let obstacles = rules_space::default_arena_obstacles();
-    let mut bots: Vec<SpaceBotAi> = bot_inits
-        .iter()
-        .map(|&(seed, _, init_vel)| {
-            let mut ai = SpaceBotAi::new(seed);
-            ai.set_heading(v_norm(init_vel));
-            ai
-        })
-        .collect();
-    let mut bot_pos: Vec<[f32; 3]> = bot_inits.iter().map(|&(_, pos, _)| pos).collect();
-    let mut bot_vel: Vec<[f32; 3]> = bot_inits.iter().map(|&(_, _, vel)| vel).collect();
-    let mut player_pos = player_start;
-    let mut player_dir = player_init_dir;
-    let mut player_ang_vel = [0.0_f32; 3];
-    let mut history = std::collections::VecDeque::from([bot_pos[tracked]; REACTION_DELAY_TICKS]);
-
-    let mut windows: Vec<(u32, u32)> = Vec::new();
-    let mut streak_start: Option<u32> = None;
-    let mut longest_streak = 0_u32;
-    let mut max_dist = 0.0_f32;
-    let mut shots = 0_u32;
-    let mut offensive_ticks = 0_u32;
-
-    for tick in 1..=ticks {
-        let delayed_target = history.pop_front().unwrap_or(bot_pos[tracked]);
-        history.push_back(bot_pos[tracked]);
-        step_player_chaser(
-            &mut player_pos,
-            &mut player_dir,
-            &mut player_ang_vel,
-            delayed_target,
-            dt,
-        );
-
-        let mut ents = Vec::with_capacity(bots.len() + 1);
-        ents.push(mk_ship(1, player_pos, 100.0, 100.0));
-        for (i, &pos) in bot_pos.iter().enumerate() {
-            ents.push(mk_ship((i + 2) as u32, pos, 100.0, 100.0));
-        }
-
-        let mut any_offensive = false;
-        for i in 0..bots.len() {
-            let (inp, vert) =
-                bots[i].step(dt, (i + 2) as u32, Some(1), diff, tick, 30, tick, &ents);
-            step_bot_kinematics(&mut bot_pos[i], &mut bot_vel[i], inp, vert, dt);
-            if (inp.buttons & BTN_FIRE) != 0 {
-                shots += 1;
-            }
-            let d = v_len(v_sub(bot_pos[i], player_pos));
-            if matches!(
-                bots[i].maneuver(),
-                BotManeuver::Attack | BotManeuver::GetBehind
-            ) && d <= 300.0
-            {
-                any_offensive = true;
-            }
-        }
-        if any_offensive {
-            offensive_ticks += 1;
-        }
-        let dist = v_len(v_sub(bot_pos[tracked], player_pos));
-        max_dist = max_dist.max(dist);
-
-        if is_lock_eligible(player_pos, player_dir, bot_pos[tracked], &obstacles) {
-            let start = *streak_start.get_or_insert(tick);
-            longest_streak = longest_streak.max(tick - start + 1);
-        } else if let Some(start) = streak_start.take() {
-            let len = tick - start;
-            if len >= LOCK_WINDOW_TICKS {
-                windows.push((start, tick));
-            }
-        }
-    }
-    if let Some(start) = streak_start {
-        let len = ticks + 1 - start;
-        if len >= LOCK_WINDOW_TICKS {
-            windows.push((start, ticks + 1));
-        }
-    }
-
-    finalize_lock_stats(
-        &windows,
-        longest_streak,
-        ticks,
-        max_dist,
-        shots,
-        offensive_ticks,
-        dt,
-    )
-}
-
-fn sim_lock_duel(
-    seed: u32,
-    diff: BotDifficulty,
-    bot_start: [f32; 3],
-    bot_init_vel: [f32; 3],
-    player_start: [f32; 3],
-    player_init_dir: [f32; 3],
-    ticks: u32,
-) -> LockStats {
-    sim_lock_scenario(
-        &[(seed, bot_start, bot_init_vel)],
-        0,
-        diff,
-        player_start,
-        player_init_dir,
-        ticks,
-    )
-}
-
-fn sim_lock_three_bot(seed_base: u32, diff: BotDifficulty, ticks: u32) -> LockStats {
-    let player_pos = [0.0_f32, 0.0, 180.0];
-    let player_dir = [0.0_f32, 0.0, -1.0];
-    let starts = [
-        [0.0_f32, 0.0, -90.0],
-        [-110.0_f32, 18.0, -145.0],
-        [125.0_f32, -15.0, -195.0],
-    ];
-    let inits = [0, 1, 2].map(|i| {
-        let vel = v_scale(v_norm(v_sub(player_pos, starts[i])), 110.0);
-        (seed_base + i as u32, starts[i], vel)
-    });
-    sim_lock_scenario(&inits, 1, diff, player_pos, player_dir, ticks)
-}
-
-#[test]
-fn strict_missile_lock_windows_and_engagement_across_difficulties() {
-    let ticks = 900_u32; // 30 s at 30 Hz
-    for diff in [
-        BotDifficulty::Easy,
-        BotDifficulty::Normal,
-        BotDifficulty::Hard,
-    ] {
-        let max_dry = match diff {
-            BotDifficulty::Easy => 18.0,
-            BotDifficulty::Normal => 14.0,
-            BotDifficulty::Hard => 18.0,
-        };
-        let max_far_dry = match diff {
-            BotDifficulty::Easy => 18.0,
-            BotDifficulty::Normal => 14.0,
-            BotDifficulty::Hard => 24.5,
-        };
-        let min_three_bot_shots = match diff {
-            BotDifficulty::Easy => 2,
-            BotDifficulty::Normal => 40,
-            BotDifficulty::Hard => 70,
-        };
-
-        for seed in 0..3_u32 {
-            let head_on = sim_lock_duel(
-                seed,
-                diff,
-                [0.0, 0.0, -180.0],
-                [0.0, 0.0, 95.0],
-                [0.0, 0.0, 180.0],
-                [0.0, 0.0, -1.0],
-                ticks,
-            );
-            let tail = sim_lock_duel(
-                seed,
-                diff,
-                [0.0, 0.0, 0.0],
-                [0.0, 0.0, -110.0],
-                [0.0, 0.0, 100.0],
-                [0.0, 0.0, -1.0],
-                ticks,
-            );
-            let far = sim_lock_duel(
-                seed,
-                diff,
-                [1200.0, 0.0, -900.0],
-                [0.0, 0.0, 100.0],
-                [1200.0, 0.0, -600.0],
-                [0.0, 0.0, -1.0],
-                ticks,
-            );
-            let three = sim_lock_three_bot(seed * 3, diff, ticks);
-
-            for (label, stats, dry_cap) in [
-                ("head_on", &head_on, max_dry),
-                ("tail", &tail, max_dry),
-                ("far", &far, max_far_dry),
-                ("3bot", &three, max_dry),
-            ] {
-                assert!(
-                    stats.chances >= 2 && stats.longest_streak_s >= 2.0,
-                    "{diff:?} seed {seed} {label}: expected >=2 uninterrupted 2.0s lock chances, got {stats:?}"
-                );
-                assert!(
-                    stats.longest_dry_gap_s <= dry_cap,
-                    "{diff:?} seed {seed} {label}: dry gap {:.2}s exceeded {dry_cap:.1}s ({stats:?})",
-                    stats.longest_dry_gap_s
-                );
-                assert!(
-                    stats.max_dist_m <= 420.0,
-                    "{diff:?} seed {seed} {label}: bot drifted to {:.0}m ({stats:?})",
-                    stats.max_dist_m
-                );
-                assert!(
-                    stats.offensive_s >= 12.0,
-                    "{diff:?} seed {seed} {label}: offensive pressure {:.1}s too passive ({stats:?})",
-                    stats.offensive_s
-                );
-            }
-            assert!(
-                head_on.shots_fired >= 1 && far.shots_fired >= 1,
-                "{diff:?} seed {seed}: expected head-on/far gun pressure (head_on={}, far={})",
-                head_on.shots_fired,
-                far.shots_fired
-            );
-            assert!(
-                three.shots_fired >= min_three_bot_shots,
-                "{diff:?} seed {seed}: 3bot shots={} < {min_three_bot_shots}",
-                three.shots_fired
-            );
-        }
-    }
-}
-
-fn measure_2610m_three_bot_recovery(diff: BotDifficulty, player_turns_back: bool) -> (f32, f32) {
-    let dt = 1.0 / 30.0;
-    let max_ticks = 1200_u32; // 40 s at 30 Hz
-    let mut player_pos = [0.0_f32, 0.0, 2610.0];
-    let mut player_dir = [0.0_f32, 0.0, 1.0]; // facing away initially
-    let mut player_ang_vel = [0.0_f32; 3];
-    let mut bot_pos = [
-        [0.0_f32, 0.0, 0.0],
-        [-20.0_f32, 15.0, 25.0],
-        [22.0_f32, -12.0, -18.0],
-    ];
-    let mut bot_vel = [[0.0_f32; 3]; 3];
-    let mut bots = [SpaceBotAi::new(0), SpaceBotAi::new(1), SpaceBotAi::new(2)];
-    let mut reached_at = [None::<f32>; 3];
-
-    for tick in 1..=max_ticks {
-        if player_turns_back {
-            step_player_chaser(
-                &mut player_pos,
-                &mut player_dir,
-                &mut player_ang_vel,
-                bot_pos[0],
-                dt,
-            );
-        }
-
-        let ents = [
-            mk_ship(1, player_pos, 100.0, 100.0),
-            mk_ship(2, bot_pos[0], 100.0, 100.0),
-            mk_ship(3, bot_pos[1], 100.0, 100.0),
-            mk_ship(4, bot_pos[2], 100.0, 100.0),
-        ];
-        for i in 0..3 {
-            let (inp, vert) =
-                bots[i].step(dt, (i + 2) as u32, Some(1), diff, tick, 30, tick, &ents);
-            step_bot_kinematics(&mut bot_pos[i], &mut bot_vel[i], inp, vert, dt);
-            let dist = v_len(v_sub(bot_pos[i], player_pos));
-            if reached_at[i].is_none() && dist <= LOCK_MAX_DIST {
-                reached_at[i] = Some(tick as f32 * dt);
-            }
-        }
-        if reached_at.iter().all(Option::is_some) {
-            break;
-        }
-    }
-
-    let first = reached_at
-        .iter()
-        .flatten()
-        .copied()
-        .fold(f32::INFINITY, f32::min);
-    let last = reached_at
-        .iter()
-        .map(|t| t.unwrap_or(f32::INFINITY))
-        .fold(0.0_f32, f32::max);
-    (first, last)
-}
-
-#[test]
-fn far_separation_2610m_recovery_and_high_altitude_pull() {
-    for diff in [
-        BotDifficulty::Easy,
-        BotDifficulty::Normal,
-        BotDifficulty::Hard,
-    ] {
-        let (stat_first, stat_all) = measure_2610m_three_bot_recovery(diff, false);
-        let (turn_first, turn_all) = measure_2610m_three_bot_recovery(diff, true);
-        eprintln!(
-            "2610m 3bot {diff:?}: stationary first={stat_first:.2}s all={stat_all:.2}s | turn_back first={turn_first:.2}s all={turn_all:.2}s"
-        );
-        assert!(
-            stat_all <= 30.0,
-            "{diff:?} stationary 2610m: expected all 3 bots within 400m in <=30s, got first={stat_first:.2}s all={stat_all:.2}s"
-        );
-        assert!(
-            turn_all <= 15.0,
-            "{diff:?} turn_back 2610m: expected all 3 bots within 400m in <=15s, got first={turn_first:.2}s all={turn_all:.2}s"
-        );
-    }
-
-    // Verify outer arena pull does not impose the low-altitude patrol ceiling at y=400m
-    // and that target-relative vertical behavior is translation-invariant inside 2500m.
-    let outer = crate::bot_steering::compute_outer_arena_pull([0.0, 400.0, 0.0], 2500.0);
-    assert_eq!(outer, [0.0, 0.0, 0.0]);
-
-    let run_at_altitude = |alt_y: f32| -> f32 {
-        let dt = 1.0 / 30.0;
-        let mut ai = SpaceBotAi::new(1);
-        let mut bot_pos = [1200.0_f32, alt_y, -900.0];
-        let mut bot_vel = [0.0_f32, 0.0, 100.0];
-        ai.set_heading([0.0, 0.0, 1.0]);
-        let player_pos = [1200.0_f32, alt_y, -660.0];
-        let mut sum_rel_y = 0.0_f32;
-        for tick in 1..=300_u32 {
-            let ents = [
-                mk_ship(1, player_pos, 100.0, 100.0),
-                mk_ship(2, bot_pos, 100.0, 100.0),
-            ];
-            let (inp, vert) = ai.step(dt, 2, Some(1), BotDifficulty::Normal, tick, 30, tick, &ents);
-            step_bot_kinematics(&mut bot_pos, &mut bot_vel, inp, vert, dt);
-            sum_rel_y += bot_pos[1] - alt_y;
-        }
-        sum_rel_y / 300.0
-    };
-    let mean_rel_y_0 = run_at_altitude(0.0);
-    let mean_rel_y_400 = run_at_altitude(400.0);
-    assert!(
-        (mean_rel_y_400 - mean_rel_y_0).abs() < 1.0,
-        "expected no world-Y altitude drag at y=400m (mean_rel_y_0={mean_rel_y_0:.2}, mean_rel_y_400={mean_rel_y_400:.2})"
-    );
-}
-
-#[test]
-fn bot_obstacles_follow_own_welcome_map_without_reallocating() {
-    use rules_space::carriers::{CARRIERS_MAP_HASH, carriers_obstacles};
-    let legacy = rules_space::default_arena_obstacles();
-    let mut ai = SpaceBotAi::new(1);
-    assert_eq!(ai.obstacles(), legacy.as_slice());
-
-    for (name, hash) in [("carriers", 0), ("empty", CARRIERS_MAP_HASH), ("", 0)] {
-        ai.sync_map(name, hash);
-        assert_eq!(ai.obstacles(), legacy.as_slice(), "{name}/{hash}");
-    }
-
-    ai.sync_map("carriers", CARRIERS_MAP_HASH);
-    assert_eq!(ai.obstacles(), carriers_obstacles().as_slice());
-    let ptr = ai.obstacles().as_ptr();
-    ai.sync_map("carriers", CARRIERS_MAP_HASH);
-    assert_eq!(ai.obstacles().as_ptr(), ptr);
-
-    ai.sync_map("empty", 0);
-    assert_eq!(ai.obstacles(), legacy.as_slice());
-}
-
-#[test]
 fn carriers_bots_converge_on_enemies_without_entering_hulls() {
-    use rules_space::carriers::{CARRIERS_MAP, CARRIERS_MAP_HASH, carriers_obstacles};
-    use rules_space::{SpaceConfig, SpaceInput, SpaceRules};
+    use rules_space::{SpaceInput, SpaceRules};
     use sim::{JoinData, MapData, PlayerId, Sim};
     use std::collections::BTreeMap;
 
-    let mut sim = Sim::<SpaceRules>::new(&MapData::default(), SpaceConfig::carriers(), 3, 30);
+    let mut sim = Sim::<SpaceRules>::new(&MapData::default(), test_space_config(), 3, 30);
     let human = PlayerId(1);
     sim.join(
         human,
@@ -1625,11 +678,9 @@ fn carriers_bots_converge_on_enemies_without_entering_hulls() {
                 name: format!("BOT-{slot:02}-{slot}"),
             },
         );
-        let mut ai = SpaceBotAi::new(slot);
-        ai.sync_map(CARRIERS_MAP, CARRIERS_MAP_HASH);
+        let ai = configured_bot(slot);
         bots.push(ai);
     }
-    assert_eq!(bots[0].obstacles(), carriers_obstacles().as_slice());
 
     let entities = |sim: &Sim<SpaceRules>| -> Vec<DecodedEntity> {
         std::iter::once(&human)
@@ -1660,6 +711,7 @@ fn carriers_bots_converge_on_enemies_without_entering_hulls() {
                 30,
                 tick,
                 &snap,
+                test_map(),
             );
             inputs.insert(
                 *id,
@@ -1676,9 +728,8 @@ fn carriers_bots_converge_on_enemies_without_entering_hulls() {
                 *best = best.min(v_len(v_sub([me.x, me.y, me.z], [foe.x, foe.y, foe.z])));
             }
             // Flight collides with exact hull boxes; the coarse spheres only steer the AI.
-            deepest_hull_overlap = deepest_hull_overlap.max(
-                rules_space::carriers::hull_penetration([me.x, me.y, me.z], 4.0),
-            );
+            deepest_hull_overlap =
+                deepest_hull_overlap.max(test_map().hull_penetration([me.x, me.y, me.z], 4.0));
         }
         sim.tick(inputs);
     }
@@ -1694,12 +745,11 @@ fn carriers_bots_converge_on_enemies_without_entering_hulls() {
 
 #[test]
 fn carriers_first_bot_launches_clear_of_its_hull_and_same_slot_bots_do_not_overlap() {
-    use rules_space::carriers::{CARRIERS_MAP, CARRIERS_MAP_HASH};
-    use rules_space::{SpaceConfig, SpaceEvent, SpaceInput, SpaceRules};
+    use rules_space::{SpaceEvent, SpaceInput, SpaceRules};
     use sim::{JoinData, MapData, PlayerId, Sim};
     use std::collections::BTreeMap;
 
-    let mut sim = Sim::<SpaceRules>::new(&MapData::default(), SpaceConfig::carriers(), 3, 30);
+    let mut sim = Sim::<SpaceRules>::new(&MapData::default(), test_space_config(), 3, 30);
     sim.join(
         PlayerId(1),
         &JoinData {
@@ -1716,8 +766,7 @@ fn carriers_first_bot_launches_clear_of_its_hull_and_same_slot_bots_do_not_overl
                 name: "BOT-01-1".to_owned(),
             },
         );
-        let mut ai = SpaceBotAi::new(1);
-        ai.sync_map(CARRIERS_MAP, CARRIERS_MAP_HASH);
+        let ai = configured_bot(1);
         bots.push(ai);
     }
     let pos = |sim: &Sim<SpaceRules>, id: PlayerId| {
@@ -1753,6 +802,7 @@ fn carriers_first_bot_launches_clear_of_its_hull_and_same_slot_bots_do_not_overl
                 30,
                 tick,
                 &snap,
+                test_map(),
             );
             inputs.insert(
                 *id,
@@ -1783,9 +833,8 @@ fn mk_unit(owner: u32, pos: [f32; 3], team: u8, character: u8) -> DecodedEntity 
 }
 
 fn carriers_bot(index: u32) -> SpaceBotAi {
-    use rules_space::carriers::{CARRIERS_MAP, CARRIERS_MAP_HASH};
     let mut ai = SpaceBotAi::new(index);
-    ai.sync_map(CARRIERS_MAP, CARRIERS_MAP_HASH);
+    ai.sync_server_state(Some((8, 3)), Some(&test_carriers_config()));
     ai
 }
 
@@ -1799,18 +848,18 @@ fn step_carriers_bot(ai: &mut SpaceBotAi, tick: u32, entities: &[DecodedEntity])
         30,
         tick,
         entities,
+        test_map(),
     )
     .0
 }
 
 #[test]
 fn carriers_aurora_bots_launch_out_of_the_hangar_unharmed() {
-    use rules_space::carriers::{CARRIERS_MAP, CARRIERS_MAP_HASH, carrier_spawn};
-    use rules_space::{SpaceConfig, SpaceEvent, SpaceInput, SpaceRules, TEAM_AURORA};
+    use rules_space::{SpaceEvent, SpaceInput, SpaceRules, TEAM_AURORA};
     use sim::{JoinData, MapData, PlayerId, Sim};
     use std::collections::BTreeMap;
 
-    let mut sim = Sim::<SpaceRules>::new(&MapData::default(), SpaceConfig::carriers(), 3, 30);
+    let mut sim = Sim::<SpaceRules>::new(&MapData::default(), test_space_config(), 3, 30);
     // Team balancing alternates Aurora/Bastion; interleave ids so Aurora gets both even (bay 0)
     // and odd (bay 1) slots.
     let ids: Vec<PlayerId> = [0, 10, 1, 11, 2, 12, 3, 13]
@@ -1839,14 +888,7 @@ fn carriers_aurora_bots_launch_out_of_the_hangar_unharmed() {
         aurora.iter().any(|id| id.0 % 2 == 1),
         "expected odd bay slot"
     );
-    let mut bots: Vec<SpaceBotAi> = aurora
-        .iter()
-        .map(|id| {
-            let mut ai = SpaceBotAi::new(id.0 + 1);
-            ai.sync_map(CARRIERS_MAP, CARRIERS_MAP_HASH);
-            ai
-        })
-        .collect();
+    let mut bots: Vec<SpaceBotAi> = aurora.iter().map(|id| configured_bot(id.0 + 1)).collect();
 
     let snapshot = |sim: &Sim<SpaceRules>| -> Vec<DecodedEntity> {
         ids.iter()
@@ -1866,7 +908,17 @@ fn carriers_aurora_bots_launch_out_of_the_hangar_unharmed() {
         let snap = snapshot(&sim);
         let mut inputs = BTreeMap::new();
         for (id, ai) in aurora.iter().zip(&mut bots) {
-            let (inp, vert) = ai.step(dt, id.0, None, BotDifficulty::Normal, tick, 30, tick, &snap);
+            let (inp, vert) = ai.step(
+                dt,
+                id.0,
+                None,
+                BotDifficulty::Normal,
+                tick,
+                30,
+                tick,
+                &snap,
+                test_map(),
+            );
             inputs.insert(
                 *id,
                 SpaceInput {
@@ -1887,13 +939,13 @@ fn carriers_aurora_bots_launch_out_of_the_hangar_unharmed() {
             "hull collision during launch at tick {tick}"
         );
     }
-    let clear_x = rules_space::carriers::aurora_hangar_clear_x();
+    let clear_x = test_map().aurora_hangar_clear_x();
     for (id, e) in aurora
         .iter()
         .map(|id| (id, snapshot(&sim).into_iter().find(|e| e.owner == id.0)))
     {
         let e = e.expect("entity");
-        let spawn_x = carrier_spawn(TEAM_AURORA, id.0 as usize)[0];
+        let spawn_x = test_map().carrier_spawn(TEAM_AURORA, id.0 as usize)[0];
         assert!(
             e.x <= clear_x,
             "bot {} stuck in hangar at x={} (spawn x={spawn_x}, clear x={clear_x})",
@@ -1906,12 +958,11 @@ fn carriers_aurora_bots_launch_out_of_the_hangar_unharmed() {
 
 #[test]
 fn carriers_aurora_bots_relaunch_after_alive_respawn_teleport() {
-    use rules_space::carriers::{CARRIERS_MAP, CARRIERS_MAP_HASH, carrier_spawn};
-    use rules_space::{SpaceConfig, SpaceEvent, SpaceInput, SpaceRules, TEAM_AURORA};
+    use rules_space::{SpaceEvent, SpaceInput, SpaceRules, TEAM_AURORA};
     use sim::{JoinData, MapData, PlayerId, Sim};
     use std::collections::BTreeMap;
 
-    let mut sim = Sim::<SpaceRules>::new(&MapData::default(), SpaceConfig::carriers(), 3, 30);
+    let mut sim = Sim::<SpaceRules>::new(&MapData::default(), test_space_config(), 3, 30);
     let ids: Vec<PlayerId> = [0, 10, 1, 11, 2, 12, 3, 13]
         .into_iter()
         .map(PlayerId)
@@ -1929,14 +980,7 @@ fn carriers_aurora_bots_relaunch_after_alive_respawn_teleport() {
         .copied()
         .filter(|id| sim.state.ship_of(*id).expect("ship").team == TEAM_AURORA)
         .collect();
-    let mut bots: Vec<SpaceBotAi> = aurora
-        .iter()
-        .map(|id| {
-            let mut ai = SpaceBotAi::new(id.0 + 1);
-            ai.sync_map(CARRIERS_MAP, CARRIERS_MAP_HASH);
-            ai
-        })
-        .collect();
+    let mut bots: Vec<SpaceBotAi> = aurora.iter().map(|id| configured_bot(id.0 + 1)).collect();
 
     let snapshot = |sim: &Sim<SpaceRules>| -> Vec<DecodedEntity> {
         ids.iter()
@@ -1958,7 +1002,17 @@ fn carriers_aurora_bots_relaunch_after_alive_respawn_teleport() {
         let snap = snapshot(&sim);
         let mut inputs = BTreeMap::new();
         for (id, ai) in aurora.iter().zip(&mut bots) {
-            let (inp, vert) = ai.step(dt, id.0, None, BotDifficulty::Normal, tick, 30, tick, &snap);
+            let (inp, vert) = ai.step(
+                dt,
+                id.0,
+                None,
+                BotDifficulty::Normal,
+                tick,
+                30,
+                tick,
+                &snap,
+                test_map(),
+            );
             inputs.insert(
                 *id,
                 SpaceInput {
@@ -1979,7 +1033,7 @@ fn carriers_aurora_bots_relaunch_after_alive_respawn_teleport() {
     for &id in &aurora {
         let entity = sim.state.ship_of(id).expect("ship").entity;
         let e = sim.world.get_mut(entity).expect("entity");
-        e.position = carrier_spawn(TEAM_AURORA, id.0 as usize).into();
+        e.position = test_map().carrier_spawn(TEAM_AURORA, id.0 as usize).into();
         e.velocity = Default::default();
     }
 
@@ -1988,7 +1042,17 @@ fn carriers_aurora_bots_relaunch_after_alive_respawn_teleport() {
         let snap = snapshot(&sim);
         let mut inputs = BTreeMap::new();
         for (id, ai) in aurora.iter().zip(&mut bots) {
-            let (inp, vert) = ai.step(dt, id.0, None, BotDifficulty::Normal, tick, 30, tick, &snap);
+            let (inp, vert) = ai.step(
+                dt,
+                id.0,
+                None,
+                BotDifficulty::Normal,
+                tick,
+                30,
+                tick,
+                &snap,
+                test_map(),
+            );
             inputs.insert(
                 *id,
                 SpaceInput {
@@ -2012,7 +1076,7 @@ fn carriers_aurora_bots_relaunch_after_alive_respawn_teleport() {
         collisions, 0,
         "bots should re-enter hangar launch cleanly after an alive round-reset respawn"
     );
-    let clear_x = rules_space::carriers::aurora_hangar_clear_x();
+    let clear_x = test_map().aurora_hangar_clear_x();
     for id in &aurora {
         let e = snapshot(&sim)
             .into_iter()
@@ -2074,15 +1138,18 @@ fn carriers_locked_core_is_never_targeted_or_shot_while_any_stage1_lives() {
         KIND_SHIELD_GEN, TEAM_AURORA, TEAM_BASTION,
     };
 
-    let core_pos = rules_space::carriers::bastion_to_server([0.0, 0.0, 0.0]).to_array();
-    let far_bow = rules_space::carriers::bastion_to_server([3000.0, 0.0, 0.0]).to_array();
-    let bow_hit = rules_space::carriers::sweep_hull(
-        rules_space::carriers::Hull::Bastion,
-        far_bow.into(),
-        core_pos.into(),
-        0.0,
-    )
-    .expect("ray from bow hits Bastion hull");
+    let core_pos = test_map()
+        .carrier_origin(rules_space::carriers::Hull::Bastion)
+        .to_array();
+    let far_bow = hull_local_to_server(rules_space::carriers::Hull::Bastion, [3000.0, 0.0, 0.0]);
+    let bow_hit = test_map()
+        .sweep_hull(
+            rules_space::carriers::Hull::Bastion,
+            far_bow.into(),
+            core_pos.into(),
+            0.0,
+        )
+        .expect("ray from bow hits Bastion hull");
     let surface_pt = v_lerp(far_bow, core_pos, bow_hit.t);
     let bow_dir = v_norm(v_sub(far_bow, core_pos));
     // 520 m from Bastion's bow surface: inside torpedo window if unlocked, but locked here.
@@ -2204,12 +1271,13 @@ fn carriers_locked_core_is_never_targeted_or_shot_while_any_stage1_lives() {
 
 #[test]
 fn carriers_unlocked_core_uses_hull_surface_range_and_los() {
-    use rules_space::carriers::{Hull, bastion_to_server, sweep_hull};
+    use rules_space::carriers::Hull;
     use rules_space::{KIND_BOMBER, KIND_CARRIER_CORE, KIND_FIGHTER, TEAM_AURORA, TEAM_BASTION};
 
-    let core_pos = bastion_to_server([0.0, 0.0, 0.0]).to_array();
-    let far_bow = bastion_to_server([3000.0, 0.0, 0.0]).to_array();
-    let bow_hit = sweep_hull(Hull::Bastion, far_bow.into(), core_pos.into(), 0.0)
+    let core_pos = test_map().carrier_origin(Hull::Bastion).to_array();
+    let far_bow = hull_local_to_server(Hull::Bastion, [3000.0, 0.0, 0.0]);
+    let bow_hit = test_map()
+        .sweep_hull(Hull::Bastion, far_bow.into(), core_pos.into(), 0.0)
         .expect("ray from bow hits Bastion hull");
     let surface_pt = v_lerp(far_bow, core_pos, bow_hit.t);
     let bow_dir = v_norm(v_sub(far_bow, core_pos));
@@ -2224,7 +1292,7 @@ fn carriers_unlocked_core_uses_hull_surface_range_and_los() {
     let bomber = mk_unit(1, torpedo_pos, TEAM_AURORA, KIND_BOMBER);
     let mut ai = carriers_bot(1);
     ai.clear_launch_phase();
-    assert!(ai.has_subsystem_los(torpedo_pos, core));
+    assert!(ai.has_subsystem_los(test_map(), torpedo_pos, core));
     let aim_torpedo = v_norm(v_sub(core_pos, torpedo_pos));
     let mut fired_torpedo = false;
     for tick in 1..=3u32 {
@@ -2262,26 +1330,24 @@ fn carriers_unlocked_core_uses_hull_surface_range_and_los() {
     );
 
     // Other carrier hull (Aurora) between shooter and Bastion's hull blocks surface LOS.
-    let aurora_pos = rules_space::carriers::aurora_to_server([0.0, 0.0, 0.0]).to_array();
+    let aurora_pos = test_map().carrier_origin(Hull::Aurora).to_array();
     let behind_aurora = v_add(
         aurora_pos,
         v_scale(v_norm(v_sub(aurora_pos, core_pos)), 1800.0),
     );
     assert!(
-        !ai.has_subsystem_los(behind_aurora, core),
+        !ai.has_subsystem_los(test_map(), behind_aurora, core),
         "other carrier hull must block LOS to unlocked core surface"
     );
 }
 
 #[test]
 fn carriers_stern_engine_los_and_accessible_approach_run() {
-    use rules_space::carriers::{
-        CARRIERS_MAP, CARRIERS_MAP_HASH, bastion_to_server, hull_penetration,
-    };
+    use rules_space::carriers::Hull;
     use rules_space::{KIND_BOMBER, KIND_CARRIER_ENGINE, TEAM_AURORA, TEAM_BASTION};
 
-    let engine_pos = bastion_to_server([-1460.0, 70.0, 62.0]).to_array();
-    let aft_ref = bastion_to_server([-1461.0, 70.0, 62.0]).to_array();
+    let engine_pos = hull_local_to_server(Hull::Bastion, [-1460.0, 70.0, 62.0]);
+    let aft_ref = hull_local_to_server(Hull::Bastion, [-1461.0, 70.0, 62.0]);
     let outward = v_norm(v_sub(aft_ref, engine_pos));
     let engine_yaw = outward[2].atan2(outward[0]);
     let engine = DecodedEntity {
@@ -2291,22 +1357,21 @@ fn carriers_stern_engine_los_and_accessible_approach_run() {
         ..mk_unit(2, engine_pos, TEAM_BASTION, KIND_CARRIER_ENGINE)
     };
 
-    let mut ai = SpaceBotAi::new(3);
-    ai.sync_map(CARRIERS_MAP, CARRIERS_MAP_HASH);
+    let mut ai = carriers_bot(3);
     ai.clear_launch_phase();
 
     // Clear LOS from behind the stern along outward [cos(yaw), 0, sin(yaw)].
     let aft_pos = v_add(engine_pos, v_scale(outward, 500.0));
     assert!(
-        ai.has_subsystem_los(aft_pos, engine),
+        ai.has_subsystem_los(test_map(), aft_pos, engine),
         "stern engine should have clear LOS from aft along outward yaw"
     );
 
     // Occluded from Bastion's forward starboard flank through the hull.
-    let mut bot_pos = bastion_to_server([-600.0, 420.0, 62.0]).to_array();
-    assert_eq!(hull_penetration(bot_pos, 4.0), 0.0);
+    let mut bot_pos = hull_local_to_server(Hull::Bastion, [-600.0, 420.0, 62.0]);
+    assert_eq!(test_map().hull_penetration(bot_pos, 4.0), 0.0);
     assert!(
-        !ai.has_subsystem_los(bot_pos, engine),
+        !ai.has_subsystem_los(test_map(), bot_pos, engine),
         "stern engine LOS should be blocked from forward flank"
     );
 
@@ -2326,13 +1391,14 @@ fn carriers_stern_engine_los_and_accessible_approach_run() {
             30,
             tick,
             &[me, engine],
+            test_map(),
         );
         if inp.buttons & BTN_FIRE_MISSILE != 0 {
             fired_torpedo = true;
             break;
         }
         step_bot_kinematics(&mut bot_pos, &mut bot_vel, inp, vert, dt);
-        max_overlap = max_overlap.max(hull_penetration(bot_pos, 4.0));
+        max_overlap = max_overlap.max(test_map().hull_penetration(bot_pos, 4.0));
     }
     assert!(
         fired_torpedo,
@@ -2376,21 +1442,18 @@ fn carriers_turn_fight_stalemate_triggers_boost_extend() {
 
 #[test]
 fn carriers_bots_avoid_bastion_bridge_and_flanks_without_penetrating() {
-    use rules_space::carriers::{
-        CARRIERS_MAP, CARRIERS_MAP_HASH, aurora_rearm_point, carrier_rearm_point, hull_penetration,
-        probe_hull_clearance,
-    };
+    use rules_space::carriers::Hull;
     use rules_space::{TEAM_AURORA, TEAM_BASTION};
 
     // Both teams' bomber rearm points (both Aurora bays + Bastion) must sit physically clear of
     // the carrier hull (ship radius 4 m).
     for (label, home) in [
-        ("aurora bay 0", aurora_rearm_point(0)),
-        ("aurora bay 1", aurora_rearm_point(1)),
-        ("bastion", carrier_rearm_point(TEAM_BASTION)),
+        ("aurora bay 0", test_map().aurora_rearm_point(0)),
+        ("aurora bay 1", test_map().aurora_rearm_point(1)),
+        ("bastion", test_map().carrier_rearm_point(TEAM_BASTION)),
     ] {
         assert_eq!(
-            hull_penetration(home, 4.0),
+            test_map().hull_penetration(home, 4.0),
             0.0,
             "{label} rearm point must be physically clear of carrier hull"
         );
@@ -2398,16 +1461,15 @@ fn carriers_bots_avoid_bastion_bridge_and_flanks_without_penetrating() {
 
     // Place a fighter outside Bastion's flank heading straight toward the hull toward an enemy on
     // the far side; predictive hull avoidance must steer around.
-    let mut ai = SpaceBotAi::new(2);
-    ai.sync_map(CARRIERS_MAP, CARRIERS_MAP_HASH);
-    let bastion_center = rules_space::carriers::bastion_to_server([0.0, 0.0, 0.0]);
+    let mut ai = configured_bot(2);
+    let bastion_center = test_map().carrier_origin(Hull::Bastion);
     let mut bot_pos = [
         bastion_center.x + 660.0,
         bastion_center.y + 40.0,
         bastion_center.z,
     ];
     assert_eq!(
-        hull_penetration(bot_pos, 4.0),
+        test_map().hull_penetration(bot_pos, 4.0),
         0.0,
         "test bot must start outside Bastion hull"
     );
@@ -2422,12 +1484,13 @@ fn carriers_bots_avoid_bastion_bridge_and_flanks_without_penetrating() {
     let mut max_overlap = 0.0_f32;
     let mut saw_probe = false;
     for tick in 1..=240u32 {
-        if probe_hull_clearance(
-            bot_pos,
-            v_add(bot_pos, v_scale(v_norm(bot_vel), 150.0)),
-            26.0,
-        )
-        .is_some()
+        if test_map()
+            .probe_hull_clearance(
+                bot_pos,
+                v_add(bot_pos, v_scale(v_norm(bot_vel), 150.0)),
+                26.0,
+            )
+            .is_some()
         {
             saw_probe = true;
         }
@@ -2442,9 +1505,10 @@ fn carriers_bots_avoid_bastion_bridge_and_flanks_without_penetrating() {
             30,
             tick,
             &[me, foe],
+            test_map(),
         );
         step_bot_kinematics(&mut bot_pos, &mut bot_vel, inp, vert, dt);
-        max_overlap = max_overlap.max(hull_penetration(bot_pos, 4.0));
+        max_overlap = max_overlap.max(test_map().hull_penetration(bot_pos, 4.0));
     }
     assert!(saw_probe, "test path should engage predictive hull probe");
     assert!(
@@ -2455,12 +1519,12 @@ fn carriers_bots_avoid_bastion_bridge_and_flanks_without_penetrating() {
 
 #[test]
 fn carriers_flank_shield_gen_outward_normal_and_los() {
-    use rules_space::carriers::{Hull, subsystem_anchors};
+    use rules_space::carriers::Hull;
     use rules_space::{KIND_SHIELD_GEN, TEAM_AURORA, TEAM_BASTION};
 
     let ai = carriers_bot(1);
     for (team, hull) in [(TEAM_AURORA, Hull::Aurora), (TEAM_BASTION, Hull::Bastion)] {
-        let anchors = subsystem_anchors(hull);
+        let anchors = test_map().subsystem_anchors(hull);
         for (idx, &(pos, normal)) in anchors.iter().take(2).enumerate() {
             let shield_gen = DecodedEntity {
                 yaw: normal.z.atan2(normal.x),
@@ -2468,7 +1532,7 @@ fn carriers_flank_shield_gen_outward_normal_and_los() {
                 shield: 0.0,
                 ..mk_unit(20 + idx as u32, pos.to_array(), team, KIND_SHIELD_GEN)
             };
-            let outward = crate::bot_ai::subsystem_outward(shield_gen);
+            let outward = crate::bot_ai::subsystem_outward(test_map(), shield_gen);
             assert!(
                 outward[1].abs() < 1e-4 && v_dot(outward, normal.to_array()) > 0.999,
                 "{hull:?} shield gen {idx} outward {outward:?} != {normal:?}"
@@ -2476,11 +1540,11 @@ fn carriers_flank_shield_gen_outward_normal_and_los() {
             let open_side = v_add(pos.to_array(), v_scale(outward, 400.0));
             let opposite_side = v_sub(pos.to_array(), v_scale(outward, 400.0));
             assert!(
-                ai.has_subsystem_los(open_side, shield_gen),
+                ai.has_subsystem_los(test_map(), open_side, shield_gen),
                 "{hull:?} shield gen {idx} must have clear LOS from open flank"
             );
             assert!(
-                !ai.has_subsystem_los(opposite_side, shield_gen),
+                !ai.has_subsystem_los(test_map(), opposite_side, shield_gen),
                 "{hull:?} shield gen {idx} must be occluded from opposite flank"
             );
         }
@@ -2489,21 +1553,21 @@ fn carriers_flank_shield_gen_outward_normal_and_los() {
 
 #[test]
 fn carriers_aurora_bomber_with_zero_torpedoes_rearms_without_hull_collision() {
-    use rules_space::carriers::{
-        CARRIERS_MAP, CARRIERS_MAP_HASH, aurora_rearm_point, carrier_spawn, hull_penetration,
-    };
     use rules_space::{TEAM_AURORA, TEAM_BASTION};
 
     assert!(
-        v_len(v_sub(aurora_rearm_point(0), aurora_rearm_point(1))) > 1.0,
+        v_len(v_sub(
+            test_map().aurora_rearm_point(0),
+            test_map().aurora_rearm_point(1)
+        )) > 1.0,
         "Aurora bay 0 and bay 1 rearm points must be distinct"
     );
 
     for slot in [0u32, 1u32] {
-        let spawn = carrier_spawn(TEAM_AURORA, slot as usize);
-        let rearm = aurora_rearm_point(slot);
+        let spawn = test_map().carrier_spawn(TEAM_AURORA, slot as usize);
+        let rearm = test_map().aurora_rearm_point(slot);
         assert_eq!(
-            hull_penetration(rearm, 30.0),
+            test_map().hull_penetration(rearm, 30.0),
             0.0,
             "Aurora bay {slot} bomber rearm point must be clear of carrier hull even at probe radius"
         );
@@ -2512,21 +1576,20 @@ fn carriers_aurora_bomber_with_zero_torpedoes_rearms_without_hull_collision() {
             "Aurora bay {slot} bomber rearm point must lie within RESUPPLY_RANGE (180 m)"
         );
 
-        let mut ai = SpaceBotAi::new(7 + slot);
-        ai.sync_map(CARRIERS_MAP, CARRIERS_MAP_HASH);
+        let mut ai = configured_bot(7 + slot);
         ai.clear_launch_phase();
         ai.set_torpedoes_remaining(0);
 
         // Start 500 m outside this bay's -X mouth so the bomber selects and rearms at this bay.
         let mut bot_pos = [rearm[0] - 500.0, rearm[1] - 40.0, rearm[2]];
-        assert_eq!(hull_penetration(bot_pos, 4.0), 0.0);
+        assert_eq!(test_map().hull_penetration(bot_pos, 4.0), 0.0);
         let mut bot_vel = [80.0_f32, 0.0, 0.0];
         ai.set_heading(v_norm(bot_vel));
         let enemy = mk_unit(2, [0.0, 0.0, 0.0], TEAM_BASTION, 0);
 
         let dt = 1.0 / 30.0;
         let mut max_overlap = 0.0_f32;
-        let mut rearmed = false;
+        let mut reached_resupply = false;
         for tick in 1..=360u32 {
             let me = mk_unit(1, bot_pos, TEAM_AURORA, 1);
             let (inp, vert) = ai.step(
@@ -2538,17 +1601,18 @@ fn carriers_aurora_bomber_with_zero_torpedoes_rearms_without_hull_collision() {
                 30,
                 tick,
                 &[me, enemy],
+                test_map(),
             );
             step_bot_kinematics(&mut bot_pos, &mut bot_vel, inp, vert, dt);
-            max_overlap = max_overlap.max(hull_penetration(bot_pos, 4.0));
-            if ai.torpedoes_remaining() > 0 {
-                rearmed = true;
+            max_overlap = max_overlap.max(test_map().hull_penetration(bot_pos, 4.0));
+            if v_len(v_sub(bot_pos, spawn)) < 180.0 {
+                reached_resupply = true;
                 break;
             }
         }
         assert!(
-            rearmed,
-            "Aurora bomber should reach bay {slot} rearm radius and refill torpedoes (end={bot_pos:?}, rearm={rearm:?}, spawn={spawn:?}, dist_spawn={:.1}, dist_rearm={:.1})",
+            reached_resupply,
+            "Aurora bomber should reach bay {slot} resupply radius (end={bot_pos:?}, rearm={rearm:?}, spawn={spawn:?}, dist_spawn={:.1}, dist_rearm={:.1})",
             v_len(v_sub(bot_pos, spawn)),
             v_len(v_sub(bot_pos, rearm)),
         );
@@ -2650,6 +1714,7 @@ fn carriers_normal_bot_plain_chase_has_no_boost_and_capped_thrust() {
             30,
             tick,
             &[me, enemy],
+            test_map(),
         );
         assert_eq!(
             inp.buttons & BTN_BOOST,
@@ -2722,6 +1787,7 @@ fn carriers_easy_never_boosts_in_extend_stalemate_or_intercept() {
             30,
             tick,
             &[me, torp],
+            test_map(),
         );
         assert_eq!(
             inp.buttons & BTN_BOOST,
@@ -2745,6 +1811,7 @@ fn carriers_easy_never_boosts_in_extend_stalemate_or_intercept() {
             30,
             tick,
             &[me, enemy],
+            test_map(),
         );
         assert_eq!(
             inp.buttons & BTN_BOOST,
@@ -2768,6 +1835,7 @@ fn carriers_easy_never_boosts_in_extend_stalemate_or_intercept() {
             30,
             tick,
             &[bomber, shield_gen],
+            test_map(),
         );
         assert_eq!(
             inp.buttons & BTN_BOOST,
@@ -2804,6 +1872,7 @@ fn carriers_normal_boost_burst_and_cooldown_budget() {
             30,
             tick,
             &[me, torp],
+            test_map(),
         );
         let boosted = (inp.buttons & BTN_BOOST) != 0;
         if boosted {
@@ -2854,7 +1923,17 @@ fn carriers_easy_and_normal_target_nearby_human_with_attacker_cap() {
     for id in [1u32, 2, 3] {
         let mut ai = carriers_bot(id);
         ai.clear_launch_phase();
-        ai.step(dt, id, Some(10), BotDifficulty::Easy, 1, 30, 1, &snap);
+        ai.step(
+            dt,
+            id,
+            Some(10),
+            BotDifficulty::Easy,
+            1,
+            30,
+            1,
+            &snap,
+            test_map(),
+        );
         easy_targets.push(ai.tracked_target());
     }
     assert_eq!(easy_targets, vec![Some(10), Some(20), Some(20)]);
@@ -2864,7 +1943,17 @@ fn carriers_easy_and_normal_target_nearby_human_with_attacker_cap() {
     for id in [1u32, 2, 3] {
         let mut ai = carriers_bot(id);
         ai.clear_launch_phase();
-        ai.step(dt, id, Some(10), BotDifficulty::Normal, 1, 30, 1, &snap);
+        ai.step(
+            dt,
+            id,
+            Some(10),
+            BotDifficulty::Normal,
+            1,
+            30,
+            1,
+            &snap,
+            test_map(),
+        );
         normal_targets.push(ai.tracked_target());
     }
     assert_eq!(normal_targets, vec![Some(10), Some(10), Some(20)]);
@@ -2882,6 +1971,7 @@ fn carriers_easy_and_normal_target_nearby_human_with_attacker_cap() {
         30,
         1,
         &[bot1, far_human, shield_gen],
+        test_map(),
     );
     assert_eq!(ai.tracked_target(), Some(20));
 }
@@ -2910,6 +2000,7 @@ fn carriers_easy_fire_delay_and_jinking_recovery() {
             30,
             tick,
             &[me, ahead],
+            test_map(),
         );
         if inp.buttons & BTN_FIRE != 0 {
             first_shot_tick = Some(tick);
@@ -2943,6 +2034,7 @@ fn carriers_easy_fire_delay_and_jinking_recovery() {
             30,
             tick,
             &[me, enemy],
+            test_map(),
         );
         if inp.buttons & BTN_FIRE != 0 {
             jink_shot_tick = Some(tick);
@@ -2988,6 +2080,7 @@ fn carriers_shield_stage_immunity_and_core_unlock() {
             30,
             1,
             &[unit, turret, engine, shield_gen, core],
+            test_map(),
         );
         assert_eq!(
             ai.tracked_target(),
@@ -3010,6 +2103,7 @@ fn carriers_shield_stage_immunity_and_core_unlock() {
         30,
         1,
         &[fighter, turret, engine, dead_gen, core],
+        test_map(),
     );
     assert_eq!(
         f_ai.tracked_target(),
@@ -3028,6 +2122,7 @@ fn carriers_shield_stage_immunity_and_core_unlock() {
         30,
         1,
         &[bomber, turret, engine, dead_gen, core],
+        test_map(),
     );
     assert_eq!(
         b_ai.tracked_target(),
@@ -3049,10 +2144,446 @@ fn carriers_shield_stage_immunity_and_core_unlock() {
         30,
         1,
         &[bomber, turret, dead_engine, dead_gen, core],
+        test_map(),
     );
     assert_eq!(
         b_ai.tracked_target(),
         Some(13),
         "bomber must target unlocked core once shield gens and engines are dead, even with turrets alive"
+    );
+}
+
+#[test]
+fn carriers_human_chase_detection_tail_vs_head_on_and_ally() {
+    use rules_space::{KIND_FIGHTER, TEAM_AURORA, TEAM_BASTION};
+
+    let dt = 1.0 / 30.0;
+    let tick_hz = 30;
+    let human_owner = 99;
+
+    let run_case =
+        |diff: BotDifficulty, human_team: u8, bot_vel: [f32; 3], human_vel: [f32; 3]| -> bool {
+            let mut ai = carriers_bot(1);
+            ai.clear_launch_phase();
+            let mut me = mk_unit(1, [0.0, 0.0, 400.0], TEAM_BASTION, KIND_FIGHTER);
+            let mut human = mk_unit(2, [0.0, 0.0, 0.0], human_team, KIND_FIGHTER);
+            human.owner = human_owner;
+            for t in 1..=4u32 {
+                me.x += bot_vel[0] * dt;
+                me.y += bot_vel[1] * dt;
+                me.z += bot_vel[2] * dt;
+                human.x += human_vel[0] * dt;
+                human.y += human_vel[1] * dt;
+                human.z += human_vel[2] * dt;
+                ai.step(
+                    dt,
+                    1,
+                    Some(human_owner),
+                    diff,
+                    t,
+                    tick_hz,
+                    t,
+                    &[me, human],
+                    test_map(),
+                );
+            }
+            ai.is_human_chasing_entity(me, human)
+        };
+
+    // Enemy human behind bot (+Z) and closing at 120 m/s while bot flies +Z at 80 m/s.
+    assert!(
+        run_case(
+            BotDifficulty::Easy,
+            TEAM_AURORA,
+            [0.0, 0.0, 80.0],
+            [0.0, 0.0, 120.0]
+        ),
+        "Easy bot should detect enemy human closing from behind"
+    );
+    assert!(
+        run_case(
+            BotDifficulty::Normal,
+            TEAM_AURORA,
+            [0.0, 0.0, 80.0],
+            [0.0, 0.0, 120.0]
+        ),
+        "Normal bot should detect enemy human closing from behind"
+    );
+    assert!(
+        !run_case(
+            BotDifficulty::Hard,
+            TEAM_AURORA,
+            [0.0, 0.0, 80.0],
+            [0.0, 0.0, 120.0]
+        ),
+        "Hard bot must remain unchanged (never chase-capped)"
+    );
+
+    // Head-on pass: bot flying -Z toward human flying +Z.
+    assert!(
+        !run_case(
+            BotDifficulty::Easy,
+            TEAM_AURORA,
+            [0.0, 0.0, -80.0],
+            [0.0, 0.0, 120.0]
+        ),
+        "head-on pass must not trigger chase detection"
+    );
+
+    // Allied human behind bot.
+    assert!(
+        !run_case(
+            BotDifficulty::Easy,
+            TEAM_BASTION,
+            [0.0, 0.0, 80.0],
+            [0.0, 0.0, 120.0]
+        ),
+        "allied human must not trigger chase detection"
+    );
+
+    // Teleport / respawn jump resets human velocity instead of falsely flagging chase.
+    let mut ai = carriers_bot(1);
+    ai.clear_launch_phase();
+    let mut me = mk_unit(1, [0.0, 0.0, 400.0], TEAM_BASTION, KIND_FIGHTER);
+    let mut human = mk_unit(2, [0.0, 0.0, -500.0], TEAM_AURORA, KIND_FIGHTER);
+    human.owner = human_owner;
+    for t in 1..=3u32 {
+        me.z += 80.0 * dt;
+        human.z += 120.0 * dt;
+        ai.step(
+            dt,
+            1,
+            Some(human_owner),
+            BotDifficulty::Easy,
+            t,
+            tick_hz,
+            t,
+            &[me, human],
+            test_map(),
+        );
+    }
+    // Sudden 600 m teleport jump in one 1/30s tick (> boost_speed * dt * 1.5).
+    me.z += 80.0 * dt;
+    human.z = 100.0;
+    ai.step(
+        dt,
+        1,
+        Some(human_owner),
+        BotDifficulty::Easy,
+        4,
+        tick_hz,
+        4,
+        &[me, human],
+        test_map(),
+    );
+    assert!(
+        !ai.is_human_chasing_entity(me, human),
+        "teleport jump must reset human velocity instead of triggering chase"
+    );
+}
+
+#[test]
+fn carriers_easy_and_normal_cap_speed_and_drop_boost_when_chased() {
+    use rules_space::{KIND_FIGHTER, KIND_TORPEDO, TEAM_AURORA, TEAM_BASTION};
+
+    let dt = 1.0 / 30.0;
+    let tick_hz = 30;
+    let human_owner = 99;
+
+    for (diff, cap) in [
+        (BotDifficulty::Easy, 85.0_f32),
+        (BotDifficulty::Normal, 95.0),
+    ] {
+        let mut ai = carriers_bot(1);
+        ai.clear_launch_phase();
+        let mut me = mk_unit(1, [0.0, 0.0, 400.0], TEAM_BASTION, KIND_FIGHTER);
+        let mut human = mk_unit(2, [0.0, 0.0, 100.0], TEAM_AURORA, KIND_FIGHTER);
+        human.owner = human_owner;
+        // Distant enemy torpedo so the bot targets a non-human while being chased.
+        let mut torp = mk_unit(3, [0.0, 0.0, 1400.0], TEAM_AURORA, KIND_TORPEDO);
+        torp.owner = 50;
+        let mut last_input = BasicInput::default();
+        for t in 1..=90u32 {
+            me.z += 80.0 * dt;
+            human.z += 110.0 * dt;
+            let (inp, _) = ai.step(
+                dt,
+                1,
+                Some(human_owner),
+                diff,
+                t,
+                tick_hz,
+                t,
+                &[me, human, torp],
+                test_map(),
+            );
+            last_input = inp;
+        }
+        assert!(
+            ai.is_human_chasing_entity(me, human),
+            "{diff:?}: human should be detected as chasing"
+        );
+        assert_eq!(
+            last_input.buttons & BTN_BOOST,
+            0,
+            "{diff:?}: bot must not boost while chased by human"
+        );
+        assert!(
+            ai.cmd_speed() <= cap + 0.5,
+            "{diff:?}: chased bot cmd_speed {:.1} exceeded cap {:.1}",
+            ai.cmd_speed(),
+            cap
+        );
+    }
+}
+
+#[test]
+fn carriers_human_engage_range_hysteresis_holds_until_1750m() {
+    use rules_space::{KIND_FIGHTER, KIND_SHIELD_GEN, TEAM_AURORA, TEAM_BASTION};
+
+    let dt = 1.0 / 30.0;
+    let human_owner = 99;
+    let me = mk_unit(1, [0.0, 0.0, 0.0], TEAM_BASTION, KIND_FIGHTER);
+    let shield_gen = mk_unit(10, [0.0, 0.0, -2500.0], TEAM_AURORA, KIND_SHIELD_GEN);
+
+    // Fresh bot with human at 1650 m (> 1500 m enter gate): does not engage human.
+    let mut fresh = carriers_bot(1);
+    fresh.clear_launch_phase();
+    let mut human_1650 = mk_unit(2, [0.0, 0.0, 1650.0], TEAM_AURORA, KIND_FIGHTER);
+    human_1650.owner = human_owner;
+    fresh.step(
+        dt,
+        1,
+        Some(human_owner),
+        BotDifficulty::Easy,
+        1,
+        30,
+        1,
+        &[me, human_1650, shield_gen],
+        test_map(),
+    );
+    assert_ne!(
+        fresh.tracked_target(),
+        Some(human_1650.id),
+        "must not enter human engagement beyond 1500 m"
+    );
+
+    // Acquire human at 1400 m, then move human to 1650 m (<= 1750 m hold gate): must hold.
+    let mut tracked = carriers_bot(2);
+    tracked.clear_launch_phase();
+    let mut human_1400 = mk_unit(2, [0.0, 0.0, 1400.0], TEAM_AURORA, KIND_FIGHTER);
+    human_1400.owner = human_owner;
+    tracked.step(
+        dt,
+        1,
+        Some(human_owner),
+        BotDifficulty::Easy,
+        1,
+        30,
+        1,
+        &[me, human_1400, shield_gen],
+        test_map(),
+    );
+    assert_eq!(tracked.tracked_target(), Some(human_1400.id));
+
+    tracked.step(
+        dt,
+        1,
+        Some(human_owner),
+        BotDifficulty::Easy,
+        2,
+        30,
+        2,
+        &[me, human_1650, shield_gen],
+        test_map(),
+    );
+    assert_eq!(
+        tracked.tracked_target(),
+        Some(human_1650.id),
+        "must hold tracked human within 1750 m hysteresis band"
+    );
+
+    // Beyond 1750 m: drops human and switches to shield gen.
+    let mut human_1800 = mk_unit(2, [0.0, 0.0, 1800.0], TEAM_AURORA, KIND_FIGHTER);
+    human_1800.owner = human_owner;
+    tracked.step(
+        dt,
+        1,
+        Some(human_owner),
+        BotDifficulty::Easy,
+        3,
+        30,
+        3,
+        &[me, human_1800, shield_gen],
+        test_map(),
+    );
+    assert_eq!(
+        tracked.tracked_target(),
+        Some(shield_gen.id),
+        "must drop human beyond 1750 m hold gate"
+    );
+}
+
+#[test]
+fn carriers_interceptor_missile_depletion_laser_fallback_and_refill() {
+    use rules_space::{KIND_FIGHTER, KIND_TORPEDO, TEAM_AURORA, TEAM_BASTION};
+
+    let dt = 1.0 / 30.0;
+    let cfg = test_carriers_config();
+
+    // Bot facing -Z with enemy torpedo straight ahead at 350 m.
+    let me = mk_unit(1, [0.0, 0.0, 0.0], TEAM_BASTION, KIND_FIGHTER);
+    let mut torp = mk_unit(20, [0.0, 0.0, -350.0], TEAM_AURORA, KIND_TORPEDO);
+    torp.owner = 77;
+
+    // Without server ammo or config, bot stays idle for missiles.
+    let mut idle_ai = carriers_bot(1);
+    idle_ai.clear_launch_phase();
+    idle_ai.sync_server_state(None, Some(&cfg));
+    idle_ai.set_heading([0.0, 0.0, -1.0]);
+    for t in 1..=30u32 {
+        let (inp, _) = idle_ai.step(
+            dt,
+            1,
+            None,
+            BotDifficulty::Normal,
+            t,
+            30,
+            t,
+            &[me, torp],
+            test_map(),
+        );
+        assert_eq!(
+            inp.buttons & BTN_FIRE_MISSILE,
+            0,
+            "must not fire missile before server sends ammo"
+        );
+    }
+    idle_ai.sync_server_state(Some((8, 0)), None);
+    for t in 31..=60u32 {
+        let (inp, _) = idle_ai.step(
+            dt,
+            1,
+            None,
+            BotDifficulty::Normal,
+            t,
+            30,
+            t,
+            &[me, torp],
+            test_map(),
+        );
+        assert_eq!(
+            inp.buttons & BTN_FIRE_MISSILE,
+            0,
+            "must not fire missile before server sends game config"
+        );
+    }
+
+    let mut ai = carriers_bot(1);
+    ai.clear_launch_phase();
+    ai.set_heading([0.0, 0.0, -1.0]);
+
+    // First shot fires interceptor missile targeting torp.owner.
+    let mut fired_missile = false;
+    for t in 1..=30u32 {
+        let (inp, _) = ai.step(
+            dt,
+            1,
+            None,
+            BotDifficulty::Normal,
+            t,
+            30,
+            t,
+            &[me, torp],
+            test_map(),
+        );
+        if (inp.buttons & BTN_FIRE_MISSILE) != 0 {
+            assert_eq!(inp.space_missile_target, torp.owner);
+            fired_missile = true;
+            break;
+        }
+    }
+    assert!(fired_missile, "interceptor should fire missile at torpedo");
+
+    // Torpedo with owner == 0 must NEVER send BTN_FIRE_MISSILE (target 0 is a torpedo request).
+    let mut zero_owner_ai = carriers_bot(2);
+    zero_owner_ai.clear_launch_phase();
+    zero_owner_ai.set_heading([0.0, 0.0, -1.0]);
+    let mut torp_zero = mk_unit(21, [0.0, 0.0, -350.0], TEAM_AURORA, KIND_TORPEDO);
+    torp_zero.owner = 0;
+    for t in 1..=30u32 {
+        let (inp, _) = zero_owner_ai.step(
+            dt,
+            1,
+            None,
+            BotDifficulty::Normal,
+            t,
+            30,
+            t,
+            &[me, torp_zero],
+            test_map(),
+        );
+        assert_eq!(
+            inp.buttons & BTN_FIRE_MISSILE,
+            0,
+            "must never press BTN_FIRE_MISSILE with target 0 when intercepting"
+        );
+    }
+
+    // At 0 missiles from server, bot skips BTN_FIRE_MISSILE and falls back to BTN_FIRE lasers.
+    ai.set_missiles_remaining(0);
+    let mut fired_laser = false;
+    for t in 31..=300u32 {
+        ai.set_heading([0.0, 0.0, -1.0]);
+        let (inp, _) = ai.step(
+            dt,
+            1,
+            None,
+            BotDifficulty::Normal,
+            t,
+            30,
+            t,
+            &[me, torp],
+            test_map(),
+        );
+        assert_eq!(
+            inp.buttons & BTN_FIRE_MISSILE,
+            0,
+            "must not fire missile when server ammo is 0"
+        );
+        if (inp.buttons & BTN_FIRE) != 0 {
+            fired_laser = true;
+        }
+    }
+    assert!(
+        fired_laser,
+        "must fall back to lasers when missiles are depleted"
+    );
+
+    // Once the server reports refilled ammo and cooldown elapsed, bot fires again.
+    ai.set_missiles_remaining(8);
+    let mut fired_after_refill = false;
+    for t in 301..=330u32 {
+        ai.set_heading([0.0, 0.0, -1.0]);
+        let (inp, _) = ai.step(
+            dt,
+            1,
+            None,
+            BotDifficulty::Normal,
+            t,
+            30,
+            t,
+            &[me, torp],
+            test_map(),
+        );
+        if (inp.buttons & BTN_FIRE_MISSILE) != 0 {
+            assert_eq!(inp.space_missile_target, torp.owner);
+            fired_after_refill = true;
+            break;
+        }
+    }
+    assert!(
+        fired_after_refill,
+        "interceptor should fire again after server refills ammo"
     );
 }

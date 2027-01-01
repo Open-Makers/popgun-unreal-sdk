@@ -8,8 +8,8 @@ use std::time::Instant;
 
 use hdrhistogram::Histogram;
 use rules_space::{
-    BTN_BOOST, BTN_FIRE_BALLISTIC, BTN_FIRE_LASER, BTN_FIRE_MISSILE, Obstacle, SafeZone,
-    SpaceConfig, SpaceInput, SpaceRules,
+    BTN_BOOST, BTN_FIRE_BALLISTIC, BTN_FIRE_LASER, BTN_FIRE_MISSILE, SpaceConfig, SpaceInput,
+    SpaceRules,
 };
 use sim::{FieldWriter, JoinData, MapData, PlayerId, Sim};
 
@@ -26,22 +26,7 @@ fn run_scenario(sc: &Scenario) {
     let cfg = SpaceConfig {
         npc_patrols: sc.npc_patrols,
         npc_pirates: sc.npc_pirates,
-        safe_zones: vec![SafeZone {
-            center: [0.0, 0.0, 0.0],
-            radius: 150.0,
-        }],
-        obstacles: (0..12)
-            .map(|i| Obstacle {
-                center: [
-                    ((i as f32) * 1.1).cos() * 450.0,
-                    ((i as f32) * 0.7).sin() * 120.0,
-                    ((i as f32) * 1.1).sin() * 450.0,
-                ],
-                radius: 25.0,
-                is_station: i == 0,
-            })
-            .collect(),
-        ..SpaceConfig::default()
+        ..SpaceConfig::test_fixture()
     };
 
     let mut sim = Sim::<SpaceRules>::new(&MapData::default(), cfg, 0x504F_5047, sc.tick_hz);

@@ -10,7 +10,7 @@ use crate::abi::PopgunMobaHud;
 use crate::genre::{BasicInput, FpsControlInput, GenreCodec, InputBuffer, lookup_genre};
 #[cfg(not(target_arch = "wasm32"))]
 use net::{Channel, DEV_PRIVATE_KEY, DEV_PROTOCOL_ID, LinkStats, NetClient};
-use protocol::{CORE_VERSION, Control, FullSnapshot, Hello, Tick};
+use protocol::{CORE_VERSION, Control, FullSnapshot, Hello, MapFile, Tick};
 
 pub(crate) const DEFAULT_RULES_NAME: &str = "space";
 #[cfg(not(target_arch = "wasm32"))]
@@ -460,6 +460,9 @@ pub(crate) struct Session {
     pub(crate) map_name: String,
     pub(crate) map_hash: u64,
     pub(crate) map_epoch: u16,
+    pub(crate) map_file: Option<MapFile>,
+    pub(crate) game_config: Option<toml::Table>,
+    pub(crate) space_ammo: Option<(u8, u8)>,
     recent_inputs: Box<dyn InputBuffer>,
     pub(crate) latest_moba_hud: Option<PopgunMobaHud>,
     pub(crate) send_accumulator: f64,
@@ -498,6 +501,9 @@ impl Session {
             map_name: String::new(),
             map_hash: 0,
             map_epoch: 0,
+            map_file: None,
+            game_config: None,
+            space_ammo: None,
             recent_inputs: codec.make_input_buffer(),
             latest_moba_hud: None,
             send_accumulator: 0.0,
@@ -528,6 +534,9 @@ impl Session {
             map_name: String::new(),
             map_hash: 0,
             map_epoch: 0,
+            map_file: None,
+            game_config: None,
+            space_ammo: None,
             recent_inputs: codec.make_input_buffer(),
             latest_moba_hud: None,
             send_accumulator: 0.0,
@@ -640,6 +649,9 @@ impl Session {
                     self.map_name = w.map_name;
                     self.map_hash = w.map_hash;
                     self.map_epoch = w.map_epoch;
+                    self.map_file = None;
+                    self.game_config = None;
+                    self.space_ammo = None;
                 }
                 Ok(Control::MapChange {
                     map_name,
@@ -650,8 +662,17 @@ impl Session {
                     self.map_name = map_name;
                     self.map_hash = map_hash;
                     self.map_epoch = map_epoch;
+                    self.map_file = None;
                     self.tick = start_tick;
                     self.last_snapshot_tick = 0;
+                }
+                Ok(Control::MapFile(f)) => {
+                    self.map_file = f.validate().is_ok().then_some(f);
+                }
+                Ok(Control::GameConfig(text)) => {
+                    self.game_config = (text.len() <= protocol::MAX_GAME_CONFIG_BYTES)
+                        .then(|| text.parse::<toml::Table>().ok())
+                        .flatten();
                 }
                 Ok(Control::Pong { client_time, .. }) => {
                     if let Some(pump) = self.net.pump_mut() {
@@ -666,6 +687,9 @@ impl Session {
                 Ok(Control::RulesData(payload)) => {
                     if let Some(hud) = self.codec.decode_moba_hud(&payload) {
                         self.latest_moba_hud = Some(hud);
+                    }
+                    if let Some(ammo) = self.codec.decode_space_ammo(&payload) {
+                        self.space_ammo = Some(ammo);
                     }
                 }
                 _ => {}
@@ -687,7 +711,33 @@ impl Session {
     pub(crate) fn latest_moba_hud(&self) -> Option<&PopgunMobaHud> {
         self.latest_moba_hud.as_ref()
     }
+}
 
+/// Resolves a dotted TOML path to an `f64`.
+/// Returns `Err(2)` if any segment is missing or an intermediate segment is not a table,
+/// and `Err(3)` if the leaf value is not float/integer/bool.
+pub(crate) fn lookup_config_f64(table: &toml::Table, key: &str) -> Result<f64, u8> {
+    let mut parts = key.split('.');
+    let first = parts.next().ok_or(2u8)?;
+    let mut cur = table.get(first).ok_or(2u8)?;
+    for seg in parts {
+        let Some(sub) = cur.as_table() else {
+            return Err(2);
+        };
+        cur = sub.get(seg).ok_or(2u8)?;
+    }
+    match cur {
+        toml::Value::Float(v) => Ok(*v),
+        toml::Value::Integer(v) => Ok(*v as f64),
+        toml::Value::Boolean(v) => Ok(if *v { 1.0 } else { 0.0 }),
+        toml::Value::String(_)
+        | toml::Value::Array(_)
+        | toml::Value::Table(_)
+        | toml::Value::Datetime(_) => Err(3),
+    }
+}
+
+impl Session {
     pub(crate) fn drain_latest_snapshot(&mut self) -> (Option<FullSnapshot>, u32) {
         let mut latest: Option<FullSnapshot> = None;
         let mut received = 0u32;
@@ -703,17 +753,6 @@ impl Session {
             }
         }
         (latest, received)
-    }
-
-    pub(crate) fn is_carriers_map(&self) -> bool {
-        #[cfg(feature = "genre-space")]
-        {
-            rules_space::carriers::is_carriers_map(&self.map_name, self.map_hash)
-        }
-        #[cfg(not(feature = "genre-space"))]
-        {
-            false
-        }
     }
 
     pub(crate) fn send_basic_input(&mut self, input: BasicInput, vertical: i8) {

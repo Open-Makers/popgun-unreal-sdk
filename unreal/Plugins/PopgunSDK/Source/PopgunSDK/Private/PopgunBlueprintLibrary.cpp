@@ -1,5 +1,6 @@
 #include "PopgunBlueprintLibrary.h"
 
+#include "PopgunClientComponent.h"
 #include "PopgunNativeApi.h"
 
 THIRD_PARTY_INCLUDES_START
@@ -67,24 +68,29 @@ FRotator UPopgunBlueprintLibrary::ServerAnglesToUnrealRotator(float YawRad, floa
 	return FRotator(Angles.pitch_deg, Angles.yaw_deg, Angles.roll_deg);
 }
 
-TArray<FPopgunObstacle> UPopgunBlueprintLibrary::GetSpaceObstacles()
+TArray<FPopgunObstacle> UPopgunBlueprintLibrary::GetSpaceObstacles(const UPopgunClientComponent* Client)
 {
 	TArray<FPopgunObstacle> Result;
 	const FPopgunNativeApi& Api = FPopgunNativeApi::Get();
-	if (!Api.IsLoaded() || Api.space_obstacles == nullptr)
+	const PopgunClient* NativeClient = Client ? Client->GetNativeClient() : nullptr;
+	if (NativeClient == nullptr || !Api.IsLoaded() || Api.space_obstacles == nullptr)
 	{
 		return Result;
 	}
 
-	const uint32 Total = Api.space_obstacles(nullptr, 0);
-	if (Total == 0)
+	const uint32 Total = Api.space_obstacles(NativeClient, nullptr, 0);
+	if (Total == 0 || Total == UINT32_MAX)
 	{
 		return Result;
 	}
 
 	TArray<PopgunObstacle> RawObstacles;
 	RawObstacles.SetNumZeroed(static_cast<int32>(Total));
-	const uint32 Written = Api.space_obstacles(RawObstacles.GetData(), Total);
+	const uint32 Written = Api.space_obstacles(NativeClient, RawObstacles.GetData(), Total);
+	if (Written == UINT32_MAX)
+	{
+		return Result;
+	}
 	Result.Reserve(static_cast<int32>(Written));
 
 	for (uint32 Index = 0; Index < Written; ++Index)

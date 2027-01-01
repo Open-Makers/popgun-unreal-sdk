@@ -42,8 +42,7 @@ namespace
 {
 	const TCHAR* ConfigSection = TEXT("SpaceArena");
 
-	constexpr float OutOfBoundsRadiusCm = 300000.0f; // 3000 m
-	constexpr float CarriersOutOfBoundsRadiusCm = 800000.0f; // 8000 m (carriers/v6)
+	constexpr float OutOfBoundsRadiusCm = 300000.0f; // 3000 m (legacy arena)
 
 	// Mouse-aim: the mouse moves an aim point inside a cone around the nose; the ship turns to put its nose on it.
 	// The stick is that aim offset normalized to the cone, so it drains to zero as the ship catches up (no centring needed).
@@ -124,14 +123,11 @@ namespace
 	constexpr float ShipBoostSpeedMultiplier = 1.6f; // 400 m/s (40000 cm/s) when boosting/overdrive
 	constexpr float ShipBoostMaxSpeedCm = ShipCruiseMaxSpeedCm * ShipBoostSpeedMultiplier;
 
-	// carriers/v5: forward-dominant 130 / 205 m/s
-	constexpr float CarriersCruiseMaxSpeedCm = 13000.0f;
-	constexpr float CarriersBoostSpeedMultiplier = 205.0f / 130.0f;
 	constexpr float CarriersLateralThrustScale = 0.35f;
 	constexpr float CarriersReverseThrustScale = 0.55f;
 
-	float CruiseMaxSpeedCm(bool bCarriers) { return bCarriers ? CarriersCruiseMaxSpeedCm : ShipCruiseMaxSpeedCm; }
-	float BoostSpeedMultiplier(bool bCarriers) { return bCarriers ? CarriersBoostSpeedMultiplier : ShipBoostSpeedMultiplier; }
+	float CruiseMaxSpeedCm(bool bCarriers) { return bCarriers ? SpaceArenaServerRules::Get().MaxSpeedCm : ShipCruiseMaxSpeedCm; }
+	float BoostSpeedMultiplier(bool bCarriers) { return bCarriers ? SpaceArenaServerRules::Get().BoostMultiplier : ShipBoostSpeedMultiplier; }
 
 	// Carriers-only turn agility multiplier from speed fraction f = currentSpeed / normalMaxSpeed:
 	// 1.15 in [0.5, 0.7], smoothly down to 1.0 at f <= 0.3 and 0.92 at f >= 1.0.
@@ -407,7 +403,8 @@ namespace
 	bool SweepCarrierHull(const FVector& FromCm, const FVector& ToCm, FVector& OutPosCm, FVector& OutNormal)
 	{
 		const popgun_space_carrier_contact_fn Contact = FPopgunNativeApi::Get().space_carrier_contact;
-		if (Contact == nullptr)
+		const PopgunClient* NativeClient = SpaceArenaAssault::GetActiveNativeClient();
+		if (Contact == nullptr || NativeClient == nullptr)
 		{
 			return false;
 		}
@@ -415,7 +412,7 @@ namespace
 		const PopgunVec3f To = popgun_ue_to_server_pos_m(ToCm.X, ToCm.Y, ToCm.Z);
 		float Pos[3] = {};
 		float Normal[3] = {};
-		if (Contact(From.x, From.y, From.z, To.x, To.y, To.z, Pos, Normal) == 0)
+		if (Contact(NativeClient, From.x, From.y, From.z, To.x, To.y, To.z, Pos, Normal) != 1u)
 		{
 			return false;
 		}
@@ -432,16 +429,19 @@ namespace
 		VelocityCm -= Normal * FMath::Min(0.0, FVector::DotProduct(VelocityCm, Normal));
 	}
 
-	void StepPredictedPosition(bool bCarriers, FVector& SimPositionCm, FVector& VelocityCm, const FVector& StepCm)
+	// Returns inward normal impact speed in m/s (0 when no hull contact occurred).
+	float StepPredictedPosition(bool bCarriers, FVector& SimPositionCm, FVector& VelocityCm, const FVector& StepCm)
 	{
 		FVector HitPosCm, HitNormal;
 		if (bCarriers && !StepCm.IsNearlyZero() && SweepCarrierHull(SimPositionCm, SimPositionCm + StepCm, HitPosCm, HitNormal))
 		{
+			const float InwardSpeedMps = static_cast<float>(FMath::Max(0.0, -FVector::DotProduct(VelocityCm, HitNormal))) * 0.01f;
 			SimPositionCm = HitPosCm;
 			RemoveInwardVelocity(VelocityCm, HitNormal);
-			return;
+			return InwardSpeedMps;
 		}
 		SimPositionCm += StepCm;
+		return 0.0f;
 	}
 
 	// Only the correction step Sim -> Sim + Error is tested; the Auth -> Sim chord may legally bend around the hull.
@@ -624,6 +624,7 @@ void ASpaceArenaPawn::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	}
 #endif
 
+	SpaceArenaAssault::SetActiveNativeClient(nullptr);
 	if (PopgunClient)
 	{
 		PopgunClient->Disconnect();
@@ -645,6 +646,8 @@ void ASpaceArenaPawn::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	PlasmaBoltPool.Reset();
 	ActivePlasmaBoltSlots.Reset();
 	PlasmaImpactPool.Reset();
+	bHasReconciledPlasmaSnapshot = false;
+	bWasInHullContact = false;
 	RemoteShips.Empty();
 
 	for (FLaserBoltState& Bolt : ActiveBolts)
@@ -895,6 +898,11 @@ void ASpaceArenaPawn::DisconnectFromServer()
 	}
 	bHasLocalPosition = false;
 	bWasConnected = false;
+	LastWelcomedPlayerId = 0;
+	MissileAmmo = 0;
+	TorpedoAmmo = 0;
+	bHasReceivedServerAmmo = false;
+	SpaceArenaServerRules::Reset();
 	OwnDockPhase = SpaceArenaDock::DockPhaseNone;
 	bOwnExteriorDockApproach = false;
 	bHasServerDockPose = false;
@@ -983,12 +991,14 @@ bool ASpaceArenaPawn::TryGetDisplayedRemoteShip(int64 EntityId, FDisplayedRemote
 
 float ASpaceArenaPawn::GetDisplayedPlayerShield() const
 {
-	return bLocalDead ? 0.0f : FMath::Clamp(ClientPlayerShield, 0.0f, 100.0f);
+	const float MaxS = SpaceArenaServerRules::Get().MaxShield;
+	return bLocalDead ? 0.0f : FMath::Clamp(ClientPlayerShield, 0.0f, MaxS > 0.0f ? MaxS : 100.0f);
 }
 
 float ASpaceArenaPawn::GetDisplayedPlayerHp() const
 {
-	return bLocalDead ? 0.0f : FMath::Clamp(ClientPlayerHp, 0.0f, 100.0f);
+	const float MaxH = SpaceArenaServerRules::Get().MaxHull;
+	return bLocalDead ? 0.0f : FMath::Clamp(ClientPlayerHp, 0.0f, MaxH > 0.0f ? MaxH : 100.0f);
 }
 
 bool ASpaceArenaPawn::GetOwnShieldQuads(float OutFrac[4]) const
@@ -1326,11 +1336,12 @@ bool ASpaceArenaPawn::CanRequestDock() const
 		return true;
 	}
 	const auto CanDockFn = FPopgunNativeApi::Get().space_can_request_dock;
-	if (CanDockFn != nullptr)
+	const struct PopgunClient* NativeClient = PopgunClient ? PopgunClient->GetNativeClient() : SpaceArenaAssault::GetActiveNativeClient();
+	if (CanDockFn != nullptr && NativeClient != nullptr)
 	{
 		const FVector PosCm = GetActorLocation();
 		const PopgunVec3f ServerPos = popgun_ue_to_server_pos_m(PosCm.X, PosCm.Y, PosCm.Z);
-		return CanDockFn(static_cast<uint8>(LocalTeam), ServerPos.x, ServerPos.y, ServerPos.z) == 1;
+		return CanDockFn(NativeClient, static_cast<uint8>(LocalTeam), ServerPos.x, ServerPos.y, ServerPos.z) == 1u;
 	}
 	return IsInOwnHangar();
 }
@@ -1954,6 +1965,48 @@ void ASpaceArenaPawn::ToggleAutoMatchSpeed()
 	}
 }
 
+void ASpaceArenaPawn::HandleMouseWheelInput(bool bScrollUp)
+{
+	if (IsCarriersAssault())
+	{
+		SelectedSecondary = (SelectedSecondary == ESecondary::Missile)
+			? ESecondary::Torpedo
+			: ESecondary::Missile;
+		bManualTargetPinned = false;
+		ClearMissileLockProgress();
+		return;
+	}
+	bMatchTargetSpeed = false;
+	CruiseThrottle = FMath::Clamp(CruiseThrottle + (bScrollUp ? 0.10f : -0.10f), 0.0f, 1.0f);
+}
+
+int32 ASpaceArenaPawn::ResolveWireMissileTargetOwnerId(bool bCarriersLayout, bool bMissileAimLatched) const
+{
+	if (bCarriersLayout && bMissileAimLatched)
+	{
+		// Send the latched target id AS-IS across the send window so wheel toggle or target death cannot turn a missile shot into a torpedo request.
+		return LatchedMissileTargetOwnerId;
+	}
+	if (bCarriersLayout && SelectedSecondary == ESecondary::Torpedo)
+	{
+		return 0;
+	}
+	if (IsMissileLocked())
+	{
+		if (const FRemoteShipState* LockedShip = RemoteShips.Find(LockedTargetId))
+		{
+			const bool bLockableCraft = (LockedShip->EntityKind == SpaceArenaAssault::Fighter
+				|| LockedShip->EntityKind == SpaceArenaAssault::Bomber
+				|| LockedShip->EntityKind == SpaceArenaAssault::Torpedo);
+			if (bLockableCraft && LockedShip->bClientAlive && !LockedShip->bIsFriendly && LockedShip->OwnerId > 0)
+			{
+				return static_cast<int32>(LockedShip->OwnerId);
+			}
+		}
+	}
+	return 0;
+}
+
 void ASpaceArenaPawn::ToggleMatchTargetSpeed()
 {
 	UWorld* World = GetWorld();
@@ -2029,9 +2082,9 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 		{
 			PlayerShieldRegenTimer = FMath::Max(0.0f, PlayerShieldRegenTimer - SafeDt);
 		}
-		else if (ClientPlayerShield < 100.0f)
+		else if (ClientPlayerShield < SpaceArenaServerRules::Get().MaxShield)
 		{
-			ClientPlayerShield = FMath::Min(100.0f, ClientPlayerShield + 20.0f * SafeDt);
+			ClientPlayerShield = FMath::Min(SpaceArenaServerRules::Get().MaxShield, ClientPlayerShield + 20.0f * SafeDt);
 		}
 	}
 
@@ -2063,13 +2116,21 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 
 	// Detect connect transition -> apply saved bot settings and close menu into flight
 	const bool bIsConnected = PopgunClient && PopgunClient->IsConnected();
-	if (GameMode && bIsConnected)
+	SpaceArenaAssault::SetActiveNativeClient(PopgunClient ? PopgunClient->GetNativeClient() : nullptr);
+	const int64 CurrentPlayerId = bIsConnected ? PopgunClient->GetLocalPlayerId() : 0;
+	if (GameMode)
 	{
-		GameMode->SyncServerMap(PopgunClient->GetMapName(), PopgunClient->GetMapHash());
+		GameMode->SyncMapReady(bIsConnected ? PopgunClient : nullptr);
 	}
-	if (bIsConnected && !bWasConnected)
+	if (bIsConnected && (!bWasConnected || (CurrentPlayerId != 0 && CurrentPlayerId != LastWelcomedPlayerId)))
 	{
 		bWasConnected = true;
+		LastWelcomedPlayerId = CurrentPlayerId;
+		MapWaitElapsedSec = 0.0f;
+		SpaceArenaServerRules::Reset();
+		MissileAmmo = 0;
+		TorpedoAmmo = 0;
+		bHasReceivedServerAmmo = false;
 		if (GameMode)
 		{
 			GameMode->NotifyServerSessionStarted();
@@ -2083,6 +2144,12 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 	else if (!bIsConnected && bWasConnected)
 	{
 		bWasConnected = false;
+		LastWelcomedPlayerId = 0;
+		MapWaitElapsedSec = 0.0f;
+		SpaceArenaServerRules::Reset();
+		MissileAmmo = 0;
+		TorpedoAmmo = 0;
+		bHasReceivedServerAmmo = false;
 		bHasLocalPosition = false;
 		OwnDockPhase = SpaceArenaDock::DockPhaseNone;
 		bOwnExteriorDockApproach = false;
@@ -2093,6 +2160,37 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 		OwnGearSettleCm = 0.0f;
 		LandingCinematicSec = -1.0f;
 		SetMenuVisible(true);
+	}
+	if (bIsConnected && PopgunClient && !PopgunClient->IsMapReady())
+	{
+		MapWaitElapsedSec += SafeDt;
+	}
+	else
+	{
+		MapWaitElapsedSec = 0.0f;
+	}
+	SpaceArenaServerRules::PollFromClient(PopgunClient, SafeDt, bIsConnected);
+	if (bIsConnected && PopgunClient)
+	{
+		uint8 SrvMissiles = 0;
+		uint8 SrvTorpedoes = 0;
+		if (PopgunClient->GetSpaceAmmo(SrvMissiles, SrvTorpedoes) == 0u)
+		{
+			const int32 PrevMissiles = MissileAmmo;
+			const int32 PrevTorpedoes = TorpedoAmmo;
+			MissileAmmo = static_cast<int32>(SrvMissiles);
+			TorpedoAmmo = static_cast<int32>(SrvTorpedoes);
+			if (bHasReceivedServerAmmo && IsCarriersAssault() && IsNearResupply()
+				&& (MissileAmmo > PrevMissiles || TorpedoAmmo > PrevTorpedoes))
+			{
+				ResupplyFlashAlpha = 1.0f;
+				if (Audio && World)
+				{
+					Audio->PlayBeaconHeal(World);
+				}
+			}
+			bHasReceivedServerAmmo = true;
+		}
 	}
 	if (GameMode && GameMode->ConsumeCarrierSpawnFacingReset())
 	{
@@ -2254,9 +2352,10 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 
 		const bool bOwnDocked = (OwnDockPhase != SpaceArenaDock::DockPhaseNone);
 		const bool bOwnLanded = (OwnDockPhase == SpaceArenaDock::DockPhaseLanded);
+		const bool bSessionReady = bIsConnected && PopgunClient && PopgunClient->IsMapReady() && SpaceArenaServerRules::Get().bReady;
 
 		// FS2-style quadrant shield management + hangar dock/launch toggle (Carriers Assault)
-		if (IsCarriersAssault() && PopgunClient && !bLocalDead)
+		if (bSessionReady && IsCarriersAssault() && PopgunClient && !bLocalDead)
 		{
 			if (PC->WasInputKeyJustPressed(EKeys::L))
 			{
@@ -2298,13 +2397,11 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 
 		if (PC->WasInputKeyJustPressed(EKeys::MouseScrollUp) && (!bOwnDocked || bOwnLanded))
 		{
-			bMatchTargetSpeed = false;
-			CruiseThrottle = FMath::Clamp(CruiseThrottle + 0.10f, 0.0f, 1.0f);
+			HandleMouseWheelInput(true);
 		}
 		if (PC->WasInputKeyJustPressed(EKeys::MouseScrollDown) && (!bOwnDocked || bOwnLanded))
 		{
-			bMatchTargetSpeed = false;
-			CruiseThrottle = FMath::Clamp(CruiseThrottle - 0.10f, 0.0f, 1.0f);
+			HandleMouseWheelInput(false);
 		}
 
 		// Persistent normalized unit-disk virtual mouse stick steering
@@ -2312,8 +2409,9 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 		const bool bHoldingS = PC->IsInputKeyDown(EKeys::S);
 		bBoosting = !bLocalDead && !bOwnDocked && !bHoldingS && PC->IsInputKeyDown(EKeys::LeftShift);
 		const bool bBrakeTurn = !bOwnDocked && PC->IsInputKeyDown(EKeys::X);
-		const float TurnSweetSpotFactor = IsCarriersAssault()
-			? ComputeCarriersTurnSweetSpotFactor(LocalVelocityCm.Size() / CarriersCruiseMaxSpeedCm)
+		const float CarriersMaxSpeedCm = SpaceArenaServerRules::Get().MaxSpeedCm;
+		const float TurnSweetSpotFactor = (IsCarriersAssault() && CarriersMaxSpeedCm > 0.0f)
+			? ComputeCarriersTurnSweetSpotFactor(LocalVelocityCm.Size() / CarriersMaxSpeedCm)
 			: 1.0f;
 		const float MaxTurnDeg = BaseMaxTurnDeg * (bBoosting ? 0.72f : (bBrakeTurn ? 1.28f : TurnSweetSpotFactor));
 		const bool bAllowSteerInput = bMouseCaptured && bAppForeground && !bLocalDead && !bOwnDocked;
@@ -2590,6 +2688,16 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 			UpCmd = Shaped.Z;
 		}
 
+		if (!bSessionReady)
+		{
+			ForwardCmd = 0.0f;
+			RightCmd = 0.0f;
+			UpCmd = 0.0f;
+			CruiseThrottle = 0.0f;
+			bBoosting = false;
+			bShouldFireLasers = false;
+		}
+
 		EffectiveThrottle = FMath::FInterpTo(EffectiveThrottle, bOwnDocked ? 0.0f : ForwardCmd, SafeDt, 7.0f);
 
 		if (PopgunClient && !bLocalDead)
@@ -2605,11 +2713,11 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 				PopgunClient->ClearMoveInput();
 			}
 
-			const bool bFire = !bOwnDocked && ((bMouseCaptured && PC->IsInputKeyDown(EKeys::LeftMouseButton)) || PC->IsInputKeyDown(EKeys::F));
-			const bool bMissilePressed = !bOwnDocked && (
+			const bool bFire = bSessionReady && !bOwnDocked && ((bMouseCaptured && PC->IsInputKeyDown(EKeys::LeftMouseButton)) || PC->IsInputKeyDown(EKeys::F));
+			const bool bMissilePressed = bSessionReady && !bOwnDocked && (
 				(bMouseCaptured && PC->WasInputKeyJustPressed(EKeys::RightMouseButton)) ||
 				PC->WasInputKeyJustPressed(EKeys::G));
-			const bool bDrift = !bOwnDocked && PC->IsInputKeyDown(EKeys::LeftAlt);
+			const bool bDrift = bSessionReady && !bOwnDocked && PC->IsInputKeyDown(EKeys::LeftAlt);
 
 			if (bMissilePressed)
 			{
@@ -2634,28 +2742,13 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 
 			// Replicate ship nose and locked missile target every input tick in all space modes.
 			PopgunClient->SetSpaceNose(SpaceArenaAssault::EncodeAimOctahedral(SafeUnitDir(ShipQuat.GetForwardVector())));
-
-			int32 MissileTargetOwnerId = 0;
-			if (IsMissileLocked())
-			{
-				if (const FRemoteShipState* LockedShip = RemoteShips.Find(LockedTargetId))
-				{
-					const bool bLockableCraft = (LockedShip->EntityKind == SpaceArenaAssault::Fighter
-						|| LockedShip->EntityKind == SpaceArenaAssault::Bomber
-						|| LockedShip->EntityKind == SpaceArenaAssault::Torpedo);
-					if (bLockableCraft && LockedShip->bClientAlive && !LockedShip->bIsFriendly && LockedShip->OwnerId > 0)
-					{
-						MissileTargetOwnerId = static_cast<int32>(LockedShip->OwnerId);
-					}
-				}
-			}
-			PopgunClient->SetSpaceMissileTarget(MissileTargetOwnerId);
+			PopgunClient->SetSpaceMissileTarget(ResolveWireMissileTargetOwnerId(bCarriersLayout, bMissileAimLatched));
 
 			// Suppress shared laser fire while missile aim is latched across the 20 Hz send window so lasers never fire along the latched ordnance vector.
-			const bool bEffectiveFire = bFire && !bMissileAimLatched;
+			const bool bEffectiveFire = bSessionReady && bFire && !bMissileAimLatched;
 			PopgunClient->SetFireInput(bEffectiveFire);
-			PopgunClient->SetMissileInput(bMissileQueuedThisTick);
-			PopgunClient->SetBoostInput(bBoosting || OverdriveTimer > 0.0f);
+			PopgunClient->SetMissileInput(bSessionReady && bMissileQueuedThisTick);
+			PopgunClient->SetBoostInput(bSessionReady && (bBoosting || OverdriveTimer > 0.0f));
 			PopgunClient->SetDriftInput(bDrift);
 
 			if (bEffectiveFire && LaserFireCooldown <= 0.0f)
@@ -2704,7 +2797,13 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 			LocalVelocityCm += (DesiredWorldVelCm - LocalVelocityCm) * FMath::Min(1.0f, Response * SafeDt);
 			LocalVelocityCm = LocalVelocityCm.GetClampedToMaxSize(MaxSpeedCm);
 
-			StepPredictedPosition(bCarriers, SimPositionCm, LocalVelocityCm, LocalVelocityCm * SafeDt);
+			const float HullImpactSpeedMps = StepPredictedPosition(bCarriers, SimPositionCm, LocalVelocityCm, LocalVelocityCm * SafeDt);
+			const bool bInHullContact = HullImpactSpeedMps > 0.0f;
+			if (bInHullContact && !bWasInHullContact && HullImpactSpeedMps >= 9.0f && Audio)
+			{
+				Audio->PlayCollision(World, HullImpactSpeedMps);
+			}
+			bWasInHullContact = bInHullContact;
 			VisualCorrectionOffsetCm *= FMath::Exp(-SafeDt * 12.0f);
 			ClampVisualOffsetToHull(bCarriers, SimPositionCm, VisualCorrectionOffsetCm);
 
@@ -2723,6 +2822,7 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 	else if (bLocalDead)
 	{
 		LocalVelocityCm = FVector::ZeroVector;
+		bWasInHullContact = false;
 	}
 
 	// Interactive arena gates & repair beacons
@@ -2741,8 +2841,8 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 		if (GameMode->CheckBeaconHeal(GetActorLocation()))
 		{
 			BeaconHealFlashAlpha = 1.0f;
-			ClientPlayerShield = 100.0f;
-			ClientPlayerHp = FMath::Min(100.0f, ClientPlayerHp + 35.0f);
+			ClientPlayerShield = SpaceArenaServerRules::Get().MaxShield;
+			ClientPlayerHp = FMath::Min(SpaceArenaServerRules::Get().MaxHull, ClientPlayerHp + 35.0f);
 			if (Audio)
 			{
 				Audio->PlayBeaconHeal(World);
@@ -2766,8 +2866,8 @@ void ASpaceArenaPawn::Tick(float DeltaSeconds)
 	}
 
 	// Out-of-bounds check
-	const float ActiveOutOfBoundsRadiusCm = IsCarriersMode(World) ? CarriersOutOfBoundsRadiusCm : OutOfBoundsRadiusCm;
-	bOutOfBounds = bHasLocalPosition && (GetActorLocation().Size() > ActiveOutOfBoundsRadiusCm);
+	const float ActiveOutOfBoundsRadiusCm = IsCarriersMode(World) ? SpaceArenaAssault::ArenaRadiusCm() : OutOfBoundsRadiusCm;
+	bOutOfBounds = bHasLocalPosition && ActiveOutOfBoundsRadiusCm > 0.0f && (GetActorLocation().Size() > ActiveOutOfBoundsRadiusCm);
 
 	// Continuous engine audio
 	if (Audio && World)
@@ -2898,7 +2998,12 @@ void ASpaceArenaPawn::UpdatePlasmaBoltVisual(
 	UWorld* World,
 	const FPopgunEntity& Entity,
 	uint32 CurrentSnapTick,
-	float SafeDt
+	float SafeDt,
+	float ServerTickHz,
+	const FVector& CameraLocCm,
+	bool& bInOutHasFlakCandidate,
+	FVector& InOutBestFlakPosCm,
+	double& InOutBestFlakDistSq
 )
 {
 	if (!World)
@@ -3004,9 +3109,14 @@ void ASpaceArenaPawn::UpdatePlasmaBoltVisual(
 	{
 		DirUe = FVector::ForwardVector;
 	}
+	const float SpeedCmPerSec = FMath::Max(0.0f, Entity.Hp) * 100.0f;
+	const FVector VelCm = DirUe * SpeedCmPerSec;
 	if (bNewBolt && Entity.Owner > 0)
 	{
 		const float NowSec = World ? static_cast<float>(World->GetTimeSeconds()) : 0.0f;
+		const float SafeTickHz = FMath::Max(ServerTickHz, 1.0f);
+		const double MaxFreshDistCm = static_cast<double>(FMath::Max(4000.0f, SpeedCmPerSec * (2.5f / SafeTickHz)));
+		const double MaxFreshDistSq = MaxFreshDistCm * MaxFreshDistCm;
 		for (TPair<int64, FRemoteShipState>& Entry : RemoteShips)
 		{
 			FRemoteShipState& Remote = Entry.Value;
@@ -3014,12 +3124,24 @@ void ASpaceArenaPawn::UpdatePlasmaBoltVisual(
 				&& Remote.Objective.OwnerId == Entity.Owner)
 			{
 				SpaceArenaAssault::NotifyObjectiveShot(Remote.Objective, DirUe, NowSec);
+				if (bHasReconciledPlasmaSnapshot && Remote.Actor.IsValid())
+				{
+					const FVector TurretPosCm = Remote.Actor->GetActorLocation();
+					if (FVector::DistSquared(Entity.PositionCm, TurretPosCm) <= MaxFreshDistSq)
+					{
+						const double DistSq = FVector::DistSquared(TurretPosCm, CameraLocCm);
+						if (DistSq < InOutBestFlakDistSq)
+						{
+							InOutBestFlakDistSq = DistSq;
+							InOutBestFlakPosCm = TurretPosCm;
+							bInOutHasFlakCandidate = true;
+						}
+					}
+				}
 				break;
 			}
 		}
 	}
-	const float SpeedCmPerSec = FMath::Max(0.0f, Entity.Hp) * 100.0f;
-	const FVector VelCm = DirUe * SpeedCmPerSec;
 
 	if (Slot.LastSnapTick != CurrentSnapTick || Slot.LastSnapTick == 0)
 	{
@@ -3360,6 +3482,13 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 	const FPopgunNetStats NetStats = PopgunClient->GetNetStats();
 	const float ServerTickHz = (NetStats.ServerTickHz > 0) ? static_cast<float>(NetStats.ServerTickHz) : 30.0f;
 	const double NowSec = World ? World->GetTimeSeconds() : 0.0;
+	const APlayerController* LocalPC = World ? World->GetFirstPlayerController() : nullptr;
+	const FVector CameraLocCm = (LocalPC && LocalPC->PlayerCameraManager)
+		? LocalPC->PlayerCameraManager->GetCameraLocation()
+		: GetActorLocation();
+	bool bHasFlakAudioCandidate = false;
+	FVector BestFlakTurretPosCm = FVector::ZeroVector;
+	double BestFlakDistSq = TNumericLimits<double>::Max();
 	TSet<int64> SeenRemoteIds;
 	const bool bCarriers = IsCarriersMode(World);
 	for (FPlasmaBoltPoolSlot& Slot : PlasmaBoltPool)
@@ -3438,7 +3567,6 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 				{
 					ApplyLaunchFacing();
 					MissileCooldown = 0.0f;
-					TorpedoAmmo = SpaceArenaAssault::MaxTorpedoes;
 					TorpedoCooldown = 0.0f;
 					// Respawn must not inherit pre-death motion or history; the next reconcile re-seeds it.
 					bHasLocalPosition = false;
@@ -3454,14 +3582,13 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 				}
 				bLocalDead = false;
 				RespawnTimer = 0.0f;
-				ClientPlayerShield = 100.0f;
-				ClientPlayerHp = 100.0f;
+				ClientPlayerShield = SpaceArenaServerRules::Get().MaxShield;
+				ClientPlayerHp = SpaceArenaServerRules::Get().MaxHull;
 				PendingLocalDamage = 0.0f;
 				PlayerShieldRegenTimer = 0.0f;
 				PlayerHitIframeTimer = 0.0f;
 				PlayerSpawnInvulnTimer = 1.8f;
 				bMatchTargetSpeed = false;
-				MissileAmmo = GetMaxMissiles();
 				PlayerVisualRollDeg = 0.0f;
 				SmoothedRollRateDeg = 0.0f;
 				ResetSteeringAndCameraState(true);
@@ -3584,8 +3711,6 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 						CruiseThrottle = 0.0f;
 						EffectiveThrottle = 0.0f;
 						bMatchTargetSpeed = false;
-						MissileAmmo = GetMaxMissiles();
-						TorpedoAmmo = SpaceArenaAssault::MaxTorpedoes;
 					}
 					else if (NewDockPhase == SpaceArenaDock::DockPhaseApproach && PrevDockPhase != SpaceArenaDock::DockPhaseApproach)
 					{
@@ -3625,7 +3750,7 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 					VisualCorrectionOffsetCm = FVector::ZeroVector;
 					bHasLocalPosition = true;
 
-					const float DefaultLaunchSpeedCm = CarriersCruiseMaxSpeedCm * 0.7f;
+					const float DefaultLaunchSpeedCm = SpaceArenaServerRules::Get().MaxSpeedCm * 0.7f;
 					FVector LaunchVelCm = (EstimatedOwnServerVelCm.SizeSquared() > 1000.0f * 1000.0f)
 						? EstimatedOwnServerVelCm
 						: (SpaceArenaAssault::LaunchRotation(LocalTeam).Vector() * DefaultLaunchSpeedCm);
@@ -3688,7 +3813,17 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 		{
 			if (bCarriers && Entity.bAlive && !Entity.PositionCm.ContainsNaN())
 			{
-				UpdatePlasmaBoltVisual(World, Entity, CurrentSnapTick, SafeDt);
+				UpdatePlasmaBoltVisual(
+					World,
+					Entity,
+					CurrentSnapTick,
+					SafeDt,
+					ServerTickHz,
+					CameraLocCm,
+					bHasFlakAudioCandidate,
+					BestFlakTurretPosCm,
+					BestFlakDistSq
+				);
 			}
 			continue;
 		}
@@ -3716,7 +3851,7 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 		State.EntityKind = Entity.Character;
 		State.Team = Entity.Team;
 		State.MaxHp = SpaceArenaAssault::MaxHp(Entity.Character);
-		State.MaxShield = (Entity.Character <= SpaceArenaAssault::Bomber) ? 100.0f : 0.0f;
+		State.MaxShield = (Entity.Character <= SpaceArenaAssault::Bomber) ? SpaceArenaServerRules::Get().MaxShield : 0.0f;
 		State.ShipId = static_cast<uint8>(FMath::Abs(Entity.Id) % 4);
 		if (bFriendly && LockedTargetId == Entity.Id)
 		{
@@ -3978,13 +4113,14 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 						}
 						if (Audio)
 						{
+							const FVector HitPos = State.Actor.IsValid() ? State.Actor->GetActorLocation() : Entity.PositionCm;
 							if (SpaceArenaAssault::IsSubsystem(Entity.Character))
 							{
-								Audio->PlayCapitalShipHit(World, true, false);
+								Audio->PlayCapitalShipHit(World, false, &HitPos);
 							}
 							else
 							{
-								Audio->PlayEnemyShipHit(World, bShieldHit, Entity.Character == SpaceArenaAssault::Bomber);
+								Audio->PlayEnemyShipHit(World, bShieldHit, Entity.Character == SpaceArenaAssault::Bomber, &HitPos);
 							}
 						}
 					}
@@ -4281,6 +4417,11 @@ void ASpaceArenaPawn::ReconcileEntities(float DeltaSeconds)
 		RemoteShips.Remove(StaleId);
 	}
 
+	bHasReconciledPlasmaSnapshot = true;
+	if (bHasFlakAudioCandidate && Audio)
+	{
+		Audio->PlayFlakTurretFire3D(World, BestFlakTurretPosCm);
+	}
 	FinalizePlasmaBoltPool(World);
 }
 
@@ -4295,6 +4436,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 bool FSpaceArenaVirtualStickSteeringTest::RunTest(const FString& Parameters)
 {
 	(void)Parameters;
+	const SpaceArenaServerRules::FScopedTestOverride RulesScope(SpaceArenaServerRules::MakeTestCarriersRules());
 	constexpr float MaxTurn = ASpaceArenaPawn::BaseMaxTurnDeg;
 	constexpr float Dt60 = 1.0f / 60.0f;
 
@@ -4535,6 +4677,11 @@ bool FSpaceArenaCarrierHullPredictionTest::RunTest(const FString& Parameters)
 	{
 		return false;
 	}
+	const SpaceArenaAssault::FScopedTestMapClient MapScope;
+	if (!TestTrue(TEXT("Test client loads maps/carriers.toml"), MapScope.bMapLoaded))
+	{
+		return false;
+	}
 
 	// v6 Aurora twin lateral -Y bays derived from SpaceArenaAssault::CarrierOriginCm(1):
 	// Bay 01 x -590..-340, Bay 02 x -920..-670, solid 80 m divider x -670..-590,
@@ -4547,29 +4694,30 @@ bool FSpaceArenaCarrierHullPredictionTest::RunTest(const FString& Parameters)
 
 	FVector Sim = Inside;
 	FVector Vel(0.0, -25000.0, 0.0);
-	StepPredictedPosition(true, Sim, Vel, Hangar(-465.0, -420.0, -19.0) - Inside);
-	TestTrue(TEXT("Bay 01 open -Y exit is not blocked"), Sim.Equals(Hangar(-465.0, -420.0, -19.0), 0.01) && Vel.Y == -25000.0);
+	const float Exit1Impact = StepPredictedPosition(true, Sim, Vel, Hangar(-465.0, -420.0, -19.0) - Inside);
+	TestTrue(TEXT("Bay 01 open -Y exit is not blocked"), Sim.Equals(Hangar(-465.0, -420.0, -19.0), 0.01) && Vel.Y == -25000.0 && Exit1Impact == 0.0f);
 
 	Sim = InsideBay02;
 	Vel = FVector(0.0, -25000.0, 0.0);
-	StepPredictedPosition(true, Sim, Vel, Hangar(-795.0, -420.0, -19.0) - InsideBay02);
-	TestTrue(TEXT("Bay 02 open -Y exit is not blocked"), Sim.Equals(Hangar(-795.0, -420.0, -19.0), 0.01) && Vel.Y == -25000.0);
+	const float Exit2Impact = StepPredictedPosition(true, Sim, Vel, Hangar(-795.0, -420.0, -19.0) - InsideBay02);
+	TestTrue(TEXT("Bay 02 open -Y exit is not blocked"), Sim.Equals(Hangar(-795.0, -420.0, -19.0), 0.01) && Vel.Y == -25000.0 && Exit2Impact == 0.0f);
 
 	Sim = Inside;
 	Vel = FVector(25000.0, 25000.0, 0.0);
-	StepPredictedPosition(true, Sim, Vel, Hangar(-465.0, -100.0, -19.0) - Inside);
+	const float RearWallImpact = StepPredictedPosition(true, Sim, Vel, Hangar(-465.0, -100.0, -19.0) - Inside);
 	TestTrue(TEXT("Step into rear wall stays on the bay side"), Sim.Y < Hangar(0.0, -170.0, 0.0).Y);
 	TestTrue(TEXT("Inward velocity is removed, tangential kept"), FMath::IsNearlyZero(Vel.Y, 0.01) && Vel.X == 25000.0);
+	TestTrue(TEXT("Rear wall impact reports inward normal speed in m/s"), FMath::IsNearlyEqual(RearWallImpact, 250.0f, 1.0f));
 
 	Sim = Inside;
 	Vel = FVector(-25000.0, 0.0, 0.0);
-	StepPredictedPosition(true, Sim, Vel, InsideBay02 - Inside);
-	TestTrue(TEXT("Solid 80 m divider blocks flight between Bay 01 and Bay 02"), Sim.X > Hangar(-590.0, 0.0, 0.0).X && FMath::IsNearlyZero(Vel.X, 0.01));
+	const float DividerImpact = StepPredictedPosition(true, Sim, Vel, InsideBay02 - Inside);
+	TestTrue(TEXT("Solid 80 m divider blocks flight between Bay 01 and Bay 02"), Sim.X > Hangar(-590.0, 0.0, 0.0).X && FMath::IsNearlyZero(Vel.X, 0.01) && DividerImpact > 200.0f);
 
 	Sim = Inside;
 	Vel = FVector(25000.0, -25000.0, 0.0);
-	StepPredictedPosition(true, Sim, Vel, Vel * Dt);
-	TestTrue(TEXT("Departing velocity is untouched"), Vel.Equals(FVector(25000.0, -25000.0, 0.0), 0.01));
+	const float DepartImpact = StepPredictedPosition(true, Sim, Vel, Vel * Dt);
+	TestTrue(TEXT("Departing velocity is untouched"), Vel.Equals(FVector(25000.0, -25000.0, 0.0), 0.01) && DepartImpact == 0.0f);
 
 	FVector HitPos, HitNormal;
 	TestTrue(TEXT("Zero step inside the ejection radius reports contact"),

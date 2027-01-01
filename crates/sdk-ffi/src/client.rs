@@ -1,5 +1,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::net::SocketAddr;
+#[cfg(any(feature = "genre-space", feature = "genre-moba"))]
+use std::sync::Arc;
 #[cfg(all(
     any(feature = "genre-space", feature = "genre-moba"),
     not(target_arch = "wasm32")
@@ -19,7 +21,7 @@ use crate::genre::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::session::resolve_server_addr;
 use crate::session::{ChannelKind, DEFAULT_RULES_NAME, NetStatsSnapshot, Session, axis_to_i8};
-use protocol::Control;
+use protocol::{Control, MapFile};
 
 const MAX_LOCAL_BOTS: usize = 24;
 const MAX_DT_SECS: f64 = 0.25;
@@ -69,6 +71,10 @@ pub struct PopgunClient {
     player_name: String,
     status_text: String,
     session: Option<Session>,
+    #[cfg(feature = "genre-space")]
+    space_map: Option<Arc<rules_space::SpaceMap>>,
+    #[cfg(feature = "genre-moba")]
+    moba_map: Option<Arc<rules_moba::MobaMap>>,
     #[cfg(not(target_arch = "wasm32"))]
     server_addr: Option<SocketAddr>,
     orphan_leave_tx: Option<Vec<u8>>,
@@ -127,6 +133,10 @@ impl PopgunClient {
             player_name: String::new(),
             status_text: "disconnected".to_owned(),
             session: None,
+            #[cfg(feature = "genre-space")]
+            space_map: None,
+            #[cfg(feature = "genre-moba")]
+            moba_map: None,
             #[cfg(not(target_arch = "wasm32"))]
             server_addr: None,
             orphan_leave_tx: None,
@@ -461,6 +471,66 @@ impl PopgunClient {
         self.latest_moba_hud.as_ref()
     }
 
+    pub fn rules_name(&self) -> &str {
+        &self.rules_name
+    }
+
+    pub fn set_map_bytes(&mut self, bytes: &[u8]) -> u8 {
+        #[cfg(not(any(feature = "genre-space", feature = "genre-moba")))]
+        let _ = bytes;
+        match self.rules_name.as_str() {
+            #[cfg(feature = "genre-space")]
+            "space" => {
+                let Ok(text) = std::str::from_utf8(bytes) else {
+                    return 1;
+                };
+                let Ok(map) = rules_space::SpaceMap::from_toml(text) else {
+                    return 1;
+                };
+                if map.validate().is_err() {
+                    return 1;
+                }
+                if let Some(session) = self.session.as_ref().filter(|s| s.welcomed)
+                    && map.content_hash() != session.map_hash
+                {
+                    return 2;
+                }
+                self.space_map = Some(Arc::new(map));
+                0
+            }
+            #[cfg(feature = "genre-moba")]
+            "moba" => {
+                let Ok(text) = std::str::from_utf8(bytes) else {
+                    return 1;
+                };
+                let Ok(map) = rules_moba::MobaMap::from_toml(text) else {
+                    return 1;
+                };
+                if let Some(session) = self.session.as_ref().filter(|s| s.welcomed)
+                    && map.content_hash() != session.map_hash
+                {
+                    return 2;
+                }
+                self.moba_map = Some(Arc::new(map));
+                0
+            }
+            _ => 1,
+        }
+    }
+
+    #[cfg(feature = "genre-space")]
+    pub fn space_map(&self) -> Option<&rules_space::SpaceMap> {
+        self.space_map.as_deref()
+    }
+
+    pub fn game_config(&self) -> Option<&toml::Table> {
+        self.session.as_ref().and_then(|s| s.game_config.as_ref())
+    }
+
+    pub fn space_ammo(&self) -> Option<(u8, u8)> {
+        self.session.as_ref().and_then(|s| s.space_ammo)
+    }
+
     pub fn configure_bots(&mut self, count: u32, difficulty: u8) {
         #[cfg(all(
             any(feature = "genre-space", feature = "genre-moba"),
@@ -565,6 +635,24 @@ impl PopgunClient {
         if let Some(session) = &mut self.session {
             let net_res = session.net.update(dt_secs);
             session.handle_controls();
+            #[cfg(feature = "genre-space")]
+            if session.welcomed
+                && self
+                    .space_map
+                    .as_ref()
+                    .is_some_and(|m| m.content_hash() != session.map_hash)
+            {
+                self.space_map = None;
+            }
+            #[cfg(feature = "genre-moba")]
+            if session.welcomed
+                && self
+                    .moba_map
+                    .as_ref()
+                    .is_some_and(|m| m.content_hash() != session.map_hash)
+            {
+                self.moba_map = None;
+            }
             if let Some(reason) = session.rejected.take() {
                 self.status_text = format!("rejected: {reason}");
                 drop_session = true;
@@ -618,7 +706,7 @@ impl PopgunClient {
                             let (mx, my, mz) = self.move_override.unwrap_or((0.0, 0.0, 0.0));
                             let (ax, ay) = self.aim_override.unwrap_or((0.0, 0.0));
                             let (aim_oct_x, aim_oct_y) =
-                                carrier_aim_oct(self.aim_override, session.is_carriers_map());
+                                carrier_aim_oct(self.aim_override, session.codec.name() == "space");
                             let buttons = Self::take_outbound_buttons(
                                 self.fire_input,
                                 self.boost_input,
@@ -748,8 +836,39 @@ impl PopgunClient {
 
                     if bot.session.welcomed {
                         #[cfg(feature = "genre-space")]
+                        let bot_map = if matches!(bot.brain, BotBrain::Space(_)) {
+                            let Some(map) = self
+                                .space_map
+                                .as_deref()
+                                .filter(|m| m.content_hash() == bot.session.map_hash)
+                            else {
+                                bot.session.net.flush();
+                                continue;
+                            };
+                            Some(map)
+                        } else {
+                            None
+                        };
+                        #[cfg(feature = "genre-moba")]
+                        let bot_moba_map = if matches!(bot.brain, BotBrain::Moba(_)) {
+                            let Some(map) = self
+                                .moba_map
+                                .as_deref()
+                                .filter(|m| m.content_hash() == bot.session.map_hash)
+                            else {
+                                bot.session.net.flush();
+                                continue;
+                            };
+                            Some(map)
+                        } else {
+                            None
+                        };
+                        #[cfg(feature = "genre-space")]
                         if let BotBrain::Space(ai) = &mut bot.brain {
-                            ai.sync_map(&bot.session.map_name, bot.session.map_hash);
+                            ai.sync_server_state(
+                                bot.session.space_ammo,
+                                bot.session.game_config.as_ref(),
+                            );
                         }
                         let step_dt = 1.0 / f64::from(bot.session.tick_hz.max(1));
                         bot.session.send_accumulator += clamped_dt;
@@ -760,28 +879,34 @@ impl PopgunClient {
                             match &mut bot.brain {
                                 #[cfg(feature = "genre-space")]
                                 BotBrain::Space(ai) => {
-                                    let owner = bot.session.player_id.unwrap_or(0);
-                                    let (input, vertical) = ai.step(
-                                        step_dt as f32,
-                                        owner,
-                                        own_player_id,
-                                        difficulty,
-                                        snapshot_tick,
-                                        bot.session.tick_hz,
-                                        bot.session.tick,
-                                        world_snapshot,
-                                    );
-                                    bot.session.send_basic_input(input, vertical);
+                                    if let Some(map) = bot_map {
+                                        let owner = bot.session.player_id.unwrap_or(0);
+                                        let (input, vertical) = ai.step(
+                                            step_dt as f32,
+                                            owner,
+                                            own_player_id,
+                                            difficulty,
+                                            snapshot_tick,
+                                            bot.session.tick_hz,
+                                            bot.session.tick,
+                                            world_snapshot,
+                                            map,
+                                        );
+                                        bot.session.send_basic_input(input, vertical);
+                                    }
                                 }
                                 #[cfg(feature = "genre-moba")]
                                 BotBrain::Moba(ai) => {
-                                    ai.step(
-                                        step_dt as f32,
-                                        &mut bot.session,
-                                        &bot.entities,
-                                        self.bot_difficulty,
-                                    );
-                                    bot.session.send_basic_input(BasicInput::default(), 0);
+                                    if let Some(map) = bot_moba_map {
+                                        ai.step(
+                                            step_dt as f32,
+                                            &mut bot.session,
+                                            &bot.entities,
+                                            self.bot_difficulty,
+                                            map,
+                                        );
+                                        bot.session.send_basic_input(BasicInput::default(), 0);
+                                    }
                                 }
                             }
                         }
@@ -825,6 +950,10 @@ impl PopgunClient {
 
     pub fn map_epoch(&self) -> u16 {
         self.session.as_ref().map_or(0, |s| s.map_epoch)
+    }
+
+    pub fn map_file(&self) -> Option<&MapFile> {
+        self.session.as_ref().and_then(|s| s.map_file.as_ref())
     }
 
     pub fn entities(&self) -> &[DecodedEntity] {

@@ -1,13 +1,16 @@
 #include "SpaceArenaAudio.h"
+#include "Camera/PlayerCameraManager.h"
 #include "Components/AudioComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/GameInstance.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
+#include "GameFramework/PlayerController.h"
 #include "Kismet/GameplayStatics.h"
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/PackageName.h"
 #include "Sound/SoundAttenuation.h"
+#include "Sound/SoundConcurrency.h"
 #include "Sound/SoundWave.h"
 
 namespace
@@ -16,6 +19,11 @@ namespace
 	constexpr float SilentLoopFloor = 0.0001f;
 	constexpr float ActiveEngineFloor = 0.002f;
 	constexpr float MinUePitch = 0.4f;
+	constexpr float FighterInnerRadiusCm = 6000.0f;
+	constexpr float FighterFalloffCm = 90000.0f;
+	constexpr float LongRangeInnerRadiusCm = 25000.0f;
+	constexpr float LongRangeFalloffCm = 400000.0f;
+	constexpr float LongRangeCullDistCm = LongRangeInnerRadiusCm + LongRangeFalloffCm;
 
 	const TCHAR* MusicTrackTitles[USpaceArenaAudioSubsystem::NumMusicTracks] = {
 		TEXT("01 - Rebelion"),
@@ -32,6 +40,54 @@ namespace
 		TEXT("SW_music_04"),
 		TEXT("SW_music_05"),
 	};
+
+	namespace SfxNames
+	{
+		constexpr const TCHAR* PlayerLaser[3] = {
+			TEXT("SW_player_laser_v1"),
+			TEXT("SW_player_laser_v2"),
+			TEXT("SW_player_laser_v3"),
+		};
+		constexpr const TCHAR* RemoteLaserLight = TEXT("SW_remote_laser_light");
+		constexpr const TCHAR* RemoteLaserHeavy = TEXT("SW_remote_laser_heavy");
+		constexpr const TCHAR* LockBeep = TEXT("SW_lock_beep");
+		constexpr const TCHAR* LockAcquired = TEXT("SW_lock_acquired");
+		constexpr const TCHAR* LockDenied = TEXT("SW_lock_denied");
+		constexpr const TCHAR* MissileLaunch = TEXT("SW_missile_launch");
+		constexpr const TCHAR* TorpedoLaunch = TEXT("SW_torpedo_launch");
+		constexpr const TCHAR* CapitalMainGunFire = TEXT("SW_capital_main_gun_fire");
+		constexpr const TCHAR* FlakTurretFire = TEXT("SW_flak_turret_fire");
+		constexpr const TCHAR* EnemyShieldHit = TEXT("SW_enemy_shield_hit");
+		constexpr const TCHAR* EnemyHullHit = TEXT("SW_enemy_hull_hit");
+		constexpr const TCHAR* CapitalShieldDeflect = TEXT("SW_capital_shield_deflect");
+		constexpr const TCHAR* CapitalHullHit = TEXT("SW_capital_hull_hit");
+		constexpr const TCHAR* PlayerShieldHit = TEXT("SW_player_shield_hit");
+		constexpr const TCHAR* PlayerHullHit = TEXT("SW_player_hull_hit");
+		constexpr const TCHAR* PlayerFlakHit = TEXT("SW_player_flak_hit");
+		constexpr const TCHAR* Collision = TEXT("SW_collision");
+		constexpr const TCHAR* ExplosionFighterNear = TEXT("SW_explosion_fighter_near");
+		constexpr const TCHAR* ExplosionDistant = TEXT("SW_explosion_distant");
+		constexpr const TCHAR* GateBoost = TEXT("SW_gate_boost");
+		constexpr const TCHAR* BeaconHeal = TEXT("SW_beacon_heal");
+		constexpr const TCHAR* EngineHumLoop = TEXT("SW_engine_hum_loop");
+		constexpr const TCHAR* EngineDriveLoop = TEXT("SW_engine_drive_loop");
+		constexpr const TCHAR* BoostLoop = TEXT("SW_boost_loop");
+	}
+
+	bool IsWithinCameraRange(UWorld* World, const FVector& Location, float MaxDistanceCm)
+	{
+		if (!World)
+		{
+			return false;
+		}
+		const APlayerController* PC = World->GetFirstPlayerController();
+		if (!PC || !PC->PlayerCameraManager)
+		{
+			return true;
+		}
+		const double MaxDistSq = FMath::Square(static_cast<double>(MaxDistanceCm));
+		return FVector::DistSquared(PC->PlayerCameraManager->GetCameraLocation(), Location) <= MaxDistSq;
+	}
 }
 
 void USpaceArenaAudioSubsystem::Initialize(FSubsystemCollectionBase& Collection)
@@ -46,8 +102,27 @@ void USpaceArenaAudioSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 		SpatialAttenuation->Attenuation.bSpatialize = true;
 		SpatialAttenuation->Attenuation.DistanceAlgorithm = EAttenuationDistanceModel::Inverse;
 		SpatialAttenuation->Attenuation.AttenuationShape = EAttenuationShape::Sphere;
-		SpatialAttenuation->Attenuation.AttenuationShapeExtents = FVector(2500.0f, 2500.0f, 2500.0f);
-		SpatialAttenuation->Attenuation.FalloffDistance = 42000.0f;
+		SpatialAttenuation->Attenuation.AttenuationShapeExtents = FVector(FighterInnerRadiusCm);
+		SpatialAttenuation->Attenuation.FalloffDistance = FighterFalloffCm;
+	}
+
+	LongRangeAttenuation = NewObject<USoundAttenuation>(this);
+	if (LongRangeAttenuation)
+	{
+		LongRangeAttenuation->Attenuation.bAttenuate = true;
+		LongRangeAttenuation->Attenuation.bSpatialize = true;
+		LongRangeAttenuation->Attenuation.DistanceAlgorithm = EAttenuationDistanceModel::Inverse;
+		LongRangeAttenuation->Attenuation.AttenuationShape = EAttenuationShape::Sphere;
+		LongRangeAttenuation->Attenuation.AttenuationShapeExtents = FVector(LongRangeInnerRadiusCm);
+		LongRangeAttenuation->Attenuation.FalloffDistance = LongRangeFalloffCm;
+	}
+
+	SharedLongRangeConcurrency = NewObject<USoundConcurrency>(this);
+	if (SharedLongRangeConcurrency)
+	{
+		SharedLongRangeConcurrency->Concurrency.MaxCount = 5;
+		SharedLongRangeConcurrency->Concurrency.bLimitToOwner = false;
+		SharedLongRangeConcurrency->Concurrency.ResolutionRule = EMaxConcurrentResolutionRule::StopFarthestThenOldest;
 	}
 }
 
@@ -148,6 +223,13 @@ void USpaceArenaAudioSubsystem::CleanupWorldAudio()
 	}
 	AudioHostActor.Reset();
 	ActiveWorld.Reset();
+
+	LastEnemyHitSfxTime = -1.0;
+	LastCapitalHitSfxTime = -1.0;
+	LastPlayerHitSfxTime = -1.0;
+	LastCollisionSfxTime = -1.0;
+	LastMainGunSfxTime = -1.0;
+	LastFlakFireSfxTime = -1.0;
 }
 
 void USpaceArenaAudioSubsystem::EnsureWorldAudio(UWorld* World)
@@ -183,9 +265,9 @@ void USpaceArenaAudioSubsystem::EnsureWorldAudio(UWorld* World)
 		: FMath::Max(SilentLoopFloor, MusicVolume * 0.45f);
 
 	MusicComponent = SpawnLoopComponent(Host, LoadMusicWave(MusicTrackIndex), TargetMusicGain, 1.0f);
-	EngineHumComponent = SpawnLoopComponent(Host, LoadSfxWave(TEXT("SW_spaceEngineLow_000")), SilentLoopFloor, 0.85f);
-	EngineDriveComponent = SpawnLoopComponent(Host, LoadSfxWave(TEXT("SW_spaceEngineSmall_000")), SilentLoopFloor, 0.72f);
-	EngineBoostComponent = SpawnLoopComponent(Host, LoadSfxWave(TEXT("SW_thrusterFire_000")), SilentLoopFloor, 0.90f);
+	EngineHumComponent = SpawnLoopComponent(Host, LoadSfxWave(SfxNames::EngineHumLoop), SilentLoopFloor, 1.0f);
+	EngineDriveComponent = SpawnLoopComponent(Host, LoadSfxWave(SfxNames::EngineDriveLoop), SilentLoopFloor, 0.95f);
+	EngineBoostComponent = SpawnLoopComponent(Host, LoadSfxWave(SfxNames::BoostLoop), SilentLoopFloor, 1.0f);
 }
 
 UAudioComponent* USpaceArenaAudioSubsystem::SpawnLoopComponent(
@@ -209,6 +291,9 @@ UAudioComponent* USpaceArenaAudioSubsystem::SpawnLoopComponent(
 	Comp->bAutoDestroy = false;
 	Comp->bIsUISound = true;
 	Comp->bAllowSpatialization = false;
+	// Keep persistent music and engine loops from being voice-stolen during heavy combat.
+	Comp->bOverridePriority = true;
+	Comp->Priority = 10.0f;
 	Comp->SetSound(Wave);
 	Comp->SetVolumeMultiplier(FMath::Max(SilentLoopFloor, InitialVolume));
 	Comp->SetPitchMultiplier(FMath::Max(MinUePitch, InitialPitch));
@@ -315,24 +400,24 @@ void USpaceArenaAudioSubsystem::UpdateEngineState(
 
 	if (UAudioComponent* Hum = EngineHumComponent.Get())
 	{
-		const float Gain = Master * (0.09f + SmoothSpeed * 0.11f + SmoothThrust * 0.06f);
-		const float Pitch = 0.80f + SmoothSpeed * 0.28f + SmoothBoost * 0.14f;
+		const float Gain = Master * (0.14f + SmoothSpeed * 0.14f + SmoothThrust * 0.08f);
+		const float Pitch = 0.94f + SmoothSpeed * 0.14f + SmoothBoost * 0.08f;
 		Hum->SetVolumeMultiplier(FMath::Max(Floor, Gain));
 		Hum->SetPitchMultiplier(FMath::Max(MinUePitch, Pitch));
 	}
 
 	if (UAudioComponent* Drive = EngineDriveComponent.Get())
 	{
-		const float Gain = Master * (0.02f + SmoothThrust * 0.18f + SmoothSpeed * 0.08f);
-		const float Pitch = 0.72f + SmoothThrust * 0.42f + SmoothSpeed * 0.22f + SmoothBoost * 0.20f;
+		const float Gain = Master * (0.04f + SmoothThrust * 0.24f + SmoothSpeed * 0.10f);
+		const float Pitch = 0.92f + SmoothThrust * 0.20f + SmoothSpeed * 0.10f + SmoothBoost * 0.08f;
 		Drive->SetVolumeMultiplier(FMath::Max(Floor, Gain));
 		Drive->SetPitchMultiplier(FMath::Max(MinUePitch, Pitch));
 	}
 
 	if (UAudioComponent* Boost = EngineBoostComponent.Get())
 	{
-		const float Gain = Master * (SmoothBoost * 0.34f);
-		const float Pitch = 0.88f + SmoothBoost * 0.30f + SmoothSpeed * 0.12f;
+		const float Gain = Master * (SmoothBoost * 0.42f);
+		const float Pitch = 0.96f + SmoothBoost * 0.16f + SmoothSpeed * 0.08f;
 		Boost->SetVolumeMultiplier(FMath::Max(Floor, Gain));
 		Boost->SetPitchMultiplier(FMath::Max(MinUePitch, Pitch));
 	}
@@ -356,6 +441,7 @@ USoundWave* USpaceArenaAudioSubsystem::LoadSoundLazy(const FString& PackagePath,
 
 	if (!FPackageName::DoesPackageExist(PackagePath))
 	{
+		UE_LOG(LogTemp, Warning, TEXT("SpaceArenaAudio: missing sound package '%s'"), *PackagePath);
 		MissingSoundPackages.Add(Key);
 		return nullptr;
 	}
@@ -366,6 +452,7 @@ USoundWave* USpaceArenaAudioSubsystem::LoadSoundLazy(const FString& PackagePath,
 		return Loaded;
 	}
 
+	UE_LOG(LogTemp, Warning, TEXT("SpaceArenaAudio: failed to load sound asset '%s'"), *ObjectPath);
 	MissingSoundPackages.Add(Key);
 	return nullptr;
 }
@@ -383,6 +470,25 @@ USoundWave* USpaceArenaAudioSubsystem::LoadSfxWave(const TCHAR* AssetBaseName)
 	const FString PackagePath = FString::Printf(TEXT("/Game/Audio/SFX/%s"), AssetBaseName);
 	const FString ObjectPath = FString::Printf(TEXT("%s.%s"), *PackagePath, AssetBaseName);
 	return LoadSoundLazy(PackagePath, ObjectPath);
+}
+
+bool USpaceArenaAudioSubsystem::PassRateLimit(UWorld* World, double& LastTime, double MinIntervalSec) const
+{
+	if (!World)
+	{
+		return false;
+	}
+	const double Now = World->GetTimeSeconds();
+	if (Now < LastTime)
+	{
+		LastTime = -1.0;
+	}
+	if (LastTime >= 0.0 && (Now - LastTime) < MinIntervalSec)
+	{
+		return false;
+	}
+	LastTime = Now;
+	return true;
 }
 
 void USpaceArenaAudioSubsystem::Play2DSfx(UWorld* World, USoundWave* Wave, float BaseGain, float Pitch)
@@ -404,7 +510,9 @@ void USpaceArenaAudioSubsystem::Play3DSfx(
 	USoundWave* Wave,
 	const FVector& Location,
 	float BaseGain,
-	float Pitch
+	float Pitch,
+	USoundAttenuation* Attenuation,
+	USoundConcurrency* Concurrency
 )
 {
 	if (!World || !Wave || SfxVolume <= 0.001f)
@@ -418,171 +526,204 @@ void USpaceArenaAudioSubsystem::Play3DSfx(
 		FMath::Clamp(BaseGain * SfxVolume, 0.001f, 2.0f),
 		FMath::Max(MinUePitch, Pitch),
 		0.0f,
-		SpatialAttenuation
+		Attenuation ? Attenuation : SpatialAttenuation.Get(),
+		Concurrency
 	);
 }
 
 void USpaceArenaAudioSubsystem::PlayPlayerLaser(UWorld* World, uint8 ShipId)
 {
-	static const TCHAR* Variants[3] = {
-		TEXT("SW_laserLarge_000"),
-		TEXT("SW_laserLarge_001"),
-		TEXT("SW_laserLarge_002"),
-	};
-	const int32 Idx = FMath::RandRange(0, 2);
+	const TCHAR* Name = SfxNames::PlayerLaser[PlayerLaserIndex];
+	PlayerLaserIndex = (PlayerLaserIndex + 1) % 3;
 	const float ShipPitchBias = (ShipId % 4 == 3) ? 0.88f : ((ShipId % 4 == 1) ? 1.12f : 1.0f);
-	const float Pitch = ShipPitchBias * FMath::FRandRange(0.95f, 1.06f);
-	Play2DSfx(World, LoadSfxWave(Variants[Idx]), 0.42f, Pitch);
+	const float Pitch = ShipPitchBias * FMath::FRandRange(0.95f, 1.05f);
+	Play2DSfx(World, LoadSfxWave(Name), 0.42f, Pitch);
 }
 
 void USpaceArenaAudioSubsystem::PlayRemoteLaser3D(UWorld* World, const FVector& Location, bool bHeavy)
 {
-	static const TCHAR* SmallVariants[3] = {
-		TEXT("SW_laserSmall_000"),
-		TEXT("SW_laserSmall_001"),
-		TEXT("SW_laserSmall_002"),
-	};
-	static const TCHAR* LargeVariants[3] = {
-		TEXT("SW_laserLarge_000"),
-		TEXT("SW_laserLarge_001"),
-		TEXT("SW_laserLarge_002"),
-	};
-	const int32 Idx = FMath::RandRange(0, 2);
-	const TCHAR* Name = bHeavy ? LargeVariants[Idx] : SmallVariants[Idx];
-	Play3DSfx(World, LoadSfxWave(Name), Location, bHeavy ? 0.55f : 0.42f, FMath::FRandRange(0.92f, 1.08f));
+	const TCHAR* Name = bHeavy ? SfxNames::RemoteLaserHeavy : SfxNames::RemoteLaserLight;
+	Play3DSfx(World, LoadSfxWave(Name), Location, bHeavy ? 0.56f : 0.62f, FMath::FRandRange(0.93f, 1.07f));
 }
 
 void USpaceArenaAudioSubsystem::PlayLockBeep(UWorld* World, float Progress)
 {
-	const float Pitch = 0.88f + FMath::Clamp(Progress, 0.0f, 1.0f) * 0.42f;
-	Play2DSfx(World, LoadSfxWave(TEXT("SW_sfx_lock_beep")), 0.36f, Pitch);
+	const float Pitch = 0.90f + FMath::Clamp(Progress, 0.0f, 1.0f) * 0.36f;
+	Play2DSfx(World, LoadSfxWave(SfxNames::LockBeep), 0.46f, Pitch);
 }
 
 void USpaceArenaAudioSubsystem::PlayLockAcquired(UWorld* World)
 {
-	Play2DSfx(World, LoadSfxWave(TEXT("SW_sfx_lock_acquired")), 0.50f, 1.0f);
+	Play2DSfx(World, LoadSfxWave(SfxNames::LockAcquired), 0.56f, 1.0f);
 }
 
 void USpaceArenaAudioSubsystem::PlayLockDenied(UWorld* World)
 {
-	Play2DSfx(World, LoadSfxWave(TEXT("SW_sfx_lock_denied")), 0.44f, 1.0f);
+	Play2DSfx(World, LoadSfxWave(SfxNames::LockDenied), 0.50f, 1.0f);
 }
 
 void USpaceArenaAudioSubsystem::PlayMissileLaunch(UWorld* World)
 {
-	Play2DSfx(World, LoadSfxWave(TEXT("SW_sfx_missile_launch")), 0.62f, FMath::FRandRange(0.96f, 1.05f));
+	Play2DSfx(World, LoadSfxWave(SfxNames::MissileLaunch), 0.62f, FMath::FRandRange(0.96f, 1.04f));
 }
 
-void USpaceArenaAudioSubsystem::PlayEnemyShipHit(UWorld* World, bool bShieldHit, bool bBomber)
+void USpaceArenaAudioSubsystem::PlayTorpedoLaunch(UWorld* World)
 {
-	if (!World)
-	{
-		return;
-	}
-	const double Now = World->GetTimeSeconds();
-	if (Now - LastEnemyHitSfxTime < 0.065)
-	{
-		return;
-	}
-	LastEnemyHitSfxTime = Now;
+	Play2DSfx(World, LoadSfxWave(SfxNames::TorpedoLaunch), 0.72f, FMath::FRandRange(0.96f, 1.04f));
+}
 
-	if (bShieldHit)
+void USpaceArenaAudioSubsystem::PlayCapitalMainGunFire3D(UWorld* World, const FVector& Location)
+{
+	if (!IsWithinCameraRange(World, Location, LongRangeCullDistCm))
 	{
-		const float Pitch = (bBomber ? 1.24f : 1.44f) * FMath::FRandRange(0.96f, 1.05f);
-		Play2DSfx(World, LoadSfxWave(TEXT("SW_sfx_lock_beep")), 0.24f, Pitch);
-		Play2DSfx(World, LoadSfxWave(TEXT("SW_laserSmall_000")), 0.18f, 1.42f * FMath::FRandRange(0.95f, 1.06f));
+		return;
+	}
+	if (!PassRateLimit(World, LastMainGunSfxTime, 0.12))
+	{
+		return;
+	}
+	Play3DSfx(
+		World,
+		LoadSfxWave(SfxNames::CapitalMainGunFire),
+		Location,
+		0.85f,
+		FMath::FRandRange(0.94f, 1.06f),
+		LongRangeAttenuation.Get(),
+		SharedLongRangeConcurrency.Get()
+	);
+}
+
+void USpaceArenaAudioSubsystem::PlayFlakTurretFire3D(UWorld* World, const FVector& Location)
+{
+	if (!IsWithinCameraRange(World, Location, LongRangeCullDistCm))
+	{
+		return;
+	}
+	if (!PassRateLimit(World, LastFlakFireSfxTime, 0.06))
+	{
+		return;
+	}
+	Play3DSfx(
+		World,
+		LoadSfxWave(SfxNames::FlakTurretFire),
+		Location,
+		0.68f,
+		FMath::FRandRange(0.92f, 1.08f),
+		LongRangeAttenuation.Get(),
+		SharedLongRangeConcurrency.Get()
+	);
+}
+
+void USpaceArenaAudioSubsystem::PlayEnemyShipHit(UWorld* World, bool bShieldHit, bool bBomber, const FVector* Location)
+{
+	if (!PassRateLimit(World, LastEnemyHitSfxTime, 0.065))
+	{
+		return;
+	}
+
+	const TCHAR* Name = bShieldHit ? SfxNames::EnemyShieldHit : SfxNames::EnemyHullHit;
+	const float BaseGain = bShieldHit ? 0.50f : 0.46f;
+	const float Pitch = (bBomber ? 0.90f : 1.04f) * FMath::FRandRange(0.95f, 1.05f);
+	USoundWave* Wave = LoadSfxWave(Name);
+	if (Location && !Location->ContainsNaN())
+	{
+		Play3DSfx(World, Wave, *Location, BaseGain, Pitch, SpatialAttenuation.Get());
 	}
 	else
 	{
-		const TCHAR* Name = FMath::RandBool() ? TEXT("SW_impactMetal_000") : TEXT("SW_impactMetal_002");
-		const float Pitch = (bBomber ? 0.94f : 1.18f) * FMath::FRandRange(0.95f, 1.06f);
-		Play2DSfx(World, LoadSfxWave(Name), 0.42f, Pitch);
+		Play2DSfx(World, Wave, BaseGain, Pitch);
 	}
 }
 
-void USpaceArenaAudioSubsystem::PlayCapitalShipHit(UWorld* World, bool bSubsystemHit, bool bDeflected)
+void USpaceArenaAudioSubsystem::PlayCapitalShipHit(UWorld* World, bool bShieldDeflect, const FVector* Location, bool bArmorDeflect)
 {
-	if (!World)
+	if (!PassRateLimit(World, LastCapitalHitSfxTime, 0.075))
 	{
 		return;
 	}
-	const double Now = World->GetTimeSeconds();
-	if (Now - LastCapitalHitSfxTime < 0.075)
-	{
-		return;
-	}
-	LastCapitalHitSfxTime = Now;
 
-	if (bSubsystemHit && !bDeflected)
+	const TCHAR* Name = bShieldDeflect ? SfxNames::CapitalShieldDeflect : SfxNames::CapitalHullHit;
+	const float BaseGain = bShieldDeflect ? 0.56f : (bArmorDeflect ? 0.44f : 0.62f);
+	const float Pitch = bShieldDeflect
+		? FMath::FRandRange(0.95f, 1.05f)
+		: (bArmorDeflect ? FMath::FRandRange(0.84f, 0.92f) : FMath::FRandRange(0.94f, 1.04f));
+	USoundWave* Wave = LoadSfxWave(Name);
+	if (Location && !Location->ContainsNaN())
 	{
-		Play2DSfx(World, LoadSfxWave(TEXT("SW_impactMetal_000")), 0.50f, FMath::FRandRange(0.68f, 0.76f));
-		Play2DSfx(World, LoadSfxWave(TEXT("SW_lowFrequency_explosion_000")), 0.34f, FMath::FRandRange(0.84f, 0.95f));
+		Play3DSfx(World, Wave, *Location, BaseGain, Pitch, LongRangeAttenuation.Get());
 	}
 	else
 	{
-		// Heavy armor ricochet / shielded bounce — low metallic clank, never hollow forceField pipe
-		Play2DSfx(World, LoadSfxWave(TEXT("SW_impactMetal_002")), 0.36f, FMath::FRandRange(0.56f, 0.64f));
+		Play2DSfx(World, Wave, BaseGain, Pitch);
 	}
 }
 
 void USpaceArenaAudioSubsystem::PlayPlayerHit(UWorld* World, bool bShieldHit, bool bFlak)
 {
-	if (!World)
+	if (!PassRateLimit(World, LastPlayerHitSfxTime, 0.075))
 	{
 		return;
 	}
-	const double Now = World->GetTimeSeconds();
-	if (Now - LastPlayerHitSfxTime < 0.075)
-	{
-		return;
-	}
-	LastPlayerHitSfxTime = Now;
 
 	if (bFlak)
 	{
-		Play2DSfx(World, LoadSfxWave(TEXT("SW_explosionCrunch_000")), 0.58f, FMath::FRandRange(1.08f, 1.24f));
-		Play2DSfx(World, LoadSfxWave(TEXT("SW_lowFrequency_explosion_000")), 0.46f, FMath::FRandRange(0.90f, 1.02f));
+		Play2DSfx(World, LoadSfxWave(SfxNames::PlayerFlakHit), 0.68f, FMath::FRandRange(0.95f, 1.06f));
 	}
 	else if (bShieldHit)
 	{
-		Play2DSfx(World, LoadSfxWave(TEXT("SW_laserSmall_002")), 0.40f, FMath::FRandRange(0.66f, 0.76f));
-		Play2DSfx(World, LoadSfxWave(TEXT("SW_impactMetal_002")), 0.24f, FMath::FRandRange(1.24f, 1.36f));
+		Play2DSfx(World, LoadSfxWave(SfxNames::PlayerShieldHit), 0.54f, FMath::FRandRange(0.95f, 1.05f));
 	}
 	else
 	{
-		Play2DSfx(World, LoadSfxWave(TEXT("SW_explosionCrunch_002")), 0.54f, FMath::FRandRange(0.90f, 1.02f));
-		Play2DSfx(World, LoadSfxWave(TEXT("SW_impactMetal_000")), 0.44f, FMath::FRandRange(0.76f, 0.86f));
+		Play2DSfx(World, LoadSfxWave(SfxNames::PlayerHullHit), 0.62f, FMath::FRandRange(0.94f, 1.05f));
 	}
 }
 
 void USpaceArenaAudioSubsystem::PlayCollision(UWorld* World, float ImpactSpeedMps)
 {
-	const float Scale = FMath::Clamp(ImpactSpeedMps / 45.0f, 0.25f, 1.15f);
-	const TCHAR* Name = FMath::RandBool() ? TEXT("SW_impactMetal_000") : TEXT("SW_impactMetal_002");
-	Play2DSfx(World, LoadSfxWave(Name), 0.54f * Scale, FMath::FRandRange(0.78f, 0.92f));
+	if (!PassRateLimit(World, LastCollisionSfxTime, 0.35))
+	{
+		return;
+	}
+	const float Scale = FMath::Clamp((ImpactSpeedMps - 6.0f) / 40.0f, 0.35f, 1.15f);
+	Play2DSfx(World, LoadSfxWave(SfxNames::Collision), 0.60f * Scale, FMath::FRandRange(0.90f, 1.08f));
 }
 
 void USpaceArenaAudioSubsystem::PlayExplosion3D(UWorld* World, const FVector& Location, bool bLocalDeath)
 {
 	if (bLocalDeath)
 	{
-		Play2DSfx(World, LoadSfxWave(TEXT("SW_lowFrequency_explosion_000")), 0.85f, 0.92f);
-		Play2DSfx(World, LoadSfxWave(TEXT("SW_explosionCrunch_000")), 0.65f, 0.96f);
+		Play2DSfx(World, LoadSfxWave(SfxNames::ExplosionFighterNear), 0.85f, 0.96f);
 		return;
 	}
 
-	const TCHAR* Crunch = FMath::RandBool() ? TEXT("SW_explosionCrunch_000") : TEXT("SW_explosionCrunch_002");
-	Play3DSfx(World, LoadSfxWave(Crunch), Location, 0.90f, FMath::FRandRange(0.88f, 1.08f));
-	Play3DSfx(World, LoadSfxWave(TEXT("SW_lowFrequency_explosion_000")), Location, 0.78f, FMath::FRandRange(0.90f, 1.05f));
+	if (!IsWithinCameraRange(World, Location, LongRangeCullDistCm))
+	{
+		return;
+	}
+	Play3DSfx(
+		World,
+		LoadSfxWave(SfxNames::ExplosionDistant),
+		Location,
+		0.82f,
+		FMath::FRandRange(0.90f, 1.08f),
+		LongRangeAttenuation.Get(),
+		SharedLongRangeConcurrency.Get()
+	);
+}
+
+void USpaceArenaAudioSubsystem::PlayCapitalDestroyed(UWorld* World)
+{
+	Play2DSfx(World, LoadSfxWave(SfxNames::ExplosionDistant), 0.95f, 0.75f);
+	Play2DSfx(World, LoadSfxWave(SfxNames::ExplosionFighterNear), 0.80f, 0.80f);
 }
 
 void USpaceArenaAudioSubsystem::PlayGateBoost(UWorld* World)
 {
-	Play2DSfx(World, LoadSfxWave(TEXT("SW_forceField_000")), 0.62f, 1.38f);
-	Play2DSfx(World, LoadSfxWave(TEXT("SW_sfx_lock_acquired")), 0.35f, 1.25f);
+	Play2DSfx(World, LoadSfxWave(SfxNames::GateBoost), 0.68f, 1.0f);
 }
 
 void USpaceArenaAudioSubsystem::PlayBeaconHeal(UWorld* World)
 {
-	Play2DSfx(World, LoadSfxWave(TEXT("SW_forceField_000")), 0.48f, 1.15f);
+	Play2DSfx(World, LoadSfxWave(SfxNames::BeaconHeal), 0.62f, 1.0f);
 }

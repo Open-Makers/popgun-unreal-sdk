@@ -1,6 +1,7 @@
 pub use crate::client::PopgunClient;
 
-pub const POPGUN_ABI_VERSION: u32 = 2;
+pub const POPGUN_ABI_VERSION: u32 = 3;
+pub const POPGUN_SPACE_NO_MAP: u8 = 2;
 pub const POPGUN_MOBA_HUD_SIZE: usize = 80;
 
 pub const POPGUN_MOBA_CMD_MOVE_TO: u8 = 1;

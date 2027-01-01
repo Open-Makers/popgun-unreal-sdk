@@ -3,6 +3,8 @@
 //! Determinism: uses `BTreeMap` / `BTreeSet` everywhere so patch validation, ordering and
 //! snapshots are identical across server and replayer.
 
+pub mod settings;
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};

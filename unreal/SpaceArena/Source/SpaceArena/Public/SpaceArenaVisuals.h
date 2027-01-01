@@ -107,6 +107,15 @@ public:
 		const FLinearColor& Color = FLinearColor(0.25f, 0.75f, 1.0f),
 		float Intensity = 0.75f
 	);
+	// Lit PBR material for procedural carrier main-battery turrets; falls back to BasicMaterial when unimported.
+	static UMaterialInstanceDynamic* CreateTurretPbrMaterial(
+		UObject* Outer,
+		const FLinearColor& BaseColor,
+		float Metallic = 0.78f,
+		float Roughness = 0.42f,
+		const FLinearColor& EmissiveColor = FLinearColor(1.0f, 0.32f, 0.09f),
+		float EmissiveStrength = 0.0f
+	);
 	static UMaterialInstanceDynamic* CreateHollowRingMaterial(
 		UObject* Outer,
 		const FLinearColor& Color,

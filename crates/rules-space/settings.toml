@@ -1,0 +1,737 @@
+# Space (Carrier Assault) gameplay settings schema, defaults, and panel metadata.
+
+# ---- Match ----
+
+[[setting]]
+path = "assault.match_secs"
+default = 540.0
+label = "Match duration (s)"
+description = "Total length of a Carrier Assault round in seconds before time expires."
+level = "basic"
+group = "Match"
+min = 60.0
+max = 3600.0
+
+[[setting]]
+path = "assault.round_reset_secs"
+default = 8.0
+label = "Round reset delay (s)"
+description = "Pause in seconds after a round ends before carriers and players reset."
+level = "advanced"
+group = "Match"
+min = 0.0
+max = 60.0
+
+[[setting]]
+path = "assault.resupply_range"
+default = 180.0
+label = "Resupply range (m)"
+description = "Distance in metres from a friendly carrier spawn within which ammo refills."
+level = "advanced"
+group = "Match"
+min = 0.0
+max = 1000.0
+
+[[setting]]
+path = "respawn_secs"
+default = 4.0
+label = "Respawn delay (s)"
+description = "Seconds a destroyed ship waits before respawning at its carrier."
+level = "advanced"
+group = "Match"
+min = 0.0
+max = 60.0
+
+[[setting]]
+path = "out_of_bounds_secs"
+default = 15.0
+label = "Out-of-bounds grace (s)"
+description = "Seconds allowed outside the map arena radius before a ship is destroyed."
+level = "expert"
+group = "Match"
+min = 0.0
+max = 120.0
+
+[[setting]]
+path = "cargo_drop_ratio"
+default = 0.5
+label = "Cargo drop ratio"
+description = "Fraction of carried cargo lost when a ship is destroyed."
+level = "expert"
+group = "Match"
+min = 0.0
+max = 1.0
+
+[[setting]]
+path = "rewind_max_ms"
+default = 200
+label = "Max lag-comp rewind (ms)"
+description = "Maximum lag-compensation rewind window in milliseconds for hitscan lasers."
+level = "expert"
+group = "Match"
+min = 0
+max = 5000
+
+# ---- NPCs ----
+
+[[setting]]
+path = "npc_patrols"
+default = 0
+label = "NPC patrols"
+description = "Number of deterministic patrol NPC ships spawned at match start."
+level = "basic"
+group = "NPCs"
+min = 0
+max = 128
+
+[[setting]]
+path = "npc_pirates"
+default = 0
+label = "NPC pirates"
+description = "Number of deterministic pirate NPC ships spawned at match start."
+level = "basic"
+group = "NPCs"
+min = 0
+max = 128
+
+# ---- Flight ----
+
+[[setting]]
+path = "max_speed"
+default = 130.0
+label = "Max cruise speed (m/s)"
+description = "Maximum normal forward flight speed in metres per second."
+level = "advanced"
+group = "Flight"
+min = 10.0
+max = 1000.0
+
+[[setting]]
+path = "boost_multiplier"
+default = 1.5769231
+label = "Boost speed multiplier"
+description = "Multiplier applied to max speed while afterburner boost is engaged."
+level = "advanced"
+group = "Flight"
+min = 1.0
+max = 5.0
+
+[[setting]]
+path = "thrust_accel"
+default = 120.0
+label = "Thrust acceleration (m/s^2)"
+description = "Linear thruster acceleration in metres per second squared."
+level = "expert"
+group = "Flight"
+min = 10.0
+max = 1000.0
+
+[[setting]]
+path = "rot_speed"
+default = 2.2
+label = "Turn rate (rad/s)"
+description = "Maximum pitch, yaw, and roll angular velocity in radians per second."
+level = "expert"
+group = "Flight"
+min = 0.2
+max = 10.0
+
+[[setting]]
+path = "damping"
+default = 2.5
+label = "Flight-assist damping (1/s)"
+description = "Exponential velocity damping rate when flight assist is enabled."
+level = "expert"
+group = "Flight"
+min = 0.0
+max = 20.0
+
+[[setting]]
+path = "ship_radius"
+default = 4.0
+label = "Ship collision radius (m)"
+description = "Bounding sphere radius in metres used for ship collision checks."
+level = "expert"
+group = "Flight"
+min = 0.5
+max = 50.0
+
+# ---- Survivability ----
+
+[[setting]]
+path = "max_hull"
+default = 100.0
+label = "Max hull HP"
+description = "Maximum hull hit points of a player fighter or bomber."
+level = "advanced"
+group = "Survivability"
+min = 10.0
+max = 5000.0
+
+[[setting]]
+path = "max_shield"
+default = 100.0
+label = "Max shield HP"
+description = "Total shield hit points distributed across directional quadrants."
+level = "advanced"
+group = "Survivability"
+min = 10.0
+max = 5000.0
+
+[[setting]]
+path = "shield_regen_per_sec"
+default = 14.0
+label = "Shield regen rate (HP/s)"
+description = "Shield hit points regenerated per second after the regen delay elapses."
+level = "advanced"
+group = "Survivability"
+min = 0.0
+max = 500.0
+
+[[setting]]
+path = "shield_regen_delay"
+default = 8.5
+label = "Shield regen delay (s)"
+description = "Seconds after taking damage before shield regeneration resumes."
+level = "advanced"
+group = "Survivability"
+min = 0.0
+max = 60.0
+
+[[setting]]
+path = "shield_damage_mult"
+default = 0.5
+label = "Shield damage multiplier"
+description = "Global multiplier applied to incoming damage absorbed by shields."
+level = "expert"
+group = "Survivability"
+min = 0.0
+max = 5.0
+
+[[setting]]
+path = "hull_damage_mult"
+default = 0.6
+label = "Hull damage multiplier"
+description = "Global multiplier applied to incoming damage dealt to ship hulls."
+level = "expert"
+group = "Survivability"
+min = 0.0
+max = 5.0
+
+# ---- Weapons ----
+
+[[setting]]
+path = "assault.missile_ammo"
+default = 8
+label = "Missiles per fighter"
+description = "Homing missiles carried by each fighter; refilled in the resupply zone."
+level = "basic"
+group = "Weapons"
+min = 0
+max = 32
+
+[[setting]]
+path = "laser_damage"
+default = 25.0
+label = "Laser damage"
+description = "Base hit points of damage dealt by each hitscan laser shot."
+level = "advanced"
+group = "Weapons"
+min = 0.0
+max = 500.0
+
+[[setting]]
+path = "laser_range"
+default = 800.0
+label = "Laser range (m)"
+description = "Maximum hitscan laser reach in metres."
+level = "advanced"
+group = "Weapons"
+min = 50.0
+max = 5000.0
+
+[[setting]]
+path = "laser_cooldown"
+default = 0.25
+label = "Laser cooldown (s)"
+description = "Minimum interval in seconds between consecutive laser shots."
+level = "advanced"
+group = "Weapons"
+min = 0.05
+max = 5.0
+
+[[setting]]
+path = "laser_heat"
+default = 0.0
+label = "Laser heat per shot"
+description = "Heat generated by each laser shot toward the overheat limit."
+level = "expert"
+group = "Weapons"
+min = 0.0
+max = 100.0
+
+[[setting]]
+path = "max_heat"
+default = 100.0
+label = "Max weapon heat"
+description = "Heat threshold above which heat-generating weapons cannot fire."
+level = "expert"
+group = "Weapons"
+min = 10.0
+max = 1000.0
+
+[[setting]]
+path = "heat_cool_rate"
+default = 20.0
+label = "Heat cooling rate (heat/s)"
+description = "Weapon heat dissipated per second."
+level = "expert"
+group = "Weapons"
+min = 0.0
+max = 500.0
+
+[[setting]]
+path = "ballistic_damage"
+default = 35.0
+label = "Ballistic damage"
+description = "Base damage dealt by each ballistic projectile hit."
+level = "advanced"
+group = "Weapons"
+min = 0.0
+max = 500.0
+
+[[setting]]
+path = "ballistic_speed"
+default = 600.0
+label = "Ballistic speed (m/s)"
+description = "Muzzle velocity of ballistic projectiles in metres per second."
+level = "expert"
+group = "Weapons"
+min = 50.0
+max = 5000.0
+
+[[setting]]
+path = "ballistic_cooldown"
+default = 0.35
+label = "Ballistic cooldown (s)"
+description = "Minimum interval in seconds between consecutive ballistic shots."
+level = "advanced"
+group = "Weapons"
+min = 0.05
+max = 5.0
+
+[[setting]]
+path = "ballistic_ttl"
+default = 2.0
+label = "Ballistic lifetime (s)"
+description = "Time in seconds before an unhit ballistic projectile despawns."
+level = "expert"
+group = "Weapons"
+min = 0.2
+max = 30.0
+
+[[setting]]
+path = "max_ammo"
+default = 24
+label = "Ballistic magazine size"
+description = "Rounds per ballistic magazine before reloading is required."
+level = "expert"
+group = "Weapons"
+min = 0
+max = 1000
+
+[[setting]]
+path = "reload_secs"
+default = 2.5
+label = "Ballistic reload time (s)"
+description = "Seconds required to reload an empty ballistic magazine."
+level = "expert"
+group = "Weapons"
+min = 0.0
+max = 30.0
+
+[[setting]]
+path = "missile_damage"
+default = 80.0
+label = "Missile damage"
+description = "Base damage dealt by a homing missile impact."
+level = "advanced"
+group = "Weapons"
+min = 0.0
+max = 1000.0
+
+[[setting]]
+path = "missile_speed"
+default = 320.0
+label = "Missile speed (m/s)"
+description = "Flight speed of homing missiles in metres per second."
+level = "expert"
+group = "Weapons"
+min = 50.0
+max = 5000.0
+
+[[setting]]
+path = "missile_turn_rate"
+default = 2.8
+label = "Missile turn rate (rad/s)"
+description = "Maximum homing turn rate of missiles in radians per second."
+level = "expert"
+group = "Weapons"
+min = 0.1
+max = 20.0
+
+[[setting]]
+path = "missile_cooldown"
+default = 1.5
+label = "Missile cooldown (s)"
+description = "Minimum interval in seconds between homing missile launches."
+level = "advanced"
+group = "Weapons"
+min = 0.1
+max = 30.0
+
+[[setting]]
+path = "missile_ttl"
+default = 6.0
+label = "Missile lifetime (s)"
+description = "Time in seconds before an unhit homing missile self-destructs."
+level = "expert"
+group = "Weapons"
+min = 0.5
+max = 60.0
+
+[[setting]]
+path = "missile_lock_range"
+default = 700.0
+label = "Missile lock range (m)"
+description = "Maximum forward-cone lock-on distance for homing missiles in metres."
+level = "advanced"
+group = "Weapons"
+min = 50.0
+max = 5000.0
+
+# ---- Torpedoes ----
+
+[[setting]]
+path = "assault.torpedo.max_ammo"
+default = 6
+label = "Torpedoes per bomber"
+description = "Anti-capital torpedoes carried by each bomber; refilled in the resupply zone."
+level = "basic"
+group = "Torpedoes"
+min = 0
+max = 32
+
+[[setting]]
+path = "assault.torpedo.cooldown"
+default = 4.0
+label = "Torpedo cooldown (s)"
+description = "Minimum interval in seconds between torpedo launches."
+level = "advanced"
+group = "Torpedoes"
+min = 0.5
+max = 30.0
+
+[[setting]]
+path = "assault.torpedo.damage"
+default = 300.0
+label = "Torpedo damage"
+description = "Damage dealt when a torpedo strikes a carrier subsystem or target."
+level = "advanced"
+group = "Torpedoes"
+min = 0.0
+max = 5000.0
+
+[[setting]]
+path = "assault.torpedo.hp"
+default = 30.0
+label = "Torpedo HP"
+description = "Hit points of a flying torpedo before defenders can shoot it down."
+level = "advanced"
+group = "Torpedoes"
+min = 1.0
+max = 1000.0
+
+[[setting]]
+path = "assault.torpedo.lock_range"
+default = 900.0
+label = "Torpedo lock range (m)"
+description = "Maximum range in metres at which bombers can lock onto a subsystem."
+level = "advanced"
+group = "Torpedoes"
+min = 50.0
+max = 5000.0
+
+[[setting]]
+path = "assault.torpedo.speed"
+default = 170.0
+label = "Torpedo speed (m/s)"
+description = "Flight speed of torpedoes in metres per second."
+level = "expert"
+group = "Torpedoes"
+min = 20.0
+max = 1000.0
+
+[[setting]]
+path = "assault.torpedo.turn_rate"
+default = 1.8
+label = "Torpedo turn rate (rad/s)"
+description = "Maximum homing turn rate of torpedoes in radians per second."
+level = "expert"
+group = "Torpedoes"
+min = 0.1
+max = 10.0
+
+[[setting]]
+path = "assault.torpedo.ttl"
+default = 9.4
+label = "Torpedo lifetime (s)"
+description = "Time in seconds before an unhit torpedo expires."
+level = "expert"
+group = "Torpedoes"
+min = 1.0
+max = 60.0
+
+[[setting]]
+path = "assault.torpedo.lock_cos"
+default = 0.8
+label = "Torpedo lock cone (cos)"
+description = "Minimum cosine of the off-boresight angle required for torpedo lock."
+level = "expert"
+group = "Torpedoes"
+min = -1.0
+max = 1.0
+
+[[setting]]
+path = "assault.torpedo.hit_radius"
+default = 8.0
+label = "Torpedo hit radius (m)"
+description = "Hit sphere radius in metres when players shoot down an incoming torpedo."
+level = "expert"
+group = "Torpedoes"
+min = 0.5
+max = 100.0
+
+[[setting]]
+path = "assault.torpedo.body_radius"
+default = 2.0
+label = "Torpedo body radius (m)"
+description = "Collision sphere radius in metres for torpedo hull impact checks."
+level = "expert"
+group = "Torpedoes"
+min = 0.2
+max = 50.0
+
+# ---- Flak ----
+
+[[setting]]
+path = "assault.flak.range"
+default = 960.0
+label = "Flak range (m)"
+description = "Maximum engagement range in metres for carrier AA flak turrets."
+level = "advanced"
+group = "Flak"
+min = 50.0
+max = 5000.0
+
+[[setting]]
+path = "assault.flak.plasma_damage"
+default = 6.0
+label = "Flak plasma damage"
+description = "Damage dealt by each carrier flak plasma bolt hit."
+level = "advanced"
+group = "Flak"
+min = 0.0
+max = 500.0
+
+[[setting]]
+path = "assault.flak.cooldown"
+default = 0.45
+label = "Flak fire cooldown (s)"
+description = "Minimum interval in seconds between shots from a single flak turret."
+level = "advanced"
+group = "Flak"
+min = 0.05
+max = 10.0
+
+[[setting]]
+path = "assault.flak.plasma_speed"
+default = 650.0
+label = "Flak plasma speed (m/s)"
+description = "Travel speed of flak plasma bolts in metres per second."
+level = "expert"
+group = "Flak"
+min = 50.0
+max = 5000.0
+
+[[setting]]
+path = "assault.flak.slew_rad_s"
+default = 1.8
+label = "Flak turret slew (rad/s)"
+description = "Maximum tracking slew rate of carrier flak turrets in radians per second."
+level = "expert"
+group = "Flak"
+min = 0.1
+max = 20.0
+
+[[setting]]
+path = "assault.flak.aim_tolerance_rad"
+default = 0.035
+label = "Flak aim tolerance (rad)"
+description = "Maximum aim error in radians within which a flak turret opens fire."
+level = "expert"
+group = "Flak"
+min = 0.005
+max = 1.0
+
+[[setting]]
+path = "assault.flak.max_per_target"
+default = 5
+label = "Max flak turrets per target"
+description = "Maximum number of carrier flak turrets allowed to engage one target at once."
+level = "expert"
+group = "Flak"
+min = 1
+max = 32
+
+[[setting]]
+path = "assault.flak.lead_factor_min"
+default = 0.88
+label = "Flak lead factor min"
+description = "Lower bound on randomized target-lead multiplier for flak aim dispersion."
+level = "expert"
+group = "Flak"
+min = 0.0
+max = 1.0
+
+[[setting]]
+path = "assault.flak.lead_factor_max"
+default = 1.06
+label = "Flak lead factor max"
+description = "Upper bound on randomized target-lead multiplier for flak aim dispersion."
+level = "expert"
+group = "Flak"
+min = 0.9
+max = 2.0
+
+# ---- Carrier Subsystems ----
+
+[[setting]]
+path = "assault.subsystems.shield_gen.hp"
+default = 600.0
+label = "Shield generator HP"
+description = "Hit points of each carrier shield generator subsystem."
+level = "advanced"
+group = "Carrier Subsystems"
+min = 50.0
+max = 20000.0
+
+[[setting]]
+path = "assault.subsystems.shield_gen.hit_radius"
+default = 35.0
+label = "Shield generator hit radius (m)"
+description = "Hit sphere radius in metres of a carrier shield generator."
+level = "expert"
+group = "Carrier Subsystems"
+min = 1.0
+max = 200.0
+
+[[setting]]
+path = "assault.subsystems.shield_gen.laser_armor"
+default = 0.8
+label = "Shield generator laser armor"
+description = "Multiplier applied to laser damage dealt to carrier shield generators."
+level = "expert"
+group = "Carrier Subsystems"
+min = 0.0
+max = 10.0
+
+[[setting]]
+path = "assault.subsystems.turret.hp"
+default = 350.0
+label = "Flak turret HP"
+description = "Hit points of each destructible carrier flak turret subsystem."
+level = "advanced"
+group = "Carrier Subsystems"
+min = 50.0
+max = 20000.0
+
+[[setting]]
+path = "assault.subsystems.turret.hit_radius"
+default = 28.0
+label = "Flak turret hit radius (m)"
+description = "Hit sphere radius in metres of a carrier flak turret."
+level = "expert"
+group = "Carrier Subsystems"
+min = 1.0
+max = 200.0
+
+[[setting]]
+path = "assault.subsystems.turret.laser_armor"
+default = 0.65
+label = "Flak turret laser armor"
+description = "Multiplier applied to laser damage dealt to carrier flak turrets."
+level = "expert"
+group = "Carrier Subsystems"
+min = 0.0
+max = 10.0
+
+[[setting]]
+path = "assault.subsystems.engine.hp"
+default = 500.0
+label = "Carrier engine HP"
+description = "Hit points of each destructible carrier engine subsystem."
+level = "advanced"
+group = "Carrier Subsystems"
+min = 50.0
+max = 20000.0
+
+[[setting]]
+path = "assault.subsystems.engine.hit_radius"
+default = 32.0
+label = "Carrier engine hit radius (m)"
+description = "Hit sphere radius in metres of a carrier engine subsystem."
+level = "expert"
+group = "Carrier Subsystems"
+min = 1.0
+max = 200.0
+
+[[setting]]
+path = "assault.subsystems.engine.laser_armor"
+default = 0.6
+label = "Carrier engine laser armor"
+description = "Multiplier applied to laser damage dealt to carrier engine subsystems."
+level = "expert"
+group = "Carrier Subsystems"
+min = 0.0
+max = 10.0
+
+[[setting]]
+path = "assault.subsystems.core.hp"
+default = 2800.0
+label = "Carrier core HP"
+description = "Hit points of the internal carrier reactor core required to win the round."
+level = "advanced"
+group = "Carrier Subsystems"
+min = 50.0
+max = 20000.0
+
+[[setting]]
+path = "assault.subsystems.core.hit_radius"
+default = 45.0
+label = "Carrier core hit radius (m)"
+description = "Hit sphere radius in metres of the internal carrier reactor core."
+level = "expert"
+group = "Carrier Subsystems"
+min = 1.0
+max = 200.0
+
+[[setting]]
+path = "assault.subsystems.core.laser_armor"
+default = 0.35
+label = "Carrier core laser armor"
+description = "Multiplier applied to laser damage dealt to the carrier reactor core."
+level = "expert"
+group = "Carrier Subsystems"
+min = 0.0
+max = 10.0

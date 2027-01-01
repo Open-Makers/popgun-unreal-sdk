@@ -1,0 +1,26 @@
+name = "arena-default"
+half_extent = 40.0
+
+[[obstacles]]
+min = [-2.0, 0.0, -2.0]
+max = [2.0, 3.0, 2.0]
+
+[[obstacles]]
+min = [8.0, 0.0, -4.0]
+max = [14.0, 1.2, 4.0]
+
+[[spawns]]
+position = [-15.0, 0.0, -15.0]
+team = 1
+
+[[spawns]]
+position = [-15.0, 0.0, 15.0]
+team = 1
+
+[[spawns]]
+position = [15.0, 0.0, 15.0]
+team = 2
+
+[[spawns]]
+position = [15.0, 0.0, -15.0]
+team = 2

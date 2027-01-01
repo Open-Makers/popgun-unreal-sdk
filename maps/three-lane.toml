@@ -1,0 +1,64 @@
+name = "three-lane"
+half_extent = 60.0
+lane_corners = [
+    [-50.0, 50.0],
+    [0.0, 0.0],
+    [50.0, -50.0],
+]
+
+[bases]
+team1 = [-50.0, -50.0]
+team2 = [50.0, 50.0]
+
+[cores]
+team1 = [-46.0, -46.0]
+team2 = [46.0, 46.0]
+
+[[towers]]
+team = 1
+lane = 0
+position = [-50.0, 10.0]
+
+[[towers]]
+team = 1
+lane = 1
+position = [-20.0, -20.0]
+
+[[towers]]
+team = 1
+lane = 2
+position = [10.0, -50.0]
+
+[[towers]]
+team = 2
+lane = 0
+position = [-10.0, 50.0]
+
+[[towers]]
+team = 2
+lane = 1
+position = [20.0, 20.0]
+
+[[towers]]
+team = 2
+lane = 2
+position = [50.0, -10.0]
+
+[nav]
+nodes = [
+    [-50.0, -50.0],
+    [-50.0, 50.0],
+    [0.0, 0.0],
+    [50.0, -50.0],
+    [50.0, 50.0],
+]
+edges = [
+    [0, 1],
+    [1, 4],
+    [0, 2],
+    [2, 4],
+    [0, 3],
+    [3, 4],
+    [1, 2],
+    [2, 3],
+]

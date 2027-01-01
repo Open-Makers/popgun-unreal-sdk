@@ -1,0 +1,111 @@
+# Survival (`rules-survival`) gameplay settings and panel metadata.
+# Every scalar field of `SurvivalConfig` has exactly one `[[setting]]` entry.
+
+[[setting]]
+path = "world_seed"
+kind = "u64_text"
+default = "5786932313498451969"
+label = "World seed"
+description = "64-bit unsigned decimal seed driving deterministic island terrain, flora, and loot generation."
+level = "basic"
+group = "World"
+
+[[setting]]
+path = "world_radius_chunks"
+default = 1
+min = 0
+max = 8
+label = "Initial world radius (chunks)"
+description = "Legacy initial chunk radius pre-generated around spawn; dynamic streaming uses view_radius_chunks."
+level = "basic"
+group = "World"
+
+[[setting]]
+path = "max_hp"
+default = 100.0
+min = 1.0
+max = 10000.0
+label = "Max health"
+description = "Maximum player health pool."
+level = "basic"
+group = "Player"
+
+[[setting]]
+path = "max_stamina"
+default = 100.0
+min = 1.0
+max = 10000.0
+label = "Max stamina"
+description = "Maximum player stamina pool."
+level = "basic"
+group = "Player"
+
+[[setting]]
+path = "view_radius_chunks"
+default = 5
+min = 1
+max = 6
+label = "View radius (chunks)"
+description = "Chebyshev chunk radius streamed dynamically around each connected player."
+level = "advanced"
+group = "World"
+
+[[setting]]
+path = "move_speed"
+default = 6.0
+min = 0.5
+max = 30.0
+label = "Move speed (m/s)"
+description = "Horizontal player movement speed."
+level = "advanced"
+group = "Player"
+
+[[setting]]
+path = "jump_speed"
+default = 6.5
+min = 0.5
+max = 30.0
+label = "Jump speed (m/s)"
+description = "Initial upward velocity applied when jumping."
+level = "advanced"
+group = "Player"
+
+[[setting]]
+path = "gravity"
+default = 18.0
+min = 1.0
+max = 60.0
+label = "Gravity (m/s²)"
+description = "Downward gravitational acceleration applied to players."
+level = "advanced"
+group = "Player"
+
+[[setting]]
+path = "reach_distance"
+default = 6.0
+min = 1.0
+max = 32.0
+label = "Reach distance (m)"
+description = "Maximum interaction distance for placing blocks, breaking blocks, and opening chests."
+level = "advanced"
+group = "Building"
+
+[[setting]]
+path = "max_support_distance"
+default = 4
+min = 1
+max = 16
+label = "Max support distance (blocks)"
+description = "Maximum structural hops from natural grounded terrain before player-placed blocks collapse."
+level = "advanced"
+group = "Building"
+
+[[setting]]
+path = "max_chunks_per_tick"
+default = 6
+min = 1
+max = 8
+label = "Max chunks per tick"
+description = "Maximum number of unseen chunk snapshots enqueued per player on a single simulation tick."
+level = "expert"
+group = "World"

@@ -10,7 +10,6 @@
 
 namespace
 {
-	constexpr float RoundResetSecs = 8.0f;
 	constexpr float ShieldsDownBannerSecs = 3.0f;
 	constexpr int32 ExpectedShieldGensPerHull = 2;
 	constexpr int32 ExpectedTurretsPerHull = 12;
@@ -49,6 +48,12 @@ namespace
 
 bool ASpaceArenaPawn::IsCarriersAssault() const
 {
+#if WITH_DEV_AUTOMATION_TESTS
+	if (TestCarriersAssaultOverride >= 0)
+	{
+		return TestCarriersAssaultOverride != 0;
+	}
+#endif
 	const UWorld* World = GetWorld();
 	const ASpaceArenaGameMode* GameMode = World ? Cast<ASpaceArenaGameMode>(World->GetAuthGameMode()) : nullptr;
 	return GameMode && GameMode->IsCarriersLayout();
@@ -143,6 +148,7 @@ bool ASpaceArenaPawn::IsNearResupply() const
 void ASpaceArenaPawn::ApplyLaunchFacing()
 {
 	LatchedTorpedoAimTimerSec = 0.0f;
+	LatchedMissileTargetOwnerId = 0;
 	if (LocalTeam == 0)
 	{
 		bPendingLaunchFacing = true;
@@ -231,7 +237,7 @@ void ASpaceArenaPawn::StepCarrierDeathSequence(float DeltaSeconds)
 		if (Audio)
 		{
 			// 2D so the reactor blast is heard across the whole battlefield.
-			Audio->PlayExplosion3D(World, Sequence.CoreCm, true);
+			Audio->PlayCapitalDestroyed(World);
 		}
 		ShakeFrom(Sequence.CoreCm, 1.0f);
 	}
@@ -323,10 +329,12 @@ void ASpaceArenaPawn::UpdateAssaultState(const TArray<FPopgunEntity>& Entities, 
 		else if (Entity.Character == SpaceArenaAssault::Core)
 		{
 			// The core's shield field carries the match clock
-			Next.RemainingSecs = FMath::Clamp(Entity.Shield, 0.0f, SpaceArenaAssault::MatchSecs);
+			const float MatchDurationSecs = SpaceArenaAssault::MatchSecs();
+			Next.RemainingSecs = MatchDurationSecs > 0.0f ? FMath::Clamp(Entity.Shield, 0.0f, MatchDurationSecs) : FMath::Max(0.0f, Entity.Shield);
 			Next.bCoreSeen[Team] = true;
 			Next.bCoreAlive[Team] = Entity.bAlive;
-			Next.CoreHp[Team] = FMath::Clamp(Entity.Hp / SpaceArenaAssault::MaxHp(SpaceArenaAssault::Core), 0.0f, 1.0f);
+			const float CoreMaxHp = SpaceArenaAssault::MaxHp(SpaceArenaAssault::Core);
+			Next.CoreHp[Team] = CoreMaxHp > 0.0f ? FMath::Clamp(Entity.Hp / CoreMaxHp, 0.0f, 1.0f) : 0.0f;
 		}
 	}
 
@@ -370,7 +378,7 @@ void ASpaceArenaPawn::UpdateAssaultState(const TArray<FPopgunEntity>& Entities, 
 	if (!Prev.bRoundOver && bBothCoresSeen && (!bBothCoresAlive || Next.RemainingSecs <= 0.05f))
 	{
 		Next.bRoundOver = true;
-		Next.NextSortieSecs = RoundResetSecs;
+		Next.NextSortieSecs = SpaceArenaServerRules::Get().RoundResetSecs;
 		if (!Next.bCoreAlive[1] || !Next.bCoreAlive[2])
 		{
 			Next.WinnerTeam = Next.bCoreAlive[1] ? 1 : 2;
@@ -383,13 +391,12 @@ void ASpaceArenaPawn::UpdateAssaultState(const TArray<FPopgunEntity>& Entities, 
 	else if (Prev.bRoundOver)
 	{
 		Next.NextSortieSecs = FMath::Max(0.0f, Prev.NextSortieSecs - DeltaSeconds);
-		if (bBothCoresAlive && Next.RemainingSecs > SpaceArenaAssault::MatchSecs - 10.0f)
+		const float MatchDurationSecs = SpaceArenaAssault::MatchSecs();
+		if (bBothCoresAlive && MatchDurationSecs > 0.0f && Next.RemainingSecs > MatchDurationSecs - 10.0f)
 		{
 			Next.bRoundOver = false;
 			Next.WinnerTeam = 0;
-			MissileAmmo = MaxMissiles;
 			MissileCooldown = 0.0f;
-			TorpedoAmmo = SpaceArenaAssault::MaxTorpedoes;
 			TorpedoCooldown = 0.0f;
 			bManualTargetPinned = false;
 			ResetMissileLock(-1);
@@ -399,17 +406,6 @@ void ASpaceArenaPawn::UpdateAssaultState(const TArray<FPopgunEntity>& Entities, 
 	Assault = Next;
 
 	TorpedoCooldown = FMath::Max(0.0f, TorpedoCooldown - DeltaSeconds);
-	if (IsNearResupply() && (TorpedoAmmo < SpaceArenaAssault::MaxTorpedoes || TorpedoCooldown > 0.0f))
-	{
-		TorpedoAmmo = SpaceArenaAssault::MaxTorpedoes;
-		TorpedoCooldown = 0.0f;
-		ResupplyFlashAlpha = 1.0f;
-		UWorld* World = GetWorld();
-		if (USpaceArenaAudioSubsystem* Audio = World ? USpaceArenaAudioSubsystem::Get(World) : nullptr)
-		{
-			Audio->PlayBeaconHeal(World);
-		}
-	}
 
 	HitFeedbackAlpha = FMath::Max(0.0f, HitFeedbackAlpha - DeltaSeconds * 2.5f);
 	ResupplyFlashAlpha = FMath::Max(0.0f, ResupplyFlashAlpha - DeltaSeconds * 0.8f);
@@ -559,7 +555,7 @@ void ASpaceArenaPawn::UpdateCarrierLaserHits(
 		{
 			if (MutableGameMode) { MutableGameMode->SpawnCarrierSurfaceImpact(HitPos, -Dir, true, 0.55f, Seed); }
 			SpawnHitSparks(HitPos, FLinearColor(0.2f, 0.75f, 1.0f), 6);
-			if (Audio && DeflectSoundCooldown <= 0.0f) { Audio->PlayCapitalShipHit(World, true, true); DeflectSoundCooldown = 0.14f; }
+			if (Audio && DeflectSoundCooldown <= 0.0f) { Audio->PlayCapitalShipHit(World, true, &HitPos); DeflectSoundCooldown = 0.14f; }
 			// Shield-hit feedback without triggering the hull-damage hitmarker.
 			HitFeedbackKind = SpaceArenaAssault::ClassifyHit(Kind, true);
 			HitFeedbackLabel = TEXT("SHIELDED — DESTROY SHIELD EMITTERS");
@@ -592,7 +588,7 @@ void ASpaceArenaPawn::UpdateCarrierLaserHits(
 	{
 		const bool bHullShieldsUp = HullTeam > 0 && AreCarrierShieldsUp(static_cast<uint8>(HullTeam));
 		if (MutableGameMode) { MutableGameMode->SpawnCarrierSurfaceImpact(HitPos, HitNormal, bHullShieldsUp, 0.60f, Seed); }
-		if (Audio && DeflectSoundCooldown <= 0.0f) { Audio->PlayCapitalShipHit(World, bHullShieldsUp, true); DeflectSoundCooldown = 0.14f; }
+		if (Audio && DeflectSoundCooldown <= 0.0f) { Audio->PlayCapitalShipHit(World, bHullShieldsUp, &HitPos, !bHullShieldsUp); DeflectSoundCooldown = 0.14f; }
 		RegisterHitFeedback(
 			SpaceArenaAssault::ClassifyHit(SpaceArenaAssault::HullSurface, bHullShieldsUp),
 			bHullShieldsUp ? TEXT("SHIELDED — DESTROY SHIELD EMITTERS") : TEXT("ARMOR DEFLECTED — AIM FOR SUBSYSTEM"));

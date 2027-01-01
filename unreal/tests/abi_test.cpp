@@ -5,7 +5,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
+#include <string>
 #include <vector>
 
 #ifdef _WIN32
@@ -119,14 +121,27 @@ int main(int argc, char **argv) {
     auto fn_get_map_name = bind_fn<popgun_client_get_map_name_fn>(lib, "popgun_client_get_map_name");
     auto fn_get_map_hash = bind_fn<popgun_client_get_map_hash_fn>(lib, "popgun_client_get_map_hash");
     auto fn_get_map_epoch = bind_fn<popgun_client_get_map_epoch_fn>(lib, "popgun_client_get_map_epoch");
+    auto fn_get_map_file_url = bind_fn<popgun_client_get_map_file_url_fn>(lib, "popgun_client_get_map_file_url");
+    auto fn_get_map_file_sha256 = bind_fn<popgun_client_get_map_file_sha256_fn>(lib, "popgun_client_get_map_file_sha256");
+    auto fn_get_map_file_size = bind_fn<popgun_client_get_map_file_size_fn>(lib, "popgun_client_get_map_file_size");
+    auto fn_verify_map_file = bind_fn<popgun_client_verify_map_file_fn>(lib, "popgun_client_verify_map_file");
+    auto fn_set_map_bytes = bind_fn<popgun_client_set_map_bytes_fn>(lib, "popgun_client_set_map_bytes");
+    auto fn_get_config_f64 = bind_fn<popgun_client_get_config_f64_fn>(lib, "popgun_client_get_config_f64");
+    auto fn_get_space_ammo = bind_fn<popgun_client_get_space_ammo_fn>(lib, "popgun_client_get_space_ammo");
     auto fn_get_entities = bind_fn<popgun_client_get_entities_fn>(lib, "popgun_client_get_entities");
     auto fn_get_net_stats = bind_fn<popgun_client_get_net_stats_fn>(lib, "popgun_client_get_net_stats");
     auto fn_space_obstacles = bind_fn<popgun_space_obstacles_fn>(lib, "popgun_space_obstacles");
     auto fn_send_moba_cmd = bind_fn<popgun_client_send_moba_command_fn>(lib, "popgun_client_send_moba_command");
     auto fn_get_moba_hud = bind_fn<popgun_client_get_moba_hud_fn>(lib, "popgun_client_get_moba_hud");
 
+    auto fn_can_request_dock = bind_fn<popgun_space_can_request_dock_fn>(lib, "popgun_space_can_request_dock");
     auto fn_carrier_contact = bind_fn<popgun_space_carrier_contact_fn>(lib, "popgun_space_carrier_contact");
     auto fn_carrier_raycast = bind_fn<popgun_space_carrier_raycast_fn>(lib, "popgun_space_carrier_raycast");
+    auto fn_subsystem_mount_normal =
+        bind_fn<popgun_space_subsystem_mount_normal_fn>(lib, "popgun_space_subsystem_mount_normal");
+    auto fn_carrier_pose = bind_fn<popgun_space_carrier_pose_fn>(lib, "popgun_space_carrier_pose");
+    auto fn_is_in_resupply_zone = bind_fn<popgun_space_is_in_resupply_zone_fn>(lib, "popgun_space_is_in_resupply_zone");
+    auto fn_arena_radius = bind_fn<popgun_space_arena_radius_fn>(lib, "popgun_space_arena_radius");
 
     (void)fn_connect;
     (void)fn_clear_move;
@@ -143,7 +158,7 @@ int main(int argc, char **argv) {
     (void)fn_get_map_epoch;
     (void)fn_get_entities;
 
-    require_cond(fn_abi_version() == 2u, "popgun_abi_version == 2");
+    require_cond(fn_abi_version() == 3u, "popgun_abi_version == 3");
     require_cond(fn_entity_size() == 48u, "popgun_entity_size == 48");
     require_cond(fn_net_stats_size() == 64u, "popgun_net_stats_size == 64");
     require_cond(fn_obstacle_size() == 20u, "popgun_obstacle_size == 20");
@@ -151,78 +166,130 @@ int main(int argc, char **argv) {
 
     require_cond(fn_is_connected(nullptr) == 0u, "is_connected(nullptr) == 0");
     require_cond(fn_get_player_id(nullptr) == 0u, "get_player_id(nullptr) == 0");
+    require_cond(fn_get_map_file_url(nullptr, nullptr, 0) == 0u, "get_map_file_url(nullptr) == 0");
+    require_cond(fn_get_map_file_sha256(nullptr, nullptr, 0) == 0u, "get_map_file_sha256(nullptr) == 0");
+    require_cond(fn_get_map_file_size(nullptr) == 0u, "get_map_file_size(nullptr) == 0");
+    require_cond(fn_verify_map_file(nullptr, nullptr, 0) == 4u, "verify_map_file(nullptr) == 4");
+    require_cond(fn_set_map_bytes(nullptr, nullptr, 0) == 4u, "set_map_bytes(nullptr) == 4");
+    double cfg_val = 42.5;
+    require_cond(fn_get_config_f64(nullptr, "a", &cfg_val) == 4u && cfg_val == 42.5, "get_config_f64(nullptr) == 4");
+    uint8_t ammo_m = 9u;
+    uint8_t ammo_t = 7u;
+    require_cond(fn_get_space_ammo(nullptr, &ammo_m, &ammo_t) == 4u && ammo_m == 9u && ammo_t == 7u,
+                 "get_space_ammo(nullptr) == 4");
 
     PopgunMobaHud hud = {};
     require_cond(fn_send_moba_cmd(nullptr, POPGUN_MOBA_CMD_MOVE_TO, 0, 0, 0) == 0u, "send_moba_cmd(nullptr) == 0");
     require_cond(fn_get_moba_hud(nullptr, &hud, sizeof(PopgunMobaHud)) == 0u, "get_moba_hud(nullptr) == 0");
 
-    const uint32_t obstacle_count = fn_space_obstacles(nullptr, 0);
-    require_cond(obstacle_count > 0u, "space_obstacles count > 0");
-    std::vector<PopgunObstacle> obstacles(obstacle_count);
-    const uint32_t filled = fn_space_obstacles(obstacles.data(), obstacle_count);
-    require_cond(filled == obstacle_count, "space_obstacles filled == count");
-    require_cond(obstacles[0].radius > 0.0f, "space_obstacles[0].radius > 0");
+    PopgunClient *client = fn_create();
+    require_cond(client != nullptr, "client_create");
+    require_cond(fn_set_rules(client, "space") == 1u, "set_rules_name");
+    require_cond(fn_set_player(client, "Pilot") == 1u, "set_player_name");
 
-    // Start inside Aurora Bay 01 (local [-465, -220, -19]) and cross the v6 rear wall (local y = -170), server metres.
-    // Aurora origin in UE metres: [-3555, -200, -1620] -> server = (ueY, ueZ, -ueX): Bay 01 center [-420, -1639, 4020].
+    // Without a loaded map, all space geometry queries return NO_MAP (UINT32_MAX for obstacles).
     float pos[3] = {-7.0f, -7.0f, -7.0f};
     float normal[3] = {-7.0f, -7.0f, -7.0f};
-    require_cond(fn_carrier_contact(-420.0f, -1639.0f, 4020.0f, -320.0f, -1639.0f, 4020.0f, pos, normal) == 1u,
-                 "carrier_contact hits hangar rear wall");
-    require_cond(approx(normal[0], -1.0) && approx(normal[1], 0.0) && approx(normal[2], 0.0), "rear wall normal -X");
-    require_cond(std::fabs(pos[0] + 374.25f) < 1e-3f, "rear wall position at x=-374.25");
-    float out_pos[3] = {};
-    float out_normal[3] = {};
-    require_cond(fn_carrier_contact(pos[0], pos[1], pos[2], pos[0], pos[1], pos[2], out_pos, out_normal) == 0u,
-                 "pushed-out position is free");
-    require_cond(fn_carrier_contact(0.0f, 0.0f, 0.0f, 10.0f, 0.0f, 0.0f, out_pos, out_normal) == 0u,
-                 "open space is a miss");
-    // Open lateral hangar exit (-Y local = -X server, past local y = -350) is not blocked.
-    require_cond(fn_carrier_contact(-420.0f, -1639.0f, 4020.0f, -800.0f, -1639.0f, 4020.0f, out_pos, out_normal) == 0u,
-                 "lateral hangar exit is open");
-    // Zero-length step already embedded in the 80 m bay divider (local [-630, -220, -19]) is ejected.
-    require_cond(fn_carrier_contact(-420.0f, -1639.0f, 4185.0f, -420.0f, -1639.0f, 4185.0f, pos, normal) == 1u,
-                 "embedded zero-length step resolves");
-    require_cond(fn_carrier_contact(pos[0], pos[1], pos[2], pos[0], pos[1], pos[2], out_pos, out_normal) == 0u,
-                 "ejected embedded position is free");
-    const float nan = std::numeric_limits<float>::quiet_NaN();
-    const float inf = std::numeric_limits<float>::infinity();
-    require_cond(fn_carrier_contact(-420.0f, -1639.0f, 4020.0f, -320.0f, -1639.0f, 4020.0f, nullptr, normal) == 0u,
-                 "null out_pos");
-    require_cond(fn_carrier_contact(-420.0f, -1639.0f, 4020.0f, -320.0f, -1639.0f, 4020.0f, pos, nullptr) == 0u,
-                 "null out_normal");
-    require_cond(fn_carrier_contact(nan, -1639.0f, 4020.0f, -320.0f, -1639.0f, 4020.0f, pos, normal) == 0u, "nan from");
-    require_cond(fn_carrier_contact(-420.0f, -1639.0f, 4020.0f, -320.0f, inf, 4020.0f, pos, normal) == 0u, "inf to");
-
+    float pose_origin[3] = {};
+    float pose_yaw = 0.0f;
     const float ray_from[3] = {-420.0f, -1639.0f, 4020.0f};
     const float ray_to[3] = {-320.0f, -1639.0f, 4020.0f};
     float ray_hit[3] = {};
     float ray_normal[3] = {};
     uint8_t ray_team = 0u;
-    require_cond(fn_carrier_raycast(ray_from, ray_to, ray_hit, ray_normal, &ray_team) == 1u,
+    require_cond(fn_space_obstacles(client, nullptr, 0) == UINT32_MAX, "space_obstacles without map == UINT32_MAX");
+    require_cond(fn_can_request_dock(client, 1u, 0.0f, 0.0f, 0.0f) == POPGUN_SPACE_NO_MAP, "can_request_dock NO_MAP");
+    require_cond(fn_carrier_contact(client, -420.0f, -1639.0f, 4020.0f, -320.0f, -1639.0f, 4020.0f, pos, normal) ==
+                     POPGUN_SPACE_NO_MAP,
+                 "carrier_contact NO_MAP");
+    require_cond(fn_carrier_raycast(client, ray_from, ray_to, ray_hit, ray_normal, &ray_team) == POPGUN_SPACE_NO_MAP,
+                 "carrier_raycast NO_MAP");
+    require_cond(fn_subsystem_mount_normal(client, 0.0f, 0.0f, 0.0f, normal) == POPGUN_SPACE_NO_MAP,
+                 "subsystem_mount_normal NO_MAP");
+    require_cond(fn_carrier_pose(client, 1u, pose_origin, &pose_yaw) == POPGUN_SPACE_NO_MAP, "carrier_pose NO_MAP");
+    float arena_radius = -1.0f;
+    require_cond(fn_is_in_resupply_zone(client, 1u, 0.0f, 0.0f, 0.0f) == POPGUN_SPACE_NO_MAP,
+                 "is_in_resupply_zone NO_MAP");
+    require_cond(fn_arena_radius(nullptr, &arena_radius) == POPGUN_SPACE_NO_MAP, "arena_radius(nullptr) NO_MAP");
+    require_cond(fn_arena_radius(client, nullptr) == 0u, "arena_radius(null out) == 0");
+    require_cond(fn_arena_radius(client, &arena_radius) == POPGUN_SPACE_NO_MAP, "arena_radius NO_MAP");
+
+    std::ifstream map_file("maps/carriers.toml", std::ios::binary);
+    require_cond(map_file.good(), "open maps/carriers.toml");
+    const std::string map_bytes((std::istreambuf_iterator<char>(map_file)), std::istreambuf_iterator<char>());
+    require_cond(
+        fn_set_map_bytes(client, reinterpret_cast<const uint8_t *>(map_bytes.data()),
+                         static_cast<uint32_t>(map_bytes.size())) == 0u,
+        "set_map_bytes(carriers.toml) == 0");
+
+    const uint32_t obstacle_count = fn_space_obstacles(client, nullptr, 0);
+    require_cond(obstacle_count > 0u && obstacle_count != UINT32_MAX, "space_obstacles count > 0");
+    std::vector<PopgunObstacle> obstacles(obstacle_count);
+    const uint32_t filled = fn_space_obstacles(client, obstacles.data(), obstacle_count);
+    require_cond(filled == obstacle_count, "space_obstacles filled == count");
+    require_cond(obstacles[0].radius > 0.0f, "space_obstacles[0].radius > 0");
+
+    require_cond(fn_carrier_pose(client, 1u, pose_origin, &pose_yaw) == 1u, "carrier_pose team 1 ok");
+    require_cond(std::isfinite(pose_origin[0]) && std::isfinite(pose_yaw), "carrier_pose finite");
+    require_cond(fn_carrier_pose(client, 99u, pose_origin, &pose_yaw) == 0u, "carrier_pose bad team == 0");
+    require_cond(fn_is_in_resupply_zone(client, 1u, pose_origin[0], pose_origin[1], pose_origin[2]) ==
+                     POPGUN_SPACE_NO_MAP,
+                 "is_in_resupply_zone without config == NO_MAP");
+    require_cond(fn_arena_radius(client, &arena_radius) == 1u && arena_radius > 0.0f && std::isfinite(arena_radius),
+                 "arena_radius ok");
+
+    // Start inside Aurora Bay 01 (local [-465, -220, -19]) and cross the v6 rear wall (local y = -170), server metres.
+    // Aurora origin in UE metres: [-3555, -200, -1620] -> server = (ueY, ueZ, -ueX): Bay 01 center [-420, -1639, 4020].
+    require_cond(fn_carrier_contact(client, -420.0f, -1639.0f, 4020.0f, -320.0f, -1639.0f, 4020.0f, pos, normal) == 1u,
+                 "carrier_contact hits hangar rear wall");
+    require_cond(approx(normal[0], -1.0) && approx(normal[1], 0.0) && approx(normal[2], 0.0), "rear wall normal -X");
+    require_cond(std::fabs(pos[0] + 374.25f) < 1e-3f, "rear wall position at x=-374.25");
+    float out_pos[3] = {};
+    float out_normal[3] = {};
+    require_cond(fn_carrier_contact(client, pos[0], pos[1], pos[2], pos[0], pos[1], pos[2], out_pos, out_normal) == 0u,
+                 "pushed-out position is free");
+    require_cond(fn_carrier_contact(client, 0.0f, 0.0f, 0.0f, 10.0f, 0.0f, 0.0f, out_pos, out_normal) == 0u,
+                 "open space is a miss");
+    // Open lateral hangar exit (-Y local = -X server, past local y = -350) is not blocked.
+    require_cond(fn_carrier_contact(client, -420.0f, -1639.0f, 4020.0f, -800.0f, -1639.0f, 4020.0f, out_pos,
+                                    out_normal) == 0u,
+                 "lateral hangar exit is open");
+    // Zero-length step already embedded in the 80 m bay divider (local [-630, -220, -19]) is ejected.
+    require_cond(fn_carrier_contact(client, -420.0f, -1639.0f, 4185.0f, -420.0f, -1639.0f, 4185.0f, pos, normal) == 1u,
+                 "embedded zero-length step resolves");
+    require_cond(fn_carrier_contact(client, pos[0], pos[1], pos[2], pos[0], pos[1], pos[2], out_pos, out_normal) == 0u,
+                 "ejected embedded position is free");
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    require_cond(fn_carrier_contact(client, -420.0f, -1639.0f, 4020.0f, -320.0f, -1639.0f, 4020.0f, nullptr, normal) ==
+                     0u,
+                 "null out_pos");
+    require_cond(fn_carrier_contact(client, -420.0f, -1639.0f, 4020.0f, -320.0f, -1639.0f, 4020.0f, pos, nullptr) == 0u,
+                 "null out_normal");
+    require_cond(fn_carrier_contact(client, nan, -1639.0f, 4020.0f, -320.0f, -1639.0f, 4020.0f, pos, normal) == 0u,
+                 "nan from");
+    require_cond(fn_carrier_contact(client, -420.0f, -1639.0f, 4020.0f, -320.0f, inf, 4020.0f, pos, normal) == 0u,
+                 "inf to");
+
+    require_cond(fn_carrier_raycast(client, ray_from, ray_to, ray_hit, ray_normal, &ray_team) == 1u,
                  "carrier_raycast hits hangar rear wall");
     require_cond(approx(ray_normal[0], -1.0) && approx(ray_normal[1], 0.0) && approx(ray_normal[2], 0.0),
                  "carrier_raycast rear wall normal -X");
     require_cond(ray_team == 1u || ray_team == 2u, "carrier_raycast hit team valid");
     const float open_from[3] = {0.0f, 0.0f, 0.0f};
     const float open_to[3] = {10.0f, 0.0f, 0.0f};
-    require_cond(fn_carrier_raycast(open_from, open_to, ray_hit, ray_normal, &ray_team) == 0u,
+    require_cond(fn_carrier_raycast(client, open_from, open_to, ray_hit, ray_normal, &ray_team) == 0u,
                  "carrier_raycast open space miss");
-    require_cond(fn_carrier_raycast(nullptr, ray_to, ray_hit, ray_normal, &ray_team) == 0u, "raycast null from");
-    require_cond(fn_carrier_raycast(ray_from, nullptr, ray_hit, ray_normal, &ray_team) == 0u, "raycast null to");
-    require_cond(fn_carrier_raycast(ray_from, ray_to, nullptr, ray_normal, &ray_team) == 0u, "raycast null hit");
-    require_cond(fn_carrier_raycast(ray_from, ray_to, ray_hit, nullptr, &ray_team) == 0u, "raycast null normal");
-    require_cond(fn_carrier_raycast(ray_from, ray_to, ray_hit, ray_normal, nullptr) == 0u, "raycast null team");
+    require_cond(fn_carrier_raycast(client, nullptr, ray_to, ray_hit, ray_normal, &ray_team) == 0u, "raycast null from");
+    require_cond(fn_carrier_raycast(client, ray_from, nullptr, ray_hit, ray_normal, &ray_team) == 0u, "raycast null to");
+    require_cond(fn_carrier_raycast(client, ray_from, ray_to, nullptr, ray_normal, &ray_team) == 0u, "raycast null hit");
+    require_cond(fn_carrier_raycast(client, ray_from, ray_to, ray_hit, nullptr, &ray_team) == 0u, "raycast null normal");
+    require_cond(fn_carrier_raycast(client, ray_from, ray_to, ray_hit, ray_normal, nullptr) == 0u, "raycast null team");
     const float nan_from[3] = {nan, -1639.0f, 4020.0f};
     const float inf_to[3] = {-320.0f, inf, 4020.0f};
-    require_cond(fn_carrier_raycast(nan_from, ray_to, ray_hit, ray_normal, &ray_team) == 0u, "raycast nan from");
-    require_cond(fn_carrier_raycast(ray_from, inf_to, ray_hit, ray_normal, &ray_team) == 0u, "raycast inf to");
+    require_cond(fn_carrier_raycast(client, nan_from, ray_to, ray_hit, ray_normal, &ray_team) == 0u, "raycast nan from");
+    require_cond(fn_carrier_raycast(client, ray_from, inf_to, ray_hit, ray_normal, &ray_team) == 0u, "raycast inf to");
 
-    PopgunClient *client = fn_create();
-    require_cond(client != nullptr, "client_create");
-
-    require_cond(fn_set_rules(client, "space") == 1u, "set_rules_name");
-    require_cond(fn_set_player(client, "Pilot") == 1u, "set_player_name");
     fn_config_bots(client, 2u, 1u);
     require_cond(fn_get_bot_count(client) == 0u, "get_bot_count == 0 before connect");
 
@@ -244,6 +311,10 @@ int main(int argc, char **argv) {
     require_cond(fn_get_moba_hud(client, nullptr, sizeof(PopgunMobaHud)) == 0u, "get_moba_hud(nullptr out) == 0");
     require_cond(fn_get_moba_hud(client, &hud, sizeof(PopgunMobaHud) - 1u) == 0u, "get_moba_hud(bad size) == 0");
     require_cond(fn_get_moba_hud(client, &hud, sizeof(PopgunMobaHud)) == 0u, "get_moba_hud disconnected == 0");
+    require_cond(fn_get_config_f64(client, "assault.torpedo.max_ammo", &cfg_val) == 1u && cfg_val == 42.5,
+                 "get_config_f64 disconnected == 1");
+    require_cond(fn_get_space_ammo(client, &ammo_m, &ammo_t) == 1u && ammo_m == 9u && ammo_t == 7u,
+                 "get_space_ammo disconnected == 1");
 
     require_cond(fn_connect(client, "127.0.0.1:49999") == 1u, "connect");
     fn_config_bots(client, 2u, 1u);
@@ -254,6 +325,6 @@ int main(int argc, char **argv) {
     fn_destroy(client);
     close_lib(lib);
 
-    std::printf("PASS: abi_test (%u obstacles, 38 symbols, coords math)\n", obstacle_count);
+    std::printf("PASS: abi_test (%u obstacles, 49 symbols, coords math)\n", obstacle_count);
     return 0;
 }

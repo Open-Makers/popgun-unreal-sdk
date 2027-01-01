@@ -8,10 +8,18 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+test-support = ["dep:config"]
+
 [dependencies]
+config = { path = "../config", optional = true }
 sim = { path = "../sim" }
 glam.workspace = true
 bitcode.workspace = true
 serde.workspace = true
 toml.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+config = { path = "../config" }

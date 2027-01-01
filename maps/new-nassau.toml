@@ -1,0 +1,273 @@
+# Survival island generator preset — New Nassau (Caribbean island).
+# Referenced by `map = "maps/new-nassau.toml"` in server config or `--map maps/new-nassau.toml`.
+# Engine constants (CHUNK_SIZE, CHUNK_HEIGHT, SEA_LEVEL, item/entity IDs, day/weather timing)
+# and per-instance settings (`world_seed`, `world_radius_chunks`) stay outside this preset.
+
+name = "new-nassau"
+
+flotsam_spots = [
+  [6, 65, 7],
+  [-2, 65, 6],
+]
+
+[island]
+center = [-46, -46]
+coast_warp_coarse = 12
+coast_warp_fine = 6
+mountain_radius = 23
+mountain_base_offset = 10
+mountain_peak_rise = 18
+mountain_max_offset = 31
+jungle_radius = 48
+jungle_base_offset = 3
+jungle_rise = 6
+jungle_max_offset = 11
+palm_grove_radius = 61
+beach_inner_radius = 68
+beach_radius = 71
+lagoon_radius = 84
+reef_radius = 96
+
+[spawn_cove]
+x_min = -3
+x_max = 15
+z_min = -5
+z_max = 7
+shore_z = 8
+lagoon_edge_x_min = -3
+lagoon_edge_x_max = 8
+lagoon_edge_z = 9
+tree_clear_x_min = -5
+tree_clear_x_max = 17
+tree_clear_z_min = -7
+tree_clear_z_max = 9
+native_safe_x = [-1.0, 12.0]
+native_safe_z = [-4.0, 5.0]
+
+[player_spawn]
+origin = [0, 0]
+slot_step = [2, 0]
+initial_yaw = 2.2619467
+fallback_pos = [0.5, 0.0, 0.5]
+
+[stream]
+waypoints = [
+  [-46, -42],
+  [-36, -28],
+  [-26, -14],
+  [-16, 2],
+  [-10, 16],
+  [-6, 28],
+]
+bed_radius_sq = 2
+bank_radius_sq = 5
+flow_radius_sq = 3
+clearance_radius_sq = 9
+
+[wreck]
+footprint_x = [9, 27]
+footprint_z = [7, 17]
+step1_max = [11, 10]
+step2_max = [13, 12]
+origin = [10, 62, 9]
+chests = [
+  [12, 66, 12],
+  [16, 65, 12],
+  [21, 65, 12],
+]
+lantern = [10, 67, 12]
+cannons = [
+  [15, 65, 10],
+  [20, 65, 14],
+]
+
+# Deterministic island fauna, hostile natives, and Nassau settlement NPCs.
+# kind: 1=fish, 2=crab, 3=boar, 4=goat, 5=parrot, 6=native, 7=pirate_npc, 8=lady_npc
+# team: 0=wildlife, 1=nassau, 2=natives; weapon: 0=none, 101=cutlass, 102=flintlock
+
+[[npcs]]
+slot = 0
+kind = 1
+team = 0
+x = 8.5
+z = 22.5
+radius = 5.5
+max_hp = 25.0
+min_tier = 0
+weapon = 0
+
+[[npcs]]
+slot = 1
+kind = 1
+team = 0
+x = 27.5
+z = 14.5
+radius = 5.0
+max_hp = 25.0
+min_tier = 0
+weapon = 0
+
+[[npcs]]
+slot = 2
+kind = 2
+team = 0
+x = 7.5
+z = 6.5
+radius = 3.0
+max_hp = 20.0
+min_tier = 0
+weapon = 0
+
+[[npcs]]
+slot = 3
+kind = 2
+team = 0
+x = -8.5
+z = 13.5
+radius = 3.5
+max_hp = 20.0
+min_tier = 0
+weapon = 0
+
+[[npcs]]
+slot = 4
+kind = 3
+team = 0
+x = -14.5
+z = -10.5
+radius = 6.0
+max_hp = 55.0
+min_tier = 0
+weapon = 0
+
+[[npcs]]
+slot = 5
+kind = 3
+team = 0
+x = -26.5
+z = -6.5
+radius = 6.5
+max_hp = 55.0
+min_tier = 0
+weapon = 0
+
+[[npcs]]
+slot = 6
+kind = 4
+team = 0
+x = -80.5
+z = -50.5
+radius = 8.0
+max_hp = 45.0
+min_tier = 0
+weapon = 0
+
+[[npcs]]
+slot = 7
+kind = 4
+team = 0
+x = -68.5
+z = -44.5
+radius = 7.0
+max_hp = 45.0
+min_tier = 0
+weapon = 0
+
+[[npcs]]
+slot = 8
+kind = 5
+team = 0
+x = -9.5
+z = -3.5
+radius = 6.5
+max_hp = 18.0
+min_tier = 0
+weapon = 0
+
+[[npcs]]
+slot = 9
+kind = 5
+team = 0
+x = -21.5
+z = -17.5
+radius = 7.0
+max_hp = 18.0
+min_tier = 0
+weapon = 0
+
+[[npcs]]
+slot = 10
+kind = 6
+team = 2
+x = -24.5
+z = -20.5
+radius = 6.5
+max_hp = 75.0
+min_tier = 0
+weapon = 101
+
+[[npcs]]
+slot = 11
+kind = 6
+team = 2
+x = -34.5
+z = -34.5
+radius = 7.0
+max_hp = 80.0
+min_tier = 0
+weapon = 101
+
+[[npcs]]
+slot = 12
+kind = 6
+team = 2
+x = -44.5
+z = -48.5
+radius = 6.0
+max_hp = 85.0
+min_tier = 0
+weapon = 101
+
+[[npcs]]
+slot = 13
+kind = 7
+team = 1
+x = 5.5
+z = 4.5
+radius = 4.5
+max_hp = 100.0
+min_tier = 1
+weapon = 101
+
+[[npcs]]
+slot = 14
+kind = 7
+team = 1
+x = 9.5
+z = 2.5
+radius = 4.0
+max_hp = 100.0
+min_tier = 2
+weapon = 102
+
+[[npcs]]
+slot = 15
+kind = 8
+team = 1
+x = 3.5
+z = -1.5
+radius = 3.5
+max_hp = 90.0
+min_tier = 3
+weapon = 0
+
+[[npcs]]
+slot = 16
+kind = 8
+team = 1
+x = -0.5
+z = 2.5
+radius = 3.5
+max_hp = 90.0
+min_tier = 4
+weapon = 0

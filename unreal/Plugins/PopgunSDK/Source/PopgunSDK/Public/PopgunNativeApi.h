@@ -51,6 +51,11 @@ struct POPGUNSDK_API FPopgunNativeApi
 	popgun_client_get_map_name_fn client_get_map_name = nullptr;
 	popgun_client_get_map_hash_fn client_get_map_hash = nullptr;
 	popgun_client_get_map_epoch_fn client_get_map_epoch = nullptr;
+	popgun_client_get_map_file_url_fn client_get_map_file_url = nullptr;
+	popgun_client_get_map_file_sha256_fn client_get_map_file_sha256 = nullptr;
+	popgun_client_get_map_file_size_fn client_get_map_file_size = nullptr;
+	popgun_client_verify_map_file_fn client_verify_map_file = nullptr;
+	popgun_client_set_map_bytes_fn client_set_map_bytes = nullptr;
 	popgun_client_get_entities_fn client_get_entities = nullptr;
 	popgun_client_get_net_stats_fn client_get_net_stats = nullptr;
 	popgun_space_obstacles_fn space_obstacles = nullptr;
@@ -59,12 +64,17 @@ struct POPGUNSDK_API FPopgunNativeApi
 	popgun_space_can_request_dock_fn space_can_request_dock = nullptr;
 	popgun_space_carrier_raycast_fn space_carrier_raycast = nullptr;
 	popgun_space_subsystem_mount_normal_fn space_subsystem_mount_normal = nullptr;
+	popgun_space_carrier_pose_fn space_carrier_pose = nullptr;
+	popgun_space_is_in_resupply_zone_fn space_is_in_resupply_zone = nullptr;
+	popgun_space_arena_radius_fn space_arena_radius = nullptr;
 	popgun_client_send_moba_command_fn client_send_moba_command = nullptr;
 	popgun_client_get_moba_hud_fn client_get_moba_hud = nullptr;
 	popgun_client_set_space_shield_cmd_fn client_set_space_shield_cmd = nullptr;
 	popgun_client_set_space_roll_fn client_set_space_roll = nullptr;
 	popgun_client_set_space_missile_target_fn client_set_space_missile_target = nullptr;
 	popgun_client_set_space_nose_fn client_set_space_nose = nullptr;
+	popgun_client_get_config_f64_fn client_get_config_f64 = nullptr;
+	popgun_client_get_space_ammo_fn client_get_space_ammo = nullptr;
 
 private:
 	FPopgunNativeApi() = default;

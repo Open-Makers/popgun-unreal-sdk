@@ -105,6 +105,10 @@ pub trait GenreCodec: Send + Sync {
     fn decode_moba_hud(&self, _payload: &[u8]) -> Option<PopgunMobaHud> {
         None
     }
+
+    fn decode_space_ammo(&self, _payload: &[u8]) -> Option<(u8, u8)> {
+        None
+    }
 }
 
 #[cfg(any(
@@ -232,6 +236,10 @@ mod space {
 
         fn is_controllable_own(&self, e: &DecodedEntity) -> bool {
             e.character <= rules_space::KIND_BOMBER
+        }
+
+        fn decode_space_ammo(&self, payload: &[u8]) -> Option<(u8, u8)> {
+            rules_space::decode_ammo_payload(payload)
         }
     }
 
