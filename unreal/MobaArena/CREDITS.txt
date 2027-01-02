@@ -1,8 +1,0 @@
-Rift of Runes — PopGun MOBA Arena Demo (Unreal Engine 5) — Credits
-==================================================================
-
-3D Visuals & Arena Geometry:
-- Procedural 3-lane arcane battleground and hero/minion/tower/nexus silhouettes built with Unreal Engine `BasicShapes` (`Cube`, `Cylinder`, `Sphere`, `Cone`) and dynamic material instances — no third-party 3D or audio asset packs bundled.
-
-Networking & Simulation Client SDK:
-- PopGun Unreal SDK (`unreal/Plugins/PopgunSDK`, `crates/sdk-ffi`, `crates/rules-moba`) — MIT / Apache-2.0 (see repository `LICENSE`).

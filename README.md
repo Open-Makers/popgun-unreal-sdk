@@ -1,6 +1,11 @@
 # PopGun Unreal SDK
 
-Official **Unreal Engine 5.3–5.9** plugin (`PopgunSDK`), Rust FFI core (`crates/sdk-ffi` — `renet` UDP networking, wire protocol, deterministic simulation/prediction, local AI bots, C ABI `v2`), and pure-C++ **SpaceArena** and **MobaArena** (*Rift of Runes*) demo projects.
+Official **Unreal Engine 5.3–5.9** plugin (`PopgunSDK`) and Rust FFI core (`crates/sdk-ffi` — `renet` UDP networking, wire protocol, deterministic simulation/prediction, local AI bots, C ABI `v2`).
+
+## Standalone Demo Games
+
+- [`Open-Makers/popgun-space-arena-unreal`](https://github.com/Open-Makers/popgun-space-arena-unreal) — PopGun Space Arena (Unreal Engine)
+- [`Open-Makers/popgun-rift-of-runes`](https://github.com/Open-Makers/popgun-rift-of-runes) — Rift of Runes (MOBA, Unreal Engine)
 
 ## Start Here: Build Your First Multiplayer Game in 10 Minutes
 
@@ -45,11 +50,6 @@ c++ -std=c++20 -Wall -Wextra -Werror -Iunreal/Plugins/PopgunSDK/Source/ThirdPart
 - `UPopgunClientComponent`: `ServerAddress`, `RulesName`, `Connect`, `SetSpaceMoveWorld`, `SetFpsInput`, `ConfigureBots`, `GetEntities`, `GetNetStats`.
 - `UPopgunBlueprintLibrary`: `GetSpaceObstacles` and server-to-Unreal coordinate helpers.
 - In `space`, ship orientation is client-visual while server movement uses 3D thrust (`SetSpaceMoveWorld`); in `fps`, full `yaw`/`pitch` is replicated via `SetFpsInput`.
-
-## Running `unreal/SpaceArena` & `unreal/MobaArena`
-
-- **SpaceArena** — Open `unreal/SpaceArena/SpaceArena.uproject` in UE 5.3–5.9. Supports `--server <YOUR_SERVER_HOST>:<PORT>`, `popgun-unreal://<YOUR_SERVER_HOST>:<PORT>`, and `--bots 4`.
-- **MobaArena (*Rift of Runes*)** — Open `unreal/MobaArena/MobaArena.uproject` in UE 5.3–5.9 for the 3-lane isometric MOBA sample (`RulesName = "moba"`, RMB movement, Q/W/E/R abilities, B relic shop, minimap, and client-side Fog of War). Supports `--server <YOUR_SERVER_HOST>:<PORT>`, `--name <Hero>`, `--bots 5`, and `--autoconnect`.
 
 ## Verification
 
